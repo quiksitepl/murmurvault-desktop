@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MurmurVault",
+  "version": "0.1.0",
+  "identifier": "com.murmurvault.desktop",
+  "build": {
+    "beforeDevCommand": "npm run ui:dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run ui:build",
+    "frontendDist": "../ui-dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "MurmurVault",
+        "width": 980,
+        "height": 760,
+        "minWidth": 640,
+        "minHeight": 520
+      }
+    ],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
+      "devCsp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost ws://127.0.0.1:1420; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
+      "freezePrototype": true,
+      "capabilities": ["main"]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "publisher": "Patryk Imioła",
+    "copyright": "© 2026 Patryk Imioła. GPL-3.0-only.",
+    "category": "Utility",
+    "shortDescription": "End-to-end encrypted secret vault",
+    "license": "GPL-3.0-only",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "macOS": {
+      "minimumSystemVersion": "15.0",
+      "signingIdentity": "-",
+      "infoPlist": "Info.plist"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFEMEM4NjBEN0U0NDZGQTAKUldTZ2IwUitEWVlNcmZBY3NxbkdmOVhzaTd3dktmTGVFOW4yZmJza05SYi9kMGpEbmtDOHVRdWIK",
+      "endpoints": ["https://github.com/quiksitepl/murmurvault-desktop/releases/latest/download/latest.json"]
+    }
+  }
+}

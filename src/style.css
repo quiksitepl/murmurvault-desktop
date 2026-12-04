@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+:root {
+  color-scheme: dark light;
+}
+
+body {
+  @apply bg-neutral-950 text-neutral-100 antialiased;
+}
+
+@media (prefers-color-scheme: light) {
+  body {
+    @apply bg-neutral-50 text-neutral-900;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-neutral-800 bg-neutral-900/60 p-4;
+  }
+  .card h2 {
+    @apply mb-2 font-semibold;
+  }
+  .field {
+    @apply rounded-md border border-neutral-700 bg-neutral-950 px-2 py-1 font-mono;
+  }
+  button {
+    @apply rounded-md bg-violet-600 px-3 py-1 font-medium text-white hover:bg-violet-500;
+  }
+}

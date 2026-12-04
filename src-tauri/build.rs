@@ -1,0 +1,30 @@
+fn main() {
+    let mut attributes = tauri_build::Attributes::new();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Tauri embeds its Common Controls v6 manifest only in the app binary.
+        // Test binaries link the same comctl32 imports and fail to start
+        // without it, so embed one manifest in every target instead.
+        let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+            .join("windows-app-manifest.xml");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+        attributes = attributes.windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest());
+    }
+    // Only commands listed here exist as permissions; capabilities/main.json
+    // grants them to the main window explicitly.
+    tauri_build::try_build(attributes.app_manifest(tauri_build::AppManifest::new().commands(&[
+        "probe_status",
+        "request_accessibility",
+        "set_autotype_text",
+        "autotype_after_delay",
+        "validate_chord",
+        "crypto_selftest",
+        "set_capture_exclusion",
+        "copy_sensitive",
+        "webauthn_info",
+        "webauthn_prf_probe",
+        "hello_sign_probe",
+    ])))
+    .expect("Tauri build configuration failed");
+}

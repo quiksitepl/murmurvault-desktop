@@ -31,9 +31,71 @@ jobs:
           toolchain: "1.98.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The app crate embeds ../ui-dist at compile time.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run ui:build
       - name: rustfmt
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: tests (incl. golden crypto vectors)
         run: cargo test --workspace --locked
+
+  frontend:
+    name: Frontend
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: typecheck
+        run: npm run typecheck
+      - name: vitest
+        run: npm test
+
+  bundle:
+    # Unsigned debug bundles for the M0 probes. No signing, no secrets, no
+    # release environment: PR workflows never touch release credentials.
+    name: Debug bundle (${{ matrix.os }})
+    needs: [rust, frontend]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: tauri build --debug
+        run: npm run build:debug
+      - name: Upload macOS bundle
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: murmurvault-dev-macos
+          path: target/debug/bundle/dmg/*.dmg
+          retention-days: 14
+      - name: Upload Windows bundle
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: murmurvault-dev-windows
+          path: |
+            target/debug/bundle/nsis/*.exe
+            target/debug/murmurvault-desktop.exe
+          retention-days: 14

@@ -1,0 +1,21 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Main window: only this app's own commands and event listening. No filesystem, shell, HTTP or remote origins; the webview never fetches (plan Q18).",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-probe-status",
+    "allow-request-accessibility",
+    "allow-set-autotype-text",
+    "allow-autotype-after-delay",
+    "allow-validate-chord",
+    "allow-crypto-selftest",
+    "allow-set-capture-exclusion",
+    "allow-copy-sensitive",
+    "allow-webauthn-info",
+    "allow-webauthn-prf-probe",
+    "allow-hello-sign-probe"
+  ]
+}
