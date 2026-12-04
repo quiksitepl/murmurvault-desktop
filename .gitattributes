@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.json -text
+*.sha256 -text
+*.png binary
+*.ico binary
+*.icns binary

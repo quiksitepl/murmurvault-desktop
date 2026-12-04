@@ -1,0 +1,10 @@
+/target
+node_modules/
+/dist
+/ui-dist
+*.log
+.DS_Store
+# Windows packaging (local dev certs never get committed)
+/msix/dist
+*.pfx
+*.cer

@@ -1,0 +1,113 @@
+{
+    "version": 1,
+    "generator": "resources/js/vault/crypto/__tests__/teamCryptoVectors.test.ts",
+    "regenerate": "GENERATE_TEAM_CRYPTO_VECTORS=1 npx vitest run resources/js/vault/crypto/__tests__/teamCryptoVectors.test.ts",
+    "conventions": {
+        "encoding": "Binary values are base64url WITHOUT padding (libsodium URLSAFE_NO_PADDING). *_hex fields are raw bytes the server never sees.",
+        "member_key": "Each member has a member key (MemK) handled exactly like a Private vault MK: wrapped by the Argon2id passphrase KEK (mk_wrapped_by_passphrase, no AAD) and by passkey PRF KEKs (subkey 1, context \"vaultkdf\"). verifier = MemK-wrapped \"murmurvault.verifier.v1\".",
+        "identity": "identity_seed_wrapped = MemK-wrapped 32-byte seed with AAD \"t1:identity\". Box keypair = crypto_box_seed_keypair(crypto_kdf_derive_from_key(32, 1, \"mvteam01\", seed)); sign keypair = crypto_sign_seed_keypair(crypto_kdf_derive_from_key(32, 2, \"mvteam01\", seed)).",
+        "fingerprint": "BLAKE2b-128 of \"mv-team-fp:v1\" ∥ sign_pk ∥ box_pk; five groups, each = (b[3i]<<16 | b[3i+1]<<8 | b[3i+2]) mod 10000, zero-padded to 4 digits, joined by spaces.",
+        "top_key": "tk_wrapped_by_passkey holds the member TOP SEED wrapped by the PRF KEK (subkey 2). Top keypair = crypto_box_seed_keypair(crypto_kdf_derive_from_key(32, 3, \"mvteam01\", top_seed)). top_public_key_signature = Ed25519 detached signature of UTF-8 \"t1:top-key:{vault_id}:{member_id}:\" ∥ top_pk.",
+        "sealed_key": "Sealed keys are standard crypto_box_seal boxes. Plaintext = 32-byte key ∥ UTF-8 context; reject unless the context matches exactly. Contexts: \"t1:vault:{vault_id}:{key_version}\" (vault key, to box pk), \"t1:vault-top:{vault_id}:{key_version}\" (vault top key, to top pk), \"t1:secret:{vault_id}:{uid}\" (entry data key, to box pk), \"t1:secret-top:{vault_id}:{uid}\" (entry value key, to top pk).",
+        "wrapped_key": "Entry keys wrapped by the vault key / vault top key: nonce(24) ∥ XChaCha20-Poly1305 ciphertext, with AAD \"t1:{vault_id}:{uid}:key:{key_version}\" / \"t1:{vault_id}:{uid}:top-key:{key_version}\".",
+        "payloads": "Soft payload = AEAD under the entry data key, AAD \"t1:{vault_id}:{uid}:soft\", JSON {name,type,fields}. Top meta = AEAD under the data key, AAD \"t1:{vault_id}:{uid}:top-meta\", JSON {name,type}. Top value = AEAD under the entry VALUE key, AAD \"t1:{vault_id}:{uid}:top-value\", JSON fields.",
+        "access_paths": "Entire-vault members open vault_key_sealed and unwrap key_wrapped; selected members open key_sealed directly. Top values: unwrap top_key_wrapped with the vault top key, or open top_key_sealed with the top keypair."
+    },
+    "vault_id": 41,
+    "member_id": 7,
+    "keys": {
+        "member_key_hex": "1d1114812cbb4f32fd39775fea12810cae8de8185d60da87f55d040f2683ed22",
+        "identity_seed_hex": "0916b1285f42d8e5ce46fd641a1f4f144a722217e4fffcdbbd6026c6cd2b782d",
+        "top_seed_hex": "d5eacd7ea3616a569567f2e57db2db502d818aade6395dd9ef10e53c3f8bac74",
+        "vault_key_hex": "09f41d60d624e4d5fb8f6e9faf337ba46eed4a753fceb30dd1a7b3a084a06a5b",
+        "vault_top_key_hex": "7eee134a6a7cdaf0d1cf4823c652a88181fd70d71ddd90ddde8146a1e76759d3",
+        "rotated_vault_key_hex": "7d6cc66a458473bb26dec53975aa5eff1b5b4cba9e384c4767bdeca44638cb28",
+        "soft_data_key_hex": "5bbdeaa1894b3fe793071943b2e4642dd303be0bd813c05380844dcbee6c5570",
+        "top_data_key_hex": "3493b4cad3e5c1d2363371f136786be9137344cff8831f81574fc917370f5082",
+        "top_value_key_hex": "f90c41aa741b249fc7beacf5177228b82b1b1826d4709565af5dc7844b892bbe"
+    },
+    "membership": {
+        "passphrase": "Zażółć gęślą jaźń · team passphrase 7",
+        "kdf_salt": "dUS1KX1eRhhebWYCzyyEDA",
+        "kdf_params": {
+            "algo": "argon2id",
+            "ops": 3,
+            "mem": 268435456,
+            "alg": 2
+        },
+        "mk_wrapped_by_passphrase": "CN8bffGxkHPRFowvasRKpmgDkx4S56p8CYDb1prqDx8H6cDWN5yLP6woEtJh7XTwc_ra1o_9SDU7JYddHz3m0DfGMEoPaHmP",
+        "verifier": "AGCyrh35kQMA6F-DRkQgJjMRsCfx4eMrsh3dvFVT6KEkgYJTrQm0Dj6_tA13GAt9j7aNjkbJ7fSgV7V_InOf",
+        "identity_seed_wrapped": "OTJCQrE2NHaQ12miMS4019BfsptZxERy9VY_SoXIxhq-Z6U0wX_Hn8zIRlM8l0pEjRKHNH46L_-7YcLiQgnwAIVJkmfVZSfh",
+        "box_public_key": "oPwTBsxVXlfQCZgLJ7xattuefispF-pH5IUNWHpf1Xc",
+        "sign_public_key": "8gPC8oICFWhBlg65i9Zue4Q_T19Pn9a1UgxleW83eG4",
+        "fingerprint": "6510 8878 5050 6128 1052",
+        "prf_output_hex": "6797cc939edc73002b374ca4e21cf744287c91c4ef84501e1a201552e480893a",
+        "prf_salt": "P9IoC3hlsIWa-4Bo8BcdstqQZio2KlRF9vb8HeWascA",
+        "mk_wrapped_by_passkey": "0G1T2XLxmqxFtwS-DvblfshxQJkaEiGKYkDmAwQT877i3E_Ke_Qsz3m2pLUyU2sLUyRV_AkMy-PpRo_26RQb6g_Ywe9g0UDa",
+        "tk_wrapped_by_passkey": "oZ6kyUkX-3J3M78-XRtCyysQa9Xur-eUnp-yw1-XEvw40B3EA2wm-O7kbMEucx_QbM6pKF8PKm_dNn2Aok-fip61uzfAmzj1",
+        "top_public_key": "biucrfEphP0AXcIZBaHgYcCnEk6aqOlwby-LAn3g1wM",
+        "top_public_key_signature": "xUo7SrdCP_hSLje2-yBuTEJ8ElwXjT4A8IbgqIzpdH8v2WDv8wpDS82ntafSOqH13HPh99us5GxyPXGWU9P4CA",
+        "vault_key_sealed": "vQC8dcFPWAKn8RMQIpjcqRyhlB25f1f0Ihjr3ETI32tQGXlvFpDumZhs80Wz1WFZQ0CJbtYtvUZOT7B_AweAGcxqUBrLDkTB-A2CY735E5BeYJTR19Vujp4zA7y1",
+        "vault_top_key_sealed": "XIi3drHDFGqSsv8u7RNf3f9rmb1jkYwEz4y9u7Htz06w9WZ6uyc-enfo3YvTg6qz46rMjvLBqZjtj2v-oHXfo6IqjVAMSmuA7lMH_qcvmxjjON8vgXpX3gYOHFtMKJ-_pA"
+    },
+    "secrets": [
+        {
+            "id": "soft_api_key",
+            "uid": "i8yuorovPCk9aefQNXjwBA",
+            "tier": "soft",
+            "key_version": 1,
+            "payload": {
+                "ct": "-b3wNl0x_hulI0kadgh-eDDlqh8-pj6dqNLn3JR7JQCSa1FQL3XNr6MzNxlfcU2xndZRul4hv-eF8XoLvscCN1MkcPmpOFeF35rwAVsWoX0bZ7sL1KSyRRNPUvAO2i2spN6H-F74qZAPy7lWR-e2-eT_CBW-7ft6unzxMEh5VdOrkQ",
+                "nonce": "-CkAzCOhAM36RdOgvClqtF3y3sL4uCM-"
+            },
+            "key_wrapped": "Vzq35Frzj4tzYN191Csv0dsuLWMeqBRNyxGVfBpmvEWq_9KDC5INj4ka7nmwrt71j-ygWHa-ugMaK_b-VvfVII2wfOfd-K3b",
+            "top_key_wrapped": null,
+            "key_sealed": "foU2TIG64_uKqi22Yyp_-BgX30SQITvvK3YDqbvh5mzWsc_oLMmtoknVrEfFPNqY08nNuSaPwVpEJdaToOG5P-AippXZyyrrjX3BZkbvIMi1fQ6lQIP55RFYuQ0ATivLOKLWcbAnWrduaH_Jg9eLlI0mBg",
+            "top_key_sealed": null,
+            "expected": {
+                "type": "api_key",
+                "name": "Shared deploy key",
+                "fields": {
+                    "value": "sk_team_ŻÓŁW_0420",
+                    "notes": "Rotate quarterly"
+                }
+            }
+        },
+        {
+            "id": "top_login",
+            "uid": "7dPCuZCkUPntyGmq69FJ2A",
+            "tier": "top",
+            "key_version": 1,
+            "payload": {
+                "meta": {
+                    "ct": "n9wRFLNuJUTdmbg07GRspP_AEDg7HM_5mdgtq-Kjf5JZos4EHJ47ImYE1snLtqamnP1jl62XeeuMoQ",
+                    "nonce": "W0Ct1p9LrLxBO6SEELcVxUJbCJDT1be3"
+                },
+                "value": {
+                    "ct": "IQ3AeC6d01DuLT8GZPSDs8ny6SmHzzPsUw2i9VfQS_3Ur1sJCBIeMQ-prIbNKpVh0xraA7ZhPOHBVzWBYc_46S_fK1DIouS-fVnHqNi2kb7m8Y1WYYHvoJzecAsptblc4B8gnZhNnRUo6M8ySl2oBaI-H-G20heHMLVW8of1og",
+                    "nonce": "Z9qUeIT5fwOsZkWwoE71EDOKWzNAVZqW"
+                }
+            },
+            "key_wrapped": "9qrBscOu9JR1oIbiZIb0ONdq__pxl9V4S5IvuyvQGt8c-YvwNleZn5TDaHyUKM3oKdBfWxrURN9rJwL0MoY9jcQT-tqTb4WG",
+            "top_key_wrapped": "r8JMK6m4eT6B-loeHgPLby7CZietBShdPZ5BSspT-PTPaIlGpRinQgMraWjiTWbQA5dcck2V1rYIDOh-yxJBQx93QMxNDytX",
+            "key_sealed": "cKRqJ1dBgVnqvBQgeAekfXT5sERwnogWFvRoU1-vrBSRLd9omncDhOs2DVbcaxdA-kVPsYYq1hvtt0nF6BGfEL_EaOLMcPYI26gVLNMsdClXiVHiRi285eNPpNJOh8GYGnifAogoYYM1svsXpaQDwBgxYg",
+            "top_key_sealed": "mueFckYPP6b9l7UQzPl_n_YtozVL3XbldePRg7LFcx6dFxUyv8KN_4mce1MfNAlcg2BTayjLsKdaF0GMzTJoiqi5haLbnsFaf6rUvZBczDKKS06JOvChHbIYk22aTzDOd6DsRmLR06r1EK6bdxsLY8TbjzmKq8M",
+            "expected": {
+                "name": "Root AWS account",
+                "type": "login"
+            },
+            "expected_value": {
+                "username": "root@example.com",
+                "password": "top-ŚEKRET-team",
+                "url": "https://signin.aws.amazon.com/",
+                "notes": ""
+            }
+        }
+    ],
+    "rekey": {
+        "key_version": 2,
+        "vault_key_sealed": "UskT4I53h4Iv97bYBv3WMfE0NgUBDMKE68Pf7ncGeR3BbH-XlwoPD_xR2X6uMa9vGqsHEaW93GeyrY_k6SzR5PbyZpmw5Z7SfcUfoIygWU7ICatLyF37vyc1BJdc",
+        "uid": "i8yuorovPCk9aefQNXjwBA",
+        "key_wrapped": "IWshPhM6tHZZpWK6FXoqqXxO-qTmn9NtSlDlp5f-tmwoHBPW7KUlvsCNzCLiUpL2JxJe1T9zfViSGZuUDXFMlMLNBYJGS19D"
+    }
+}
