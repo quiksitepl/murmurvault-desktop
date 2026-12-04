@@ -70,7 +70,8 @@ impl RngCore for WebGeneratorRng {
         let seed = Blake2b::<U32>::digest(format!("{}:{}", self.prefix, self.counter).as_bytes());
         self.counter += 1;
         dest.fill(0);
-        ChaCha20::new(&seed, b"LibsodiumDRG".into()).apply_keystream(dest);
+        let seed: [u8; 32] = seed.into();
+        ChaCha20::new(&seed.into(), b"LibsodiumDRG".into()).apply_keystream(dest);
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {

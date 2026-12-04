@@ -53,19 +53,166 @@ pub struct TopMeta {
     pub kind: String,
 }
 
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// The web decodes plaintext with `TextDecoder`, which drops a leading BOM.
+pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+}
+
 /// Parses a decrypted UTF-8 JSON payload. The plaintext buffer is zeroed when
 /// the caller drops it.
 ///
-/// Known limit (M1): serde_json's scratch buffer for strings with escapes is
+/// Accepts what the web's `JSON.parse(TextDecoder.decode(bytes))` accepts: a
+/// leading BOM is skipped, and a lone UTF-16 surrogate escape (which
+/// `JSON.stringify` emits for a lone surrogate) becomes U+FFFD, because a
+/// Rust `String` cannot hold it. Display and copy are lossy for such a value;
+/// M3 must not write it back unedited.
+///
+/// Known limits (M1): serde_json's scratch buffer for strings with escapes is
 /// not zeroed, and unknown top-level keys are dropped (M3 must preserve them
 /// before editing).
 pub fn parse<T: DeserializeOwned>(plaintext: &SecretBytes) -> Result<T> {
-    serde_json::from_slice(plaintext.expose()).map_err(|_| CryptoError::Record)
+    let json = strip_bom(plaintext.expose());
+    match serde_json::from_slice(json) {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            let repaired = replace_lone_surrogates(json);
+            serde_json::from_slice(&repaired).map_err(|_| CryptoError::Record)
+        }
+    }
 }
 
-/// Serialises a record to the UTF-8 JSON bytes that get encrypted.
+fn hex4(bytes: &[u8]) -> Option<u16> {
+    let text = std::str::from_utf8(bytes.get(..4)?).ok()?;
+    u16::from_str_radix(text, 16).ok()
+}
+
+/// Rewrites `\uD800`–`\uDFFF` escapes that are not part of a valid
+/// surrogate pair to `\uFFFD`. Only touches escapes inside JSON strings.
+fn replace_lone_surrogates(json: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(json.len()));
+    let mut i = 0;
+    let mut in_string = false;
+    while i < json.len() {
+        let b = json[i];
+        if !in_string {
+            in_string = b == b'"';
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = false;
+                out.push(b);
+                i += 1;
+            }
+            b'\\' if json.get(i + 1) == Some(&b'u') => match hex4(&json[i + 2..]) {
+                Some(0xD800..=0xDBFF) => {
+                    let low = (json.get(i + 6) == Some(&b'\\') && json.get(i + 7) == Some(&b'u'))
+                        .then(|| hex4(&json[i + 8..]))
+                        .flatten();
+                    if matches!(low, Some(0xDC00..=0xDFFF)) {
+                        out.extend_from_slice(&json[i..i + 12]);
+                        i += 12;
+                    } else {
+                        out.extend_from_slice(b"\\uFFFD");
+                        i += 6;
+                    }
+                }
+                Some(0xDC00..=0xDFFF) => {
+                    out.extend_from_slice(b"\\uFFFD");
+                    i += 6;
+                }
+                _ => {
+                    let end = (i + 6).min(json.len());
+                    out.extend_from_slice(&json[i..end]);
+                    i = end;
+                }
+            },
+            b'\\' => {
+                let end = (i + 2).min(json.len());
+                out.extend_from_slice(&json[i..end]);
+                i = end;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A `Write` sink that never frees plaintext unwiped: when it must grow it
+/// copies into a new zeroizing buffer and the old one is wiped on drop.
+struct ZeroizingWriter(Zeroizing<Vec<u8>>);
+
+impl std::io::Write for ZeroizingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let needed = self.0.len() + data.len();
+        if needed > self.0.capacity() {
+            let mut bigger = Zeroizing::new(Vec::with_capacity(needed.max(self.0.capacity() * 2)));
+            bigger.extend_from_slice(&self.0);
+            self.0 = bigger;
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialises a record to the UTF-8 JSON bytes that get encrypted. Every
+/// intermediate buffer is wiped, including on error.
 pub fn to_json<T: Serialize>(record: &T) -> Result<Zeroizing<Vec<u8>>> {
-    serde_json::to_vec(record)
-        .map(Zeroizing::new)
-        .map_err(|_| CryptoError::Record)
+    let mut writer = ZeroizingWriter(Zeroizing::new(Vec::with_capacity(512)));
+    serde_json::to_writer(&mut writer, record).map_err(|_| CryptoError::Record)?;
+    Ok(writer.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_str(json: &[u8]) -> Result<SoftRecord> {
+        parse(&SecretBytes::new(json.to_vec()))
+    }
+
+    #[test]
+    fn leading_bom_is_ignored_like_text_decoder() {
+        let mut json = UTF8_BOM.to_vec();
+        json.extend_from_slice(br#"{"name":"n","type":"api_key","fields":{"value":"v"}}"#);
+        assert_eq!(parse_str(&json).unwrap().fields["value"].expose(), "v");
+    }
+
+    #[test]
+    fn lone_surrogates_become_replacement_characters() {
+        // JSON.stringify("a\uD800b") === '"a\\ud800b"'
+        let json =
+            br#"{"name":"x\ud800y","type":"login","fields":{"password":"\udfff","ok":"\ud83d\udd10","esc":"\\ud800"}}"#;
+        let record = parse_str(json).unwrap();
+        assert_eq!(record.name.expose(), "x\u{FFFD}y");
+        assert_eq!(record.fields["password"].expose(), "\u{FFFD}");
+        assert_eq!(record.fields["ok"].expose(), "🔐");
+        // An escaped backslash followed by "ud800" is literal text, untouched.
+        assert_eq!(record.fields["esc"].expose(), "\\ud800");
+    }
+
+    #[test]
+    fn to_json_round_trips_and_grows() {
+        let mut fields = Fields::new();
+        fields.insert("password".into(), SecretString::new("ż".repeat(2000)));
+        let record = SoftRecord {
+            name: SecretString::new("n".into()),
+            kind: "login".into(),
+            fields,
+        };
+        let json = to_json(&record).unwrap();
+        assert!(json.len() > 512);
+        assert_eq!(parse_str(&json).unwrap(), record);
+    }
 }

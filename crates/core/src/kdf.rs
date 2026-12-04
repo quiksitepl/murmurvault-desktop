@@ -70,8 +70,10 @@ pub fn derive_kek(passphrase: &[u8], salt: &[u8], params: &KdfParams) -> Result<
     let argon_params = Params::new(m_cost, t_cost, 1, Some(KEY_LEN)).map_err(|_| CryptoError::KdfParams)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
 
-    // Allocate the 256 MiB ourselves so running out of memory is an error the
-    // UI can explain ("use a passkey"), not a process abort.
+    // Allocate the block memory ourselves so an allocator refusal is an error
+    // the UI can explain ("use a passkey") instead of a process abort. This
+    // does not cover an overcommitting OS killing the process when the pages
+    // are touched; the app runs one derivation at a time (M1 enforces that).
     let mut blocks: Vec<Block> = Vec::new();
     blocks
         .try_reserve_exact(argon.params().block_count())
@@ -94,7 +96,7 @@ pub fn kdf_derive(key: &Key32, subkey_id: u64, context: &[u8; 8]) -> Key32 {
     let mut personal = [0u8; 16];
     personal[..8].copy_from_slice(context);
     let mac = <Blake2bMac<U32> as Mac>::finalize(
-        Blake2bMac::<U32>::new_with_salt_and_personal(key.expose(), &salt, &personal)
+        Blake2bMac::<U32>::new_with_salt_and_personal(Some(key.expose()), &salt, &personal)
             .expect("32-byte key and 16-byte salt/personal are valid for BLAKE2b"),
     );
     let mut bytes = mac.into_bytes();

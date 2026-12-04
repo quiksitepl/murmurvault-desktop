@@ -47,8 +47,10 @@ pub fn aad_for(uid: &str, tier: Tier) -> Vec<u8> {
 /// Checks `verifier` against an unwrapped master key (or team member key).
 pub fn check_verifier(master_key: &Key32, verifier: &str) -> Result<()> {
     let plaintext = aead::unwrap(master_key, verifier, None).map_err(|_| CryptoError::Verifier)?;
+    // The web compares TextDecoder output, which drops a leading BOM.
+    let actual = record::strip_bom(plaintext.expose());
     let expected = VERIFIER_PLAINTEXT.as_bytes();
-    if plaintext.len() == expected.len() && bool::from(plaintext.expose().ct_eq(expected)) {
+    if actual.len() == expected.len() && bool::from(actual.ct_eq(expected)) {
         Ok(())
     } else {
         Err(CryptoError::Verifier)

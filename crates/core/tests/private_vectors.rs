@@ -342,17 +342,35 @@ fn rejects_out_of_range_kdf_params_before_hashing() {
 }
 
 #[test]
-fn rejects_malformed_base64_and_short_blobs() {
-    let k = murmurvault_core::Key32::from_bytes([7u8; 32]);
-    // Padding, standard alphabet and truncation are all errors, as in libsodium.
-    for bad in [
-        "AAAA=",
-        "ab+/",
-        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "A",
-    ] {
-        assert!(aead::unwrap(&k, bad, None).is_err(), "{bad}");
+fn base64url_decoding_is_as_strict_as_libsodium() {
+    // Padding, the standard alphabet, whitespace, impossible lengths and
+    // non-canonical trailing bits ("AB": low 4 bits set) are all rejected.
+    for bad in ["AA==", "AAA=", "ab+/", "ab/c", "AA AA", "AAAA\n", "A", "AB", "AAB"] {
+        assert_eq!(encoding::from_b64(bad).unwrap_err(), CryptoError::Encoding, "{bad:?}");
     }
+    assert_eq!(encoding::from_b64("AA").unwrap(), [0u8]);
+    assert_eq!(encoding::from_b64("-_8").unwrap(), [0xfb, 0xff]);
+    assert_eq!(encoding::from_b64("").unwrap(), Vec::<u8>::new());
+}
+
+#[test]
+fn absent_and_empty_aad_are_the_same_to_libsodium() {
+    let mut rng = rand_core::OsRng;
+    let k = murmurvault_core::Key32::from_bytes([9u8; 32]);
+    let c = aead::encrypt(&mut rng, &k, b"x", None);
+    assert_eq!(aead::decrypt(&k, &c, Some(b"")).unwrap().expose(), b"x");
+    let w = aead::wrap(&mut rng, &k, b"y", Some(b""));
+    assert_eq!(aead::unwrap(&k, &w, None).unwrap().expose(), b"y");
+}
+
+#[test]
+fn rejects_short_blobs_and_bad_nonces() {
+    let k = murmurvault_core::Key32::from_bytes([7u8; 32]);
+    // Decodes fine, but shorter than nonce + tag.
+    assert_eq!(
+        aead::unwrap(&k, &encoding::to_b64(&[0u8; 39]), None).unwrap_err(),
+        CryptoError::Decrypt
+    );
     let short = Cipher {
         ct: encoding::to_b64(&[0u8; 15]),
         nonce: encoding::to_b64(&[0u8; 24]),

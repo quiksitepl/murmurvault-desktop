@@ -10,8 +10,7 @@ use murmurvault_core::private::{check_verifier, VERIFIER_PLAINTEXT};
 use murmurvault_core::record::{Fields, SoftRecord, TopMeta};
 use murmurvault_core::team::{
     self, aad, context, derive_identity, key_fingerprint, open_identity, open_sealed_key, open_team_keys,
-    secret_key_for, sign_top_public_key, top_key_pair_from_seed, verify_top_public_key, EntryKeys, MemberScope,
-    TeamKeyContext, TopRelease,
+    secret_key_for, top_key_pair_from_seed, verify_top_public_key, EntryKeys, MemberScope, TeamKeyContext, TopRelease,
 };
 use murmurvault_core::{encoding, CryptoError};
 use serde_json::{json, Value};
@@ -264,8 +263,21 @@ fn decrypts_every_entry_through_both_access_paths() {
             let record = team::open_soft(&via_vault_key, vault_id, uid, &cipher(&x["payload"])).unwrap();
             let expected: SoftRecord = serde_json::from_value(x["expected"].clone()).unwrap();
             assert_eq!(record, expected);
-            // Private-vault AAD must not open a team payload.
-            assert!(team::open_top_meta(&via_vault_key, vault_id, uid, &cipher(&x["payload"])).is_err());
+            // Neither the private-vault AAD nor another team tier opens it.
+            let private_aad = murmurvault_core::private::aad_for(uid, murmurvault_core::private::Tier::Soft);
+            assert_eq!(
+                aead::decrypt(&via_vault_key, &cipher(&x["payload"]), Some(&private_aad)).unwrap_err(),
+                CryptoError::Decrypt
+            );
+            assert_eq!(
+                aead::decrypt(
+                    &via_vault_key,
+                    &cipher(&x["payload"]),
+                    Some(&aad::top_meta(vault_id, uid))
+                )
+                .unwrap_err(),
+                CryptoError::Decrypt
+            );
         } else {
             assert_eq!(hex_of(&via_vault_key), s(&v["keys"]["top_data_key_hex"]));
             let meta = team::open_top_meta(&via_vault_key, vault_id, uid, &cipher(&x["payload"]["meta"])).unwrap();
@@ -510,7 +522,7 @@ fn reproduces_the_web_generator_byte_for_byte() {
         "mk_wrapped_by_passkey": aead::wrap(&mut rng, &derive_kek_from_prf(&prf_output, PrfPurpose::MasterKey).unwrap(), member_key.expose(), None),
         "tk_wrapped_by_passkey": aead::wrap(&mut rng, &derive_kek_from_prf(&prf_output, PrfPurpose::TopKey).unwrap(), top_seed.expose(), None),
         "top_public_key": top_pk,
-        "top_public_key_signature": sign_top_public_key(&identity.sign, vault_id, member_id, top_pair.public_key()),
+        "top_public_key_signature": identity.sign_top_public_key(vault_id, member_id, top_pair.public_key()),
         "vault_key_sealed": team::seal_key(&mut rng, &vault_key, &context::vault(vault_id, KEY_VERSION), &box_pk).unwrap(),
         "vault_top_key_sealed": team::seal_key(&mut rng, &vault_top_key, &context::vault_top(vault_id, KEY_VERSION), &top_pk).unwrap(),
     });
@@ -523,4 +535,108 @@ fn reproduces_the_web_generator_byte_for_byte() {
         "key_wrapped": aead::wrap(&mut rng, &rotated_vault_key, soft_dek.expose(), Some(&aad::key(vault_id, &soft_uid, 2))),
     });
     assert_eq!(rekey, v["rekey"]);
+}
+
+#[test]
+fn access_path_precedence_and_version_fallback_match_the_web() {
+    let v = vectors();
+    let entire = context_for(&v, true);
+    let soft = secret(&v, "soft_api_key");
+    let top = secret(&v, "top_login");
+    let uid = s(&soft["uid"]);
+    let expected = s(&v["keys"]["soft_data_key_hex"]);
+
+    // Both present: the member's own sealed copy wins, even over a broken wrap.
+    let k = secret_key_for(
+        &entire,
+        EntryKeys {
+            uid,
+            key_version: Some(1),
+            key_wrapped: Some("AAAA"),
+            key_sealed: opt(&soft["key_sealed"]),
+        },
+    )
+    .unwrap();
+    assert_eq!(hex_of(&k), expected);
+
+    // A non-empty but wrong sealed copy is a hard failure, not a fallback.
+    let err = secret_key_for(
+        &entire,
+        EntryKeys {
+            uid,
+            key_version: Some(1),
+            key_wrapped: opt(&soft["key_wrapped"]),
+            key_sealed: opt(&top["key_sealed"]),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, CryptoError::SealContext);
+
+    // An empty sealed copy is "absent" (JS truthiness): fall back to the wrap.
+    let k = secret_key_for(
+        &entire,
+        EntryKeys {
+            uid,
+            key_version: Some(1),
+            key_wrapped: opt(&soft["key_wrapped"]),
+            key_sealed: Some(""),
+        },
+    )
+    .unwrap();
+    assert_eq!(hex_of(&k), expected);
+
+    // key_version absent: falls back to the vault's current version (1).
+    let k = secret_key_for(
+        &entire,
+        EntryKeys {
+            uid,
+            key_version: None,
+            key_wrapped: opt(&soft["key_wrapped"]),
+            key_sealed: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(hex_of(&k), expected);
+    // A wrong explicit version is not silently corrected.
+    assert!(secret_key_for(
+        &entire,
+        EntryKeys {
+            uid,
+            key_version: Some(2),
+            key_wrapped: opt(&soft["key_wrapped"]),
+            key_sealed: None
+        }
+    )
+    .is_err());
+
+    // Top value: empty wrapper string falls through to the grant.
+    let value = cipher(&top["payload"]["value"]);
+    let fields = team::open_top_value(
+        &key(&v["keys"]["top_seed_hex"]),
+        id(&v, "vault_id"),
+        KEY_VERSION,
+        Some(""),
+        s(&top["uid"]),
+        TopRelease {
+            value: &value,
+            top_key_wrapped: Some(""),
+            top_key_sealed: opt(&top["top_key_sealed"]),
+            key_version: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(fields.get("password").unwrap().expose(), "top-ŚEKRET-team");
+
+    // Empty vault_key_sealed for an entire member: no vault key, like the web.
+    let m = &v["membership"];
+    let ctx = open_team_keys(
+        &key(&v["keys"]["member_key_hex"]),
+        id(&v, "vault_id"),
+        KEY_VERSION,
+        MemberScope::Vault,
+        s(&m["identity_seed_wrapped"]),
+        Some(""),
+    )
+    .unwrap();
+    assert!(ctx.vault_key.is_none());
 }

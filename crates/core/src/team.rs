@@ -106,12 +106,20 @@ impl BoxKeyPair {
 /// key (vouches for the top public key). Both zero on drop.
 pub struct Identity {
     pub box_keys: BoxKeyPair,
-    pub sign: SigningKey,
+    /// Private: callers sign through [`Identity::sign_top_public_key`] so no
+    /// copies of the signing key leave this struct.
+    sign: SigningKey,
 }
 
 impl Identity {
     pub fn sign_public_key(&self) -> [u8; 32] {
         self.sign.verifying_key().to_bytes()
+    }
+
+    /// Web `signTopPublicKey`: Ed25519 detached signature, base64url.
+    pub fn sign_top_public_key(&self, vault_id: u64, member_id: u64, top_pk: &[u8]) -> String {
+        let signature: Signature = self.sign.sign(&top_key_signature_message(vault_id, member_id, top_pk));
+        to_b64(&signature.to_bytes())
     }
 }
 
@@ -158,7 +166,7 @@ fn seal_nonce(ephemeral_pk: &[u8], recipient_pk: &[u8]) -> crypto_secretbox::Non
     let mut hasher = Blake2b::<U24>::new();
     hasher.update(ephemeral_pk);
     hasher.update(recipient_pk);
-    hasher.finalize()
+    crypto_secretbox::Nonce::clone_from_slice(&hasher.finalize())
 }
 
 /// Web `sealBytes`: a standard `crypto_box_seal` box, with the ephemeral key
@@ -228,10 +236,21 @@ fn top_key_signature_message(vault_id: u64, member_id: u64, top_pk: &[u8]) -> Ve
     message
 }
 
-/// Web `signTopPublicKey`: Ed25519 detached signature, base64url.
-pub fn sign_top_public_key(sign: &SigningKey, vault_id: u64, member_id: u64, top_pk: &[u8]) -> String {
-    let signature: Signature = sign.sign(&top_key_signature_message(vault_id, member_id, top_pk));
-    to_b64(&signature.to_bytes())
+/// An Ed25519 public key as libsodium's `crypto_sign_verify_detached`
+/// accepts it: y (sign bit cleared) must be < p, as in `ge25519_is_canonical`
+/// (dalek alone would also decode non-canonical encodings), and the point must
+/// not be of small order.
+fn parse_sign_public_key(b64: &str) -> Result<VerifyingKey> {
+    let bytes: [u8; 32] = from_b64_array(b64)?;
+    let y_at_least_p = bytes[31] & 0x7f == 0x7f && bytes[1..31].iter().all(|b| *b == 0xff) && bytes[0] >= 0xed;
+    if y_at_least_p {
+        return Err(CryptoError::Encoding);
+    }
+    let key = VerifyingKey::from_bytes(&bytes).map_err(|_| CryptoError::Encoding)?;
+    if key.is_weak() {
+        return Err(CryptoError::WeakKey);
+    }
+    Ok(key)
 }
 
 /// Web `verifyTopPublicKey`. Checked before sealing anything to a top public
@@ -245,7 +264,7 @@ pub fn verify_top_public_key(
     signature_b64: &str,
 ) -> bool {
     let verify = || -> Result<bool> {
-        let sign_pk = VerifyingKey::from_bytes(&from_b64_array(sign_pk_b64)?).map_err(|_| CryptoError::Encoding)?;
+        let sign_pk = parse_sign_public_key(sign_pk_b64)?;
         let signature = Signature::from_bytes(&from_b64_array(signature_b64)?);
         let top_pk = from_b64(top_pk_b64)?;
         Ok(sign_pk
@@ -270,6 +289,12 @@ pub fn key_fingerprint(sign_pk_b64: &str, box_pk_b64: &str) -> Result<String> {
         })
         .collect();
     Ok(groups.join(" "))
+}
+
+/// The web tests key blobs for truthiness, so an empty string counts as
+/// absent there. Normalise the same way before choosing an access path.
+fn present(blob: Option<&str>) -> Option<&str> {
+    blob.filter(|b| !b.is_empty())
 }
 
 /// A member's keys for one operation (web `TeamKeyContext`). Zeroed on drop.
@@ -300,7 +325,7 @@ pub fn open_team_keys(
     vault_key_sealed: Option<&str>,
 ) -> Result<TeamKeyContext> {
     let identity = open_identity(member_key, identity_seed_wrapped)?;
-    let vault_key = match (scope, vault_key_sealed) {
+    let vault_key = match (scope, present(vault_key_sealed)) {
         (MemberScope::Vault, Some(sealed)) => Some(open_sealed_key(
             sealed,
             &context::vault(vault_id, key_version),
@@ -328,14 +353,14 @@ pub struct EntryKeys<'a> {
 /// Web `secretKeyFor(ctx, secret)`: the member's own sealed copy first, else
 /// via the vault key.
 pub fn secret_key_for(ctx: &TeamKeyContext, entry: EntryKeys<'_>) -> Result<Key32> {
-    if let Some(sealed) = entry.key_sealed {
+    if let Some(sealed) = present(entry.key_sealed) {
         return open_sealed_key(
             sealed,
             &context::secret(ctx.vault_id, entry.uid),
             &ctx.identity.box_keys,
         );
     }
-    if let (Some(wrapped), Some(vault_key)) = (entry.key_wrapped, ctx.vault_key.as_ref()) {
+    if let (Some(wrapped), Some(vault_key)) = (present(entry.key_wrapped), ctx.vault_key.as_ref()) {
         let key_version = entry.key_version.unwrap_or(ctx.key_version);
         return aead::unwrap_key(
             vault_key,
@@ -365,7 +390,7 @@ pub fn open_vault_top_key(
     key_version: u64,
     vault_top_key_sealed: Option<&str>,
 ) -> Result<Key32> {
-    let sealed = vault_top_key_sealed.ok_or(CryptoError::NoKey)?;
+    let sealed = present(vault_top_key_sealed).ok_or(CryptoError::NoKey)?;
     let top_pair = top_key_pair_from_seed(top_seed);
     open_sealed_key(sealed, &context::vault_top(vault_id, key_version), &top_pair)
 }
@@ -388,11 +413,11 @@ pub fn open_top_value(
     uid: &str,
     release: TopRelease<'_>,
 ) -> Result<Fields> {
-    let value_key = if let Some(wrapped) = release.top_key_wrapped {
+    let value_key = if let Some(wrapped) = present(release.top_key_wrapped) {
         let vault_top_key = open_vault_top_key(top_seed, vault_id, vault_key_version, vault_top_key_sealed)?;
         let key_version = release.key_version.unwrap_or(vault_key_version);
         aead::unwrap_key(&vault_top_key, wrapped, Some(&aad::top_key(vault_id, uid, key_version)))?
-    } else if let Some(sealed) = release.top_key_sealed {
+    } else if let Some(sealed) = present(release.top_key_sealed) {
         let top_pair = top_key_pair_from_seed(top_seed);
         open_sealed_key(sealed, &context::secret_top(vault_id, uid), &top_pair)?
     } else {
@@ -400,4 +425,53 @@ pub fn open_top_value(
     };
     let plaintext = aead::decrypt(&value_key, release.value, Some(&aad::top_value(vault_id, uid)))?;
     record::parse(&plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LE encoding of p + y0: a non-canonical y that libsodium rejects.
+    fn non_canonical(y0: u8) -> [u8; 32] {
+        let mut b = [0xffu8; 32];
+        b[0] = 0xed + y0;
+        b[31] = 0x7f;
+        b
+    }
+
+    #[test]
+    fn non_canonical_signing_keys_are_rejected_before_decoding() {
+        for y0 in 0..19 {
+            assert_eq!(
+                parse_sign_public_key(&to_b64(&non_canonical(y0))).unwrap_err(),
+                CryptoError::Encoding,
+                "y0 = {y0}"
+            );
+        }
+        // Sign bit set does not make it canonical.
+        let mut with_sign = non_canonical(2);
+        with_sign[31] |= 0x80;
+        assert_eq!(
+            parse_sign_public_key(&to_b64(&with_sign)).unwrap_err(),
+            CryptoError::Encoding
+        );
+    }
+
+    #[test]
+    fn small_order_signing_keys_are_rejected() {
+        // y = 1: the identity point.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        assert_eq!(
+            parse_sign_public_key(&to_b64(&identity)).unwrap_err(),
+            CryptoError::WeakKey
+        );
+    }
+
+    #[test]
+    fn empty_blobs_count_as_absent() {
+        assert_eq!(present(Some("")), None);
+        assert_eq!(present(Some("x")), Some("x"));
+        assert_eq!(present(None), None);
+    }
 }

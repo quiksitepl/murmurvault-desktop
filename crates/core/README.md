@@ -14,8 +14,19 @@ dependency; `cargo test -p murmurvault-core` runs everywhere.
 | Team identity | `crypto_kdf` context `mvteam01` (1 box, 2 sign, 3 top) → `crypto_box_seed_keypair` / Ed25519 |
 | Sealed keys | standard `crypto_box_seal` boxes, plaintext = key ∥ context, context checked in constant time |
 
-All of it is pure Rust (RustCrypto + dalek). Keys live in `Key32` /
-`SecretBytes`, which zero on drop and redact `Debug`.
+All of it is pure Rust (RustCrypto + dalek, with their `zeroize` features on
+so BLAKE2b/SHA-512/Poly1305 state is wiped). Keys live in `Key32` /
+`SecretBytes`, which zero on drop and redact `Debug`; record JSON is built in
+a writer that wipes every buffer it outgrows.
+
+Decoding follows the web's `TextDecoder` + `JSON.parse`: a leading BOM is
+ignored, and lone UTF-16 surrogate escapes become U+FFFD (a Rust `String`
+cannot hold them). Empty key blobs count as absent, like JS truthiness.
+Ed25519 public keys must be canonical and not small-order, as in libsodium.
+
+Known limits for M1: no `mlock`/`VirtualLock` yet; serde_json's parse scratch
+buffer is not wiped; unknown record keys are dropped (M3 must keep them);
+stack temporaries inside dependencies are not wiped.
 
 ## Golden vectors
 
