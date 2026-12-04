@@ -14,19 +14,27 @@ dependency; `cargo test -p murmurvault-core` runs everywhere.
 | Team identity | `crypto_kdf` context `mvteam01` (1 box, 2 sign, 3 top) → `crypto_box_seed_keypair` / Ed25519 |
 | Sealed keys | standard `crypto_box_seal` boxes, plaintext = key ∥ context, context checked in constant time |
 
-All of it is pure Rust (RustCrypto + dalek, with their `zeroize` features on
-so BLAKE2b/SHA-512/Poly1305 state is wiped). Keys live in `Key32` /
+All of it is pure Rust (RustCrypto + dalek). `zeroize` is enabled where the
+crates offer it: our own BLAKE2b (crypto_kdf, generichash) and SHA-512
+(box seed keypair) state, and Poly1305 inside both AEADs, are wiped on drop.
+Not covered: ed25519-dalek's internal SHA-512 (sha2 0.10, no zeroize) and
+Argon2's internal BLAKE2b (blake2 0.10), and stack temporaries inside these
+crates (e.g. BLAKE2b's padded key block during construction/finalisation).
+Replacing them would mean hand-rolling primitives and risking libsodium
+parity; accepted for M0, revisit with mlock/VirtualLock in M1. Keys live in `Key32` /
 `SecretBytes`, which zero on drop and redact `Debug`; record JSON is built in
 a writer that wipes every buffer it outgrows.
 
 Decoding follows the web's `TextDecoder` + `JSON.parse`: a leading BOM is
-ignored, and lone UTF-16 surrogate escapes become U+FFFD (a Rust `String`
-cannot hold them). Empty key blobs count as absent, like JS truthiness.
+ignored, and lone UTF-16 surrogate escapes in string values become U+FFFD (a
+Rust `String` cannot hold them; keys are never rewritten, so such a record
+fails with `E_RECORD` rather than silently merging fields). Empty key blobs count as absent, like JS truthiness.
 Ed25519 public keys must be canonical and not small-order, as in libsodium.
 
 Known limits for M1: no `mlock`/`VirtualLock` yet; serde_json's parse scratch
 buffer is not wiped; unknown record keys are dropped (M3 must keep them);
-stack temporaries inside dependencies are not wiped.
+malformed UTF-8 is rejected where `TextDecoder` would substitute U+FFFD (the
+web never writes it).
 
 ## Golden vectors
 

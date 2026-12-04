@@ -89,57 +89,74 @@ fn hex4(bytes: &[u8]) -> Option<u16> {
 }
 
 /// Rewrites `\uD800`–`\uDFFF` escapes that are not part of a valid
-/// surrogate pair to `\uFFFD`. Only touches escapes inside JSON strings.
+/// surrogate pair to `�`, in string VALUES only. Object keys are left
+/// alone (and still fail to parse) so two distinct keys can never collapse
+/// into one and silently drop a field.
 fn replace_lone_surrogates(json: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut out = Zeroizing::new(Vec::with_capacity(json.len()));
     let mut i = 0;
-    let mut in_string = false;
     while i < json.len() {
-        let b = json[i];
-        if !in_string {
-            in_string = b == b'"';
-            out.push(b);
+        if json[i] != b'"' {
+            out.push(json[i]);
             i += 1;
             continue;
         }
-        match b {
-            b'"' => {
-                in_string = false;
-                out.push(b);
-                i += 1;
-            }
-            b'\\' if json.get(i + 1) == Some(&b'u') => match hex4(&json[i + 2..]) {
-                Some(0xD800..=0xDBFF) => {
-                    let low = (json.get(i + 6) == Some(&b'\\') && json.get(i + 7) == Some(&b'u'))
-                        .then(|| hex4(&json[i + 8..]))
-                        .flatten();
-                    if matches!(low, Some(0xDC00..=0xDFFF)) {
-                        out.extend_from_slice(&json[i..i + 12]);
-                        i += 12;
-                    } else {
-                        out.extend_from_slice(b"\\uFFFD");
+        // A string starts at `i`. Build its repaired form, then decide.
+        let start = i;
+        let mut repaired = Zeroizing::new(vec![b'"']);
+        i += 1;
+        let mut closed = false;
+        while i < json.len() {
+            match json[i] {
+                b'"' => {
+                    repaired.push(b'"');
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                b'\\' if json.get(i + 1) == Some(&b'u') => match hex4(&json[i + 2..]) {
+                    Some(0xD800..=0xDBFF) => {
+                        let low = (json.get(i + 6) == Some(&b'\\') && json.get(i + 7) == Some(&b'u'))
+                            .then(|| hex4(&json[i + 8..]))
+                            .flatten();
+                        if matches!(low, Some(0xDC00..=0xDFFF)) {
+                            repaired.extend_from_slice(&json[i..i + 12]);
+                            i += 12;
+                        } else {
+                            repaired.extend_from_slice(b"\\uFFFD");
+                            i += 6;
+                        }
+                    }
+                    Some(0xDC00..=0xDFFF) => {
+                        repaired.extend_from_slice(b"\\uFFFD");
                         i += 6;
                     }
-                }
-                Some(0xDC00..=0xDFFF) => {
-                    out.extend_from_slice(b"\\uFFFD");
-                    i += 6;
-                }
-                _ => {
-                    let end = (i + 6).min(json.len());
-                    out.extend_from_slice(&json[i..end]);
+                    _ => {
+                        let end = (i + 6).min(json.len());
+                        repaired.extend_from_slice(&json[i..end]);
+                        i = end;
+                    }
+                },
+                b'\\' => {
+                    let end = (i + 2).min(json.len());
+                    repaired.extend_from_slice(&json[i..end]);
                     i = end;
                 }
-            },
-            b'\\' => {
-                let end = (i + 2).min(json.len());
-                out.extend_from_slice(&json[i..end]);
-                i = end;
+                b => {
+                    repaired.push(b);
+                    i += 1;
+                }
             }
-            _ => {
-                out.push(b);
-                i += 1;
-            }
+        }
+        let is_key = closed
+            && json[i..]
+                .iter()
+                .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                .is_some_and(|b| *b == b':');
+        if is_key || !closed {
+            out.extend_from_slice(&json[start..i]);
+        } else {
+            out.extend_from_slice(&repaired);
         }
     }
     out
@@ -200,6 +217,21 @@ mod tests {
         assert_eq!(record.fields["ok"].expose(), "🔐");
         // An escaped backslash followed by "ud800" is literal text, untouched.
         assert_eq!(record.fields["esc"].expose(), "\\ud800");
+    }
+
+    #[test]
+    fn lone_surrogates_in_keys_are_not_repaired_so_fields_cannot_collapse() {
+        let json = br#"{"name":"n","type":"login","fields":{"\ud800":"a","\ud801" : "b"}}"#;
+        assert_eq!(parse_str(json).unwrap_err(), CryptoError::Record);
+        // Truncated input never panics.
+        for cut in [
+            br#"{"name":"\ud8"#.as_slice(),
+            br#"{"name":"\"#,
+            br#"{"name":"x\ud800"#,
+            br"\",
+        ] {
+            assert_eq!(parse_str(cut).unwrap_err(), CryptoError::Record);
+        }
     }
 
     #[test]
