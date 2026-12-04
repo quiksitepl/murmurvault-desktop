@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MurmurVault MSIX manifest (M0 spike). Identity values are the public
+  Partner Center reservation (plan §5) and must match exactly, or the Store
+  rejects the upload. Version is bumped per build by `winapp pack` or by hand.
+  Packaging steps: msix/README.md.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="PatrykImioa.MurmurVault"
+    Publisher="CN=D5920F43-B9F3-441C-96C8-9AC6A051130F"
+    Version="0.1.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>MurmurVault</DisplayName>
+    <PublisherDisplayName>Patryk Imioła</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <!-- Windows 10 22H2 (19045) is the floor (plan Q20). -->
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19045.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+    <Resource Language="pl-pl" />
+    <Resource Language="de-de" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="MurmurVault"
+      Executable="murmurvault-desktop.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="MurmurVault"
+        Description="MurmurVault password manager"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" />
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- Full trust: SendInput auto-type, global hotkeys, webauthn.dll. -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
