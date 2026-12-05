@@ -12,6 +12,8 @@
     "allow-copy-sensitive",
     "allow-webauthn-info",
     "allow-webauthn-prf-probe",
-    "allow-hello-sign-probe"
+    "allow-hello-sign-probe",
+    "allow-secure-enclave-probe",
+    "allow-secure-enclave-delete"
   ]
 }

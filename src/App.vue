@@ -11,6 +11,10 @@ import {
   type ProbeStatus,
   reportBlob,
   requestAccessibility,
+  checkUpdate,
+  installUpdate,
+  secureEnclaveDelete,
+  secureEnclaveProbe,
   setAutotypeText,
   setCaptureExclusion,
   subscribe,
@@ -30,6 +34,7 @@ const prfSalt = ref("");
 const credentialIds = ref("");
 const helloKey = ref("murmurvault-m0-probe");
 const helloChallenge = ref("murmurvault.m0.hello.v1");
+const seKey = ref("m0-probe");
 let unlisten: (() => void) | null = null;
 
 const isWindows = () => status.value?.os === "windows";
@@ -71,6 +76,7 @@ const copyTest = () => run("copy_sensitive", () => copySensitive(testText.value,
 const prf = () =>
   run("webauthn_prf", () => webauthnPrfProbe(rpId.value, prfSalt.value, parseCredentialIds(credentialIds.value)));
 const hello = () => run(`hello_${new Date().toISOString()}`, () => helloSignProbe(helloKey.value, helloChallenge.value));
+const seProbe = () => run(`secure_enclave_${new Date().toISOString()}`, () => secureEnclaveProbe(seKey.value));
 const copyReport = async () => {
   await copySensitive(reportBlob(status.value, results), 0);
 };
@@ -103,6 +109,15 @@ const copyReport = async () => {
         <button @click="refresh">Refresh</button>
         <button v-if="isMac()" @click="run('accessibility', requestAccessibility)">Request Accessibility</button>
         <button @click="run('crypto_selftest', cryptoSelftest)">Crypto self-test</button>
+      </div>
+    </section>
+
+    <section v-if="status?.updater" class="card">
+      <h2>Updates</h2>
+      <p class="opacity-70">Installed version {{ status.app_version }}. The feed is signed with the release minisign key.</p>
+      <div class="mt-2 flex gap-2">
+        <button @click="run('check_update', checkUpdate)">Check for update</button>
+        <button @click="run('install_update', installUpdate)">Install update and relaunch</button>
       </div>
     </section>
 
@@ -151,8 +166,8 @@ const copyReport = async () => {
       </div>
     </section>
 
-    <section v-if="isWindows() && isProbe()" class="card">
-      <h2>Windows: WebAuthn PRF</h2>
+    <section v-if="(isWindows() || isMac()) && isProbe()" class="card">
+      <h2>{{ isMac() ? "macOS: passkey PRF (ASAuthorization)" : "Windows: WebAuthn PRF" }}</h2>
       <div class="grid grid-cols-[10rem_1fr] items-center gap-2">
         <label for="rp">rpId</label><input id="rp" v-model="rpId" class="field" />
         <label for="salt">PRF salt (base64url)</label><input id="salt" v-model="prfSalt" class="field" />
@@ -161,14 +176,26 @@ const copyReport = async () => {
       </div>
       <div class="mt-3 flex gap-2">
         <button @click="run('webauthn_info', webauthnInfo)">webauthn.dll info</button>
-        <button @click="prf">Run PRF assertion (2 taps)</button>
+        <button @click="prf">{{ isMac() ? "Run PRF assertion" : "Run PRF assertion (2 taps)" }}</button>
       </div>
+      <template v-if="isMac()">
+        <h2 class="mt-5">Secure Enclave quick unlock (Touch ID)</h2>
+        <div class="grid grid-cols-[10rem_1fr] items-center gap-2">
+          <label for="sek">Key name</label><input id="sek" v-model="seKey" class="field" />
+        </div>
+        <div class="mt-3 flex gap-2">
+          <button @click="seProbe">Derive with Secure Enclave</button>
+          <button @click="run('secure_enclave_delete', () => secureEnclaveDelete(seKey))">Delete probe key</button>
+        </div>
+      </template>
+      <template v-else>
       <h2 class="mt-5">Windows Hello signature determinism</h2>
       <div class="grid grid-cols-[10rem_1fr] items-center gap-2">
         <label for="hk">Key name</label><input id="hk" v-model="helloKey" class="field" />
         <label for="hc">Challenge</label><input id="hc" v-model="helloChallenge" class="field" />
       </div>
       <button class="mt-3" @click="hello">Sign challenge with Hello</button>
+      </template>
     </section>
 
     <section class="card">

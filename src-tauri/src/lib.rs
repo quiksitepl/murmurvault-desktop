@@ -9,6 +9,7 @@ mod hotkeys;
 mod platform;
 mod probe_log;
 mod selftest;
+mod updates;
 
 use std::sync::Mutex;
 
@@ -48,6 +49,8 @@ pub fn run() {
         commands::request_accessibility,
         commands::validate_chord,
         commands::crypto_selftest,
+        updates::check_update,
+        updates::install_update,
         commands::set_autotype_text,
         commands::autotype_after_delay,
         commands::set_capture_exclusion,
@@ -55,6 +58,8 @@ pub fn run() {
         commands::webauthn_info,
         commands::webauthn_prf_probe,
         commands::hello_sign_probe,
+        commands::secure_enclave_probe,
+        commands::secure_enclave_delete,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -62,6 +67,8 @@ pub fn run() {
         commands::request_accessibility,
         commands::validate_chord,
         commands::crypto_selftest,
+        updates::check_update,
+        updates::install_update,
     ]);
 
     builder
@@ -70,6 +77,36 @@ pub fn run() {
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());
             probe_log::append("crypto_selftest", &commands::crypto_selftest());
+            // Probe builds: MURMURVAULT_PROBE_SE=<key name> runs the Secure
+            // Enclave probe at startup (Touch ID prompt) and logs the result.
+            #[cfg(feature = "probe")]
+            if let Ok(key_name) = std::env::var("MURMURVAULT_PROBE_SE") {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new().name("se-probe".into()).spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let result = platform::secure_enclave_probe(&handle, &key_name);
+                    probe_log::append("secure_enclave", &result);
+                });
+            }
+            // Probe builds: MURMURVAULT_PROBE_PRF="<rpId> <salt b64url> [cred ids,…]"
+            // runs one passkey PRF assertion at startup and logs it.
+            #[cfg(feature = "probe")]
+            if let Ok(spec) = std::env::var("MURMURVAULT_PROBE_PRF") {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new().name("prf-probe".into()).spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let mut parts = spec.split_whitespace();
+                    let (rp, salt) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                    let ids: Vec<String> = parts
+                        .next()
+                        .map(|c| c.split(',').map(str::to_string).collect())
+                        .unwrap_or_default();
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let result = platform::webauthn_prf_probe(&window, rp, salt, &ids);
+                        probe_log::append("webauthn_prf", &result);
+                    }
+                });
+            }
             // Probe builds: MURMURVAULT_PROBE_AUTOTYPE_MS=<ms> types the test
             // string into whatever is focused after the delay (scripted runs).
             #[cfg(feature = "probe")]

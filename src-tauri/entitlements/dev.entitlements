@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Dev builds (com.murmurvault.desktop.dev, Apple Development identity). The
+  ?mode=developer entry lets a Mac in associated-domains developer mode
+  (sudo swcutil developer-mode -e true) fetch the AASA file directly instead
+  of through Apple's CDN.
+  Restricted entitlements (associated domains, keychain access groups) need
+  the matching provisioning profile embedded as Contents/embedded.provisionprofile,
+  or the app is killed at launch.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.application-identifier</key>
+  <string>M7HMFQSD57.com.murmurvault.desktop.dev</string>
+  <key>com.apple.developer.team-identifier</key>
+  <string>M7HMFQSD57</string>
+  <!-- Native passkeys (ASAuthorization) for the web origin's rpId. -->
+  <key>com.apple.developer.associated-domains</key>
+  <array>
+    <string>webcredentials:staging.murmurvault.com</string>
+    <string>webcredentials:staging.murmurvault.com?mode=developer</string>
+  </array>
+  <!-- Data-protection keychain: Secure Enclave quick-unlock keys. -->
+  <key>keychain-access-groups</key>
+  <array>
+    <string>M7HMFQSD57.com.murmurvault.desktop.dev</string>
+  </array>
+</dict>
+</plist>

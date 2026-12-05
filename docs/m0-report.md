@@ -142,7 +142,8 @@ from Q14).
   posted back to back with no check in between (one `SendInput` call on
   Windows, two consecutive `CGEventPostToPid` calls on macOS). A guard that
   trips stops the run *before* the next pair, so no key is ever left
-  logically held down.
+  logically held down by our own checks. Limits of that guarantee are in
+  the M1 list.
 
   Any change or failed lookup stops the run with
   `ABORTED { reason, events_posted }`. Reports say "events posted", never
@@ -186,8 +187,11 @@ the text).** XAML (Win11 Notepad), Chromium and Electron apps draw many
 fields, and every browser tab, in one window handle, so `hwndFocus` does not
 change when the field or the tab changes. The focus check passes on every
 character, so a mouse click into another field **redirects all of the
-remaining text** there, not one character. A switch made with the keyboard
-still aborts, on the modifier or Tab key held. The checklist measures this.
+remaining text** there, not one character. A keyboard switch is caught only
+when it uses a modifier (Ctrl+Tab, Shift+Tab): the physical-key guard checks
+Shift, Ctrl, Alt and Win, not `VK_TAB`, so a **plain Tab** that moves to the
+next Chromium field in the same window handle is not caught either. The
+checklist measures this.
 
 M1 decides, for problem 2 (problem 1 is accepted as the floor of
 `SendInput`):
@@ -340,6 +344,20 @@ These are suggestions; the Windows and Apple results may add more.
   `OpenClipboard` at expiry skips the clear. Retry briefly (a few attempts
   over a second or so), re-reading and comparing the sequence number on
   every attempt, and only then give up.
+- **Qualify the key-pair guarantee.** "Key-up always follows key-down"
+  holds for our checks only:
+  - macOS: the two `CGEventPostToPid` calls are separate posts, so the
+    target's input state (focus, Secure Input, the frontmost app) can
+    change between key-down and key-up.
+  - Windows: `SendInput` can return short. Part of a logical event (for
+    example key-down without key-up, or one UTF-16 half of a surrogate
+    pair) can then already be in the input stream, while `events_posted`
+    counts only completed events. Report a partial event explicitly and
+    decide whether to send a compensating key-up.
+- **Plain Tab in shared-HWND apps (Windows).** The guard does not look at
+  `VK_TAB`, so a plain Tab between Chromium fields in one window handle is
+  invisible to it (see problem 2 above). Cover it with the UIA option or
+  by treating a physical Tab like a held modifier.
 - **Clipboard clear on macOS:** it stays best effort; there is no atomic
   primitive.
 - **Secure Input:** decide on the rule for Secure Input held by the target

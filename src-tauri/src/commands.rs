@@ -147,12 +147,27 @@ mod probe {
         prf_salt: String,
         credential_ids: Vec<String>,
     ) -> Value {
-        platform::webauthn_prf_probe(&window, &rp_id, &prf_salt, &credential_ids)
+        let result = platform::webauthn_prf_probe(&window, &rp_id, &prf_salt, &credential_ids);
+        crate::probe_log::append("webauthn_prf", &result);
+        result
     }
 
     #[tauri::command(async)]
     pub fn hello_sign_probe(key_name: String, challenge: String) -> Value {
         platform::hello_sign_probe(&key_name, &challenge)
+    }
+
+    /// macOS: Secure Enclave ECDH (Touch ID) → quick-unlock key fingerprint.
+    #[tauri::command(async)]
+    pub fn secure_enclave_probe<R: Runtime>(app: AppHandle<R>, key_name: String) -> Value {
+        let result = platform::secure_enclave_probe(&app, &key_name);
+        crate::probe_log::append("secure_enclave", &result);
+        result
+    }
+
+    #[tauri::command(async)]
+    pub fn secure_enclave_delete<R: Runtime>(app: AppHandle<R>, key_name: String) -> Value {
+        platform::secure_enclave_delete(&app, &key_name)
     }
 
     fn result(r: Result<Value, String>) -> Value {
@@ -167,7 +182,7 @@ mod probe {
 mod tests {
     use serde_json::Value;
 
-    const PROBE_PERMISSIONS: [&str; 7] = [
+    const PROBE_PERMISSIONS: [&str; 9] = [
         "allow-set-autotype-text",
         "allow-autotype-after-delay",
         "allow-set-capture-exclusion",
@@ -175,6 +190,8 @@ mod tests {
         "allow-webauthn-info",
         "allow-webauthn-prf-probe",
         "allow-hello-sign-probe",
+        "allow-secure-enclave-probe",
+        "allow-secure-enclave-delete",
     ];
 
     fn json(s: &str) -> Value {

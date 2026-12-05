@@ -6,6 +6,8 @@
 //! accept exactly the bytes the web client does. Divergence is a bug.
 //!
 //! * [`private`]: Private vaults (master key, top key, soft and top payloads).
+//! * [`quick_unlock`]: Desktop-only quick-unlock key (HKDF-SHA256 over a
+//!   Secure Enclave ECDH / Windows Hello secret).
 //! * [`team`]: Team vaults, format "t1" (member keys, identities, sealed
 //!   boxes, per-entry data keys).
 //!
@@ -21,6 +23,7 @@ pub mod error;
 pub mod kdf;
 pub mod keys;
 pub mod private;
+pub mod quick_unlock;
 pub mod record;
 pub mod team;
 

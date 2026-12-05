@@ -1,0 +1,179 @@
+name: Release (macOS)
+
+# Signed, notarized macOS release + updater feed on GitHub Releases.
+#
+# Runs only from a v* tag push or a manual dispatch, never from pull
+# requests. The job uses the `release` environment: it waits for the
+# required reviewer, and only that environment holds the Apple and minisign
+# secrets.
+#
+# Versions with a pre-release part (e.g. 0.0.1-m0.1) are published as
+# GitHub pre-releases and use the pre-release update feed
+# (releases/download/feed-prerelease/latest.json), because
+# releases/latest/... skips pre-releases. Stable versions use
+# releases/latest/download/latest.json.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the v, e.g. 0.0.1-m0.1 (tag v<version> is created on this commit)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  REPO_URL: https://github.com/${{ github.repository }}
+
+jobs:
+  macos:
+    name: macOS universal (sign, notarize, staple, feed)
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then v="${GITHUB_REF_NAME#v}"; else v="${INPUT_VERSION#v}"; fi
+          echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { echo "bad version: $v" >&2; exit 1; }
+          case "$v" in *-*) pre=true; feed="$REPO_URL/releases/download/feed-prerelease/latest.json" ;;
+                       *) pre=false; feed="$REPO_URL/releases/latest/download/latest.json" ;; esac
+          {
+            echo "version=$v"
+            echo "tag=v$v"
+            echo "prerelease=$pre"
+            echo "feed=$feed"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-universal
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Signing material
+        env:
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          mkdir -p src-tauri/signing
+          printf '%s' "$APPLE_PROVISIONING_PROFILE" | base64 --decode > src-tauri/signing/release.provisionprofile
+          security cms -D -i src-tauri/signing/release.provisionprofile > "$RUNNER_TEMP/profile.plist"
+          /usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$RUNNER_TEMP/profile.plist"
+          key="$RUNNER_TEMP/AuthKey.p8"
+          umask 077
+          printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$key"
+          echo "APPLE_API_KEY_PATH=$key" >> "$GITHUB_ENV"
+
+      - name: Channel config
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          FEED: ${{ steps.version.outputs.feed }}
+        run: |
+          # CFBundleVersion = run number: monotonic, numeric (the short version
+          # string keeps the semver, pre-release part included).
+          node -e 'const [v, f, n, out] = process.argv.slice(1);
+            require("fs").writeFileSync(out, JSON.stringify({ version: v,
+              bundle: { macOS: { bundleVersion: n } },
+              plugins: { updater: { endpoints: [f] } } }));' \
+            "$VERSION" "$FEED" "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/channel.json"
+          cat "$RUNNER_TEMP/channel.json"
+
+      - name: Build, sign, notarize (tauri)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: >
+          npm run tauri -- build --target universal-apple-darwin
+          --config src-tauri/tauri.release.conf.json --config "$RUNNER_TEMP/channel.json"
+
+      - name: Notarize + staple the DMG, verify everything
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          b=target/universal-apple-darwin/release/bundle
+          app="$b/macos/MurmurVault.app"
+          dmg=$(ls "$b"/dmg/*.dmg)
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -d --entitlements - --xml "$app" | plutil -p -
+          xcrun stapler validate "$app"
+          spctl --assess --type execute -vv "$app"
+          lipo -archs "$app/Contents/MacOS/murmurvault-desktop"
+          node scripts/check-probe-free.mjs "$app/Contents/MacOS/murmurvault-desktop"
+          xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature -vv "$dmg"
+
+      - name: latest.json
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          b=target/universal-apple-darwin/release/bundle/macos
+          node -e '
+            const fs = require("fs");
+            const [v, tag, repo, dir] = process.argv.slice(1);
+            const signature = fs.readFileSync(`${dir}/MurmurVault.app.tar.gz.sig`, "utf8");
+            const url = `${repo}/releases/download/${tag}/MurmurVault.app.tar.gz`;
+            const entry = { signature, url };
+            fs.writeFileSync("latest.json", JSON.stringify({
+              version: v,
+              notes: `MurmurVault ${v}`,
+              pub_date: new Date().toISOString(),
+              platforms: { "darwin-aarch64": entry, "darwin-x86_64": entry },
+            }, null, 2));' "$VERSION" "$TAG" "$REPO_URL" "$b"
+          cat latest.json
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          b=target/universal-apple-darwin/release/bundle
+          flags=()
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "MurmurVault $VERSION" \
+            --notes "Signed and notarized macOS build (universal, macOS 15+)." "${flags[@]}" \
+            "$b"/dmg/*.dmg "$b/macos/MurmurVault.app.tar.gz" "$b/macos/MurmurVault.app.tar.gz.sig" latest.json
+          if [ "$PRERELEASE" = true ]; then
+            gh release view feed-prerelease >/dev/null 2>&1 || gh release create feed-prerelease --target "$GITHUB_SHA" \
+              --prerelease --title "Pre-release update feed" \
+              --notes "latest.json for pre-release builds. Do not download from here."
+            gh release upload feed-prerelease latest.json --clobber
+          fi
+
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8" src-tauri/signing/release.provisionprofile
