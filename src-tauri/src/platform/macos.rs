@@ -46,13 +46,25 @@ pub fn set_capture_exclusion<R: Runtime>(window: &WebviewWindow<R>, enabled: boo
     }))
 }
 
+/// Clears the pasteboard only if nobody has written to it since `ours`.
+/// Best effort: NSPasteboard has no compare-and-clear, so a copy landing
+/// between the compare and the clear can still be wiped.
+fn clear_if_still_ours(pb: &NSPasteboard, ours: isize) {
+    if pb.changeCount() == ours {
+        pb.clearContents();
+    }
+}
+
 /// Writes one pasteboard item holding the text and both markers, so no
-/// reader ever sees the text without them. Returns the change count right
-/// after our write.
+/// reader ever sees the text without them. Returns our change count.
+///
+/// Order matters. The item is built before we touch the pasteboard, so a
+/// failure there changes nothing. Then we take ownership: the change count
+/// returned by `prepareForNewContentsWithOptions` is the one our contents
+/// carry (`writeObjects` does not bump it), so expiry and the error cleanup
+/// compare against that exact count and never against a later copy by
+/// another app.
 fn pasteboard_write(text: &str) -> Result<isize, String> {
-    let pb = NSPasteboard::generalPasteboard();
-    // Never sync to other devices via Universal Clipboard.
-    pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
     let item = NSPasteboardItem::new();
     let empty = NSData::new();
     // SAFETY: NSPasteboardTypeString is a framework constant.
@@ -61,15 +73,17 @@ fn pasteboard_write(text: &str) -> Result<isize, String> {
         && item.setData_forType(&empty, &NSString::from_str(TRANSIENT))
         && item.setString_forType(&NSString::from_str(text), string_type);
     if !complete {
-        pb.clearContents();
         return Err("E_PASTEBOARD_ITEM".into());
     }
     let objects = NSArray::from_retained_slice(&[ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)]);
+    let pb = NSPasteboard::generalPasteboard();
+    // Take ownership; never sync to other devices via Universal Clipboard.
+    let ours = pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
     if !pb.writeObjects(&objects) {
-        pb.clearContents();
+        clear_if_still_ours(&pb, ours);
         return Err("E_PASTEBOARD_WRITE".into());
     }
-    Ok(pb.changeCount())
+    Ok(ours)
 }
 
 pub fn copy_sensitive<R: Runtime>(
@@ -84,20 +98,12 @@ pub fn copy_sensitive<R: Runtime>(
             .name("clipboard-clear".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_secs(clear_after_secs));
-                let pb = NSPasteboard::generalPasteboard();
                 // Clear only if nobody wrote since our own write (plan Q16).
-                // Best effort: NSPasteboard has no compare-and-clear, so a
-                // copy landing between these two calls can still be wiped.
-                if pb.changeCount() == change_count {
-                    pb.clearContents();
-                }
+                clear_if_still_ours(&NSPasteboard::generalPasteboard(), change_count);
             });
         if spawned.is_err() {
             // No timer: do not leave the secret behind.
-            let pb = NSPasteboard::generalPasteboard();
-            if pb.changeCount() == change_count {
-                pb.clearContents();
-            }
+            clear_if_still_ours(&NSPasteboard::generalPasteboard(), change_count);
             return Err("E_SPAWN".into());
         }
     }

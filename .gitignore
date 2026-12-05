@@ -6,5 +6,8 @@ node_modules/
 .DS_Store
 # Windows packaging (local dev certs never get committed)
 /msix/dist
+/msix/dev
+/msix/store
+*.msix
 *.pfx
 *.cer

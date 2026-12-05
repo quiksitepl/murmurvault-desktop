@@ -98,29 +98,46 @@ from Q14).
 | Secure Input detection | Works. A helper that turned on `EnableSecureEventInput` flipped `secure_input` to true, then false. **Caveat:** `kCGSSessionSecureInputPID` named a different process (Chrome) than the one that held it. Use the pid only as a hint; the UI must not blame an app by name. |
 | Auto-type `ząb€Łódź!` into TextEdit / Chrome / Terminal | **Not run.** macOS ties the Accessibility grant to the process that launched the app. Neither this agent session nor the ad-hoc-signed bundle has the grant, and granting it requires a person in System Settings. See "Pending: you on this Mac" below. |
 | Capture exclusion (`NSWindow.sharingType = .none`) | Implemented, not screenshot-verified. Screen Recording permission is also not granted to this session. Best effort per plan Q18: macOS 15+ ScreenCaptureKit may ignore it. |
-| Sensitive copy (one pasteboard item carrying the text plus `org.nspasteboard.ConcealedType` and `TransientType`, current host only, auto-clear only while the change count is still ours) | Implemented; manual check pending. The auto-clear is best effort: NSPasteboard has no atomic compare-and-clear. |
+| Sensitive copy (one pasteboard item carrying the text plus `org.nspasteboard.ConcealedType` and `TransientType`, current host only, auto-clear only while the change count is still ours) | Implemented; manual check pending. The item is built before the pasteboard is touched; the change count that expiry and error cleanup compare against is the one `prepareForNewContentsWithOptions` returns when we take ownership (checked: `writeObjects` does not bump it). The final compare → clear stays best effort: NSPasteboard has no atomic compare-and-clear. |
 
 ## Auto-type safety model (after the PR #2 review)
 
-- **Capture.** When the hotkey fires, the app captures:
+- **Capture.** When the hotkey fires, the app captures, before it writes
+  the probe log or emits anything to the webview:
   - the focused app (pid)
   - its top-level window
   - the **focused control/element**: `AXFocusedUIElement` on macOS,
     `GetGUIThreadInfo().hwndFocus` on Windows
 
   A missing window or element refuses the run (`NO_FOCUSED_ELEMENT` /
-  `NO_FOREGROUND`); it is never treated as a match. Further checks at
-  capture:
+  `NO_FOREGROUND`); it is never treated as a match.
+
+  On macOS, capture is a snapshot, then `AXManualAccessibility` (so
+  Chromium/Electron build their tree), then two more reads. The capture is
+  refused (`ABORTED`, 0 events) if the app or window changed, if the second
+  and third reads differ, or, when the request did not just build a tree, if
+  the focused element changed. Only a freshly built tree may turn the window
+  or web area into the real field, once. Further checks at capture:
   - macOS: Accessibility trust and Secure Input
   - Windows: integrity levels. An unreadable own level gives
     `INTEGRITY_UNKNOWN`. A target that is higher or unreadable gives
     `ELEVATED` with `target_integrity`.
-- **Before every event**, including each poll while waiting for the
-  modifiers to be released, the app re-checks:
-  1. macOS trust and Secure Input
-  2. the physical modifiers (except during that wait)
-  3. app, window and element, read last so the check sits as close to the
-     post as possible
+- **Before every key pair**, including each poll while waiting for the
+  modifiers to be released, the app:
+  1. builds the key-down/key-up events first, so nothing slow follows the
+     checks
+  2. reads app, window and element (the slow, synchronous accessibility
+     query)
+  3. checks macOS trust and Secure Input, and the physical modifiers (except
+     during that wait). These are cheap local reads, so Secure Input or a
+     modifier that turned on during the focus query is still caught
+  4. posts immediately
+
+  **Key-up is never skipped.** A key pair is atomic: key-down and key-up are
+  posted back to back with no check in between (one `SendInput` call on
+  Windows, two consecutive `CGEventPostToPid` calls on macOS). A guard that
+  trips stops the run *before* the next pair, so no key is ever left
+  logically held down.
 
   Any change or failed lookup stops the run with
   `ABORTED { reason, events_posted }`. Reports say "events posted", never
@@ -131,42 +148,55 @@ from Q14).
   including the debug screen's delayed run; the rest get `BUSY`. Worker
   threads use `thread::Builder::spawn`; a spawn failure is reported and
   frees the slot.
-- **Unit-tested without an OS:** the comparison rules, the per-event guard
-  order, the modifier wait that keeps checking focus, abort counts, and
-  single flight (including across threads).
+- **Unit-tested without an OS:**
+  - the comparison rules
+  - the guard order (build → focus → hazards → modifiers → post), including
+    Secure Input turning on during the focus read
+  - the macOS capture rule (changed snapshot aborts, unstable reads abort,
+    no field refuses)
+  - the modifier wait that keeps checking focus, and abort counts
+  - single flight, including across threads
+  - capture before logging/emit on the hotkey path, and capture after the
+    delay on the worker for delayed runs
 - **Window titles** are no longer captured or sent anywhere; only the pid
   is.
 
-### Decision for M1: residual race on Windows
+### Decisions for M1: what the focus check cannot catch on Windows
 
 `SendInput` cannot be aimed at a window. It goes to whatever has focus when
-Windows processes it. The check (`GetForegroundWindow` plus `hwndFocus`) and
-the post are two calls, so a focus change in between can deliver **one
-character** to the new focus. The window is kept as small as possible:
+Windows processes it. There are two distinct problems, with different worst
+cases.
+
+**1. The single-dispatch race (worst case: one character).** The check
+(`GetForegroundWindow` plus `hwndFocus`) and the post are two calls, so a
+focus change in between can deliver the character in flight to the new
+focus. The next check sees the change and aborts. The window is kept as
+small as possible:
 
 - one check immediately before each single-character `SendInput`
 - each character's down and up events in a single atomic `SendInput` call
 
-There are also two detection gaps:
+**2. Field switches inside a shared window handle (worst case: the rest of
+the text).** XAML (Win11 Notepad), Chromium and Electron apps draw many
+fields, and every browser tab, in one window handle, so `hwndFocus` does not
+change when the field or the tab changes. The focus check passes on every
+character, so a mouse click into another field **redirects all of the
+remaining text** there, not one character. A switch made with the keyboard
+still aborts, on the modifier or Tab key held. The checklist measures this.
 
-1. **Shared window handles.** XAML (Win11 Notepad), Chromium and Electron
-   apps host many fields and every browser tab in one window handle, so
-   `hwndFocus` does not change when a field or a tab changes. A switch made
-   with the keyboard still aborts on the modifier; a mouse click does not.
-2. **macOS without Chromium's tree.** `AXFocusedUIElement` covers fields
-   inside the window. Chromium only exposes elements after
-   `AXManualAccessibility` is set, which the app does at capture. Before
-   that, the first run in Chrome can return the window as the element.
+M1 decides, for problem 2 (problem 1 is accepted as the floor of
+`SendInput`):
 
-The checklist measures both, and M1 decides between these options:
-
-- (a) accept and document
+- (a) accept and document; refuse long sequences in such apps
 - (b) track the UI Automation focused element on Windows for these apps
 - (c) for browsers, abort when the captured app is a browser and the
   document changes. Option (c) needs a UIA or AX document id.
 
-None of these lets keys leave the captured **app** on macOS. On Windows,
-the worst case is one character into whatever took focus.
+**macOS** has neither problem at app level: `CGEventPostToPid` keeps keys in
+the captured app, and `AXFocusedUIElement` covers fields inside the window,
+Chromium included once `AXManualAccessibility` has built its tree (see the
+capture rule above). The residual there is one key pair into another field
+of the same app.
 
 ## Pending: you on this Mac (about 5 minutes, no Apple account needed)
 
@@ -245,8 +275,11 @@ On Win11 and on Win10 22H2:
 - Windows Hello `KeyCredentialManager` signature determinism across a
   second sign, an app restart and a reboot.
 - MSIX through `winapp`: dev cert with the Store Publisher, install, launch,
-  then repeat the probes in the packaged app; also build the unsigned Store
-  variant.
+  then repeat the probes in the packaged app (staged in `msix\dev`); also
+  build the unsigned Store variant from the probe-free release exe, staged
+  separately in `msix\store` and checked with
+  `scripts/check-probe-free.mjs` (the exe carries a build marker; CI checks
+  both feature sets).
 - The Partner Center test upload of the unsigned MSIX is not part of this
   pass. Do it when you're ready; the package is ready for it.
 
@@ -287,7 +320,21 @@ These are suggestions; the Windows and Apple results may add more.
   - an RAII wrapper around `WebAuthNFreeAssertion`
 
   It is probe-only code today, so nothing ships with it.
-- **Residual auto-type race and the UIA/AX element gap**, as decided above.
+- **Residual auto-type races**, as decided above: the one-character
+  `SendInput` race, and the shared-HWND field switch that can redirect the
+  rest of the text.
+- **Intentional focus transitions in multi-field sequences.** A
+  username → `Tab` → password sequence changes the focused element on
+  purpose, and today's engine aborts it with `FOCUS_CHANGED` right after the
+  `Tab`. The unit test that types `Tab` keeps the fake focus constant, which
+  hides this. Before multi-field sequences ship, define which transitions a
+  step may cause (e.g. after `Tab`, re-capture the element once, same app
+  and window, and require it to be stable) and test them with a fake focus
+  that moves.
+- **Windows clipboard expiry when the clipboard is locked.** Today a failed
+  `OpenClipboard` at expiry skips the clear. Retry briefly (a few attempts
+  over a second or so), re-reading and comparing the sequence number on
+  every attempt, and only then give up.
 - **Clipboard clear on macOS:** it stays best effort; there is no atomic
   primitive.
 - **Secure Input:** decide on the rule for Secure Input held by the target

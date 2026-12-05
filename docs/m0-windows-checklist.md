@@ -115,14 +115,16 @@ Checks:
       with* (or press Tab).
       Expected: `ABORTED` / `FOCUS_CHANGED`, or `MODIFIERS_PRESSED` if a
       modifier was involved, and no further characters in *Replace with*.
-      Record how many characters got through before it stopped: that is
-      the residual race (see the report). Note: Win11's new Notepad and
-      other XAML/Chromium apps host several fields in **one** window
-      handle, so a field change there may not be detected (the app tracks
-      Win32 focus, not UI Automation elements). Try it in Win11 Notepad
-      *and* in a classic Win32 dialog with two edit fields (Win10
-      Notepad's Replace dialog, or WordPad/Paint *Find & Replace*), and
-      record both.
+      Record how many characters got through before it stopped: in a
+      classic Win32 dialog that is the one-character race (see the
+      report). Note: Win11's new Notepad and other XAML/Chromium apps host
+      several fields in **one** window handle, so a mouse click into the
+      other field is **not** detected there and the **rest of the text**
+      goes into the new field (the app tracks Win32 focus, not UI
+      Automation elements). Try it in Win11 Notepad *and* in a classic
+      Win32 dialog with two edit fields (Win10 Notepad's Replace dialog,
+      or WordPad/Paint *Find & Replace*), and record for each: the result
+      code, and how many characters landed in the second field.
 - [ ] **Modifier mid-run:** start a run into
       Notepad. While it types, press and hold **Shift**. Expected:
       `ABORTED` / `MODIFIERS_PRESSED`.

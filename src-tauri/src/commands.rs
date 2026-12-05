@@ -14,6 +14,17 @@ use tauri::{AppHandle, Runtime, State};
 
 use crate::{hotkeys, selftest, AppState};
 
+/// Build-time marker for packaging checks: exactly one of these two strings
+/// is compiled into the binary. `scripts/check-probe-free.mjs` greps for it,
+/// and the Store package may only ship an exe carrying the `none` marker
+/// (msix/README.md). Command names cannot be used for this: Tauri embeds the
+/// ACL manifest of every command, probe or not, in all builds.
+pub const PROBE_IPC_MARKER: &str = if cfg!(feature = "probe") {
+    "MURMURVAULT_PROBE_IPC=enabled"
+} else {
+    "MURMURVAULT_PROBE_IPC=none"
+};
+
 #[derive(Serialize)]
 pub struct ProbeStatus {
     app_version: String,
@@ -22,6 +33,9 @@ pub struct ProbeStatus {
     arch: &'static str,
     debug_build: bool,
     probe_build: bool,
+    /// The build marker (see [`PROBE_IPC_MARKER`]); reading it here keeps
+    /// the string in the binary.
+    probe_ipc: &'static str,
     autotype: autotype::Status,
     hotkeys: Vec<hotkeys::HotkeyStatus>,
     updater: bool,
@@ -42,6 +56,7 @@ pub fn status<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> ProbeStatus {
         arch: std::env::consts::ARCH,
         debug_build: cfg!(debug_assertions),
         probe_build: cfg!(feature = "probe"),
+        probe_ipc: std::hint::black_box(PROBE_IPC_MARKER),
         autotype: autotype::status(),
         hotkeys: state.hotkeys.lock().map(|h| h.clone()).unwrap_or_default(),
         updater: cfg!(target_os = "macos"),

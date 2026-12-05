@@ -101,3 +101,18 @@ jobs:
             target/debug/bundle/nsis/*.exe
             target/debug/murmurvault-desktop.exe
           retention-days: 14
+      # The packaging check (scripts/check-probe-free.mjs) must tell the two
+      # feature sets apart: the probe bundle carries the probe marker, and a
+      # build without the feature carries only the probe-free one.
+      - name: Probe marker (probe build)
+        shell: bash
+        run: node scripts/check-probe-free.mjs "target/debug/murmurvault-desktop$EXE" --expect-probe
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Probe marker (release feature set)
+        shell: bash
+        run: |
+          cargo build -p murmurvault-desktop --locked
+          node scripts/check-probe-free.mjs "target/debug/murmurvault-desktop$EXE"
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
