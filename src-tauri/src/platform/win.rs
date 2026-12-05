@@ -31,8 +31,8 @@ use windows::Win32::Networking::WindowsWebServices::{
     WEBAUTHN_HMAC_SECRET_SALT_VALUES, WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
@@ -98,13 +98,18 @@ fn register(name: &str) -> u32 {
 /// Empties the clipboard if it still holds our write (same sequence number).
 /// Opening first makes the compare and the empty atomic against other
 /// writers, who cannot write while we hold it open.
-fn clear_if_unchanged(sequence: u32) -> bool {
+///
+/// `owner`: our window, when the copy had one. Checked together with the
+/// sequence number, so a copy by another app is never wiped.
+fn clear_if_unchanged(sequence: u32, owner: Option<isize>) -> bool {
     // SAFETY: plain clipboard calls; closed on every path that opened it.
     unsafe {
         if OpenClipboard(None).is_err() {
             return false;
         }
-        let cleared = GetClipboardSequenceNumber() == sequence && EmptyClipboard().is_ok();
+        let still_ours = GetClipboardSequenceNumber() == sequence
+            && owner.is_none_or(|o| GetClipboardOwner().is_ok_and(|h| h.0 as isize == o));
+        let cleared = still_ours && EmptyClipboard().is_ok();
         let _ = CloseClipboard();
         cleared
     }
@@ -131,10 +136,7 @@ pub fn copy_sensitive<R: Runtime>(
         set_format(register("CanUploadToCloudClipboard"), &0u32.to_le_bytes())?;
         // SAFETY: wide is a valid u16 buffer; viewed as bytes for the copy.
         let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-        set_format(CF_UNICODETEXT, bytes)?;
-        // Read while still open, so it is exactly our write's number.
-        // SAFETY: plain query.
-        Ok::<u32, String>(unsafe { GetClipboardSequenceNumber() })
+        set_format(CF_UNICODETEXT, bytes)
     })();
     if outcome.is_err() {
         // Never leave text without its markers (or markers half-written).
@@ -145,17 +147,25 @@ pub fn copy_sensitive<R: Runtime>(
     let _ = unsafe { CloseClipboard() };
     wide.zeroize();
     drop(text);
-    let sequence = outcome?;
+    outcome?;
+    // Read after the close, not inside the session: CloseClipboard adds the
+    // synthesized formats (CF_TEXT, CF_OEMTEXT, CF_LOCALE) and each one bumps
+    // the number (+3 on Win11 26300), so a number read while open never
+    // matches later and the clear never ran. The owner check in
+    // clear_if_unchanged covers a copy by another app between close and read.
+    // SAFETY: plain query.
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    let owner = hwnd.map(|h| h.0 as isize);
     if clear_after_secs > 0 {
         let spawned = std::thread::Builder::new()
             .name("clipboard-clear".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_secs(clear_after_secs));
                 // Only clear if nobody copied anything since (plan Q16).
-                clear_if_unchanged(sequence);
+                clear_if_unchanged(sequence, owner);
             });
         if spawned.is_err() {
-            clear_if_unchanged(sequence);
+            clear_if_unchanged(sequence, owner);
             return Err("E_SPAWN".into());
         }
     }
