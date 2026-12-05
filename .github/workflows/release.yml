@@ -127,6 +127,7 @@ jobs:
           xcrun stapler validate "$app"
           spctl --assess --type execute -vv "$app"
           lipo -archs "$app/Contents/MacOS/murmurvault-desktop"
+          node scripts/check-probe-free.mjs "$app/Contents/MacOS/murmurvault-desktop"
           xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
           xcrun stapler staple "$dmg"
           xcrun stapler validate "$dmg"
