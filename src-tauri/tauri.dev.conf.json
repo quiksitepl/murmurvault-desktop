@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MurmurVault Dev",
+  "identifier": "com.murmurvault.desktop.dev",
+  "build": {
+    "features": [
+      "probe"
+    ]
+  },
+  "app": {
+    "security": {
+      "capabilities": [
+        "main",
+        "probe"
+      ]
+    }
+  }
+}

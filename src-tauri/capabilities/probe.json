@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "probe",
+  "description": "M0 probe builds only (enabled by tauri.dev.conf.json together with the `probe` cargo feature): typing, sensitive clipboard, capture exclusion and credential probes. Never in a release capability set.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-set-autotype-text",
+    "allow-autotype-after-delay",
+    "allow-set-capture-exclusion",
+    "allow-copy-sensitive",
+    "allow-webauthn-info",
+    "allow-webauthn-prf-probe",
+    "allow-hello-sign-probe"
+  ]
+}
