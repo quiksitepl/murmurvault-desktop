@@ -1,0 +1,238 @@
+{
+    "version": 1,
+    "generator": "resources/js/vault/crypto/__tests__/cryptoVectors.test.ts",
+    "regenerate": "GENERATE_CRYPTO_VECTORS=1 npx vitest run resources/js/vault/crypto/__tests__/cryptoVectors.test.ts",
+    "conventions": {
+        "stored_encoding": "Every field under `stored` is exactly what the server persists and serves: binary values are base64url WITHOUT padding (RFC 4648 §5, libsodium URLSAFE_NO_PADDING); kdf_params and payload are JSON.",
+        "hex_fields": "Fields ending in _hex are lowercase hex of raw bytes the server never sees (keys, PRF outputs, intermediate KEKs). They exist so a client can check each step.",
+        "aead": "XChaCha20-Poly1305-IETF (libsodium crypto_aead_xchacha20poly1305_ietf): 32-byte key, 24-byte nonce, 16-byte tag appended to the ciphertext.",
+        "cipher_object": "Secret payload cipher = {\"ct\", \"nonce\"}: ct = base64url(ciphertext ∥ tag), nonce = base64url(24-byte nonce).",
+        "wrapped_key": "Wrapped key = one base64url string of nonce(24) ∥ ciphertext ∥ tag, encrypted with AAD = none (null). Used by mk_wrapped_by_passphrase, mk_wrapped_by_passkey, tk_wrapped_by_passkey and vaults.verifier.",
+        "aad": "Secret AAD = UTF-8 bytes of \"{uid}:{tier}\", where uid is the stored base64url string used verbatim (not decoded) and tier is \"soft\" or \"top\".",
+        "passphrase_kdf": "KEK = crypto_pwhash(32, UTF-8 bytes of the passphrase with no Unicode normalisation, base64url-decoded kdf_salt (16 bytes), kdf_params.ops, kdf_params.mem, kdf_params.alg). alg 2 = Argon2id v1.3. Always use the stored kdf_params, never a hard-coded preset.",
+        "prf_kdf": "Passkey KEK = crypto_kdf_derive_from_key(32, subkey_id, \"vaultkdf\", prf_output) with subkey_id 1 for the MK wrap and 2 for the TK wrap. This is libsodium crypto_kdf (BLAKE2b), not HKDF. prf_output is the 32-byte WebAuthn PRF result for eval.first = base64url-decoded prf_salt.",
+        "verifier": "vaults.verifier is a wrapped key whose plaintext is the UTF-8 constant \"murmurvault.verifier.v1\", wrapped under the MK. Unwrap it after unwrapping the MK to confirm the vault is correct.",
+        "record_json": "Decrypted payloads are UTF-8 JSON. Compare parsed JSON; key order is not part of the contract. Soft: {name, type, fields}. Top meta: {name, type}. Top value: the fields object."
+    },
+    "keys": {
+        "mk_hex": "06f30d710f62e87b6fd784591db0aaac66f9be4c9b93dfd33cac6828ad90f718",
+        "tk_hex": "5c7b7f8e9c47a2179efb91998441aa9c21ded0525b10e47ea050b92477d44772"
+    },
+    "cases": [
+        {
+            "id": "passphrase_wrapped_mk",
+            "kind": "passphrase_wrap",
+            "schema": "vaults row. Derive the KEK from the passphrase with the stored kdf_salt + kdf_params (Argon2id MODERATE: ops 3, mem 256 MiB), unwrap mk_wrapped_by_passphrase to get the MK, then unwrap verifier with the MK and expect the verifier plaintext.",
+            "inputs": {
+                "passphrase": "Zażółć gęślą jaźń · correct horse 42",
+                "passphrase_utf8_hex": "5a61c5bcc3b3c582c4872067c499c59b6cc485206a61c5bac58420c2b720636f727265637420686f727365203432"
+            },
+            "stored": {
+                "kdf_salt": "ccR90_Nw4cREmFWXR-_D3A",
+                "kdf_params": {
+                    "algo": "argon2id",
+                    "ops": 3,
+                    "mem": 268435456,
+                    "alg": 2
+                },
+                "mk_wrapped_by_passphrase": "bq58pkmL6OizSQUotws02Bm1ld1w1w3On4JdvOuyMWVqoA6E_CzcgjcO3w_5-IuqjNZZGowfLsTr-cWVMmRdG1Wdl9hxblpU",
+                "verifier": "UvPtJKT1NvX8i7PB4n3cPZ6rsa_VN8C05FU1YgYWB-v_Ail_7hZfqnY4-PpOm2Rb_qDlR0SLxc15K9UcX26s"
+            },
+            "expected": {
+                "kek_hex": "ea3d902c42a9c0a3b61f41b41ab8be705c2a7d76a1acaaf05eb59c4aa4cd3bdd",
+                "mk_hex": "06f30d710f62e87b6fd784591db0aaac66f9be4c9b93dfd33cac6828ad90f718",
+                "verifier_plaintext": "murmurvault.verifier.v1"
+            }
+        },
+        {
+            "id": "passkey_wrapped_mk_tk",
+            "kind": "passkey_wrap",
+            "schema": "vault_passkey_wrappers row. prf_output_hex is a FIXED stand-in for the authenticator PRF result over prf_salt. Derive the MK KEK (subkey 1) and TK KEK (subkey 2) from it, then unwrap mk_wrapped_by_passkey and tk_wrapped_by_passkey.",
+            "inputs": {
+                "prf_output_hex": "4f067a903463f768bcf94ff07a4c356d8939cfa1d87fa964b1fe016fbe6fcd4e"
+            },
+            "stored": {
+                "prf_salt": "reySt7wZrHf1IPrS6TYnjJcll4pr3bDMHNPEcvnHJAs",
+                "mk_wrapped_by_passkey": "5PnG0ExJIeBZ1J2dm2e5HhPfwLVjePh95ZWF_Ah2JMKtTt2z0E9gzBf3BAZcWFL5qqZNwVpUWG2sb7QIhwBM0MDCF0THS6bE",
+                "tk_wrapped_by_passkey": "HG5EXhUCXjwhR9V7Ul3H5_Gh4p7_Nt0fOf5-eq2n5baJbnWNgcFaOZVzEUzUIpWPae4PBPv-7Sd8DQ3xp6776QLpf7UGm-bT"
+            },
+            "expected": {
+                "kek_mk_hex": "1b308bbf911805be8dea40ce1fffbe5d3963a3fca210a1f78bf6016fc92cb8b2",
+                "kek_tk_hex": "516d3bb742088589351b56921812c3c57458dc1b361a94038772fea0508eee92",
+                "mk_hex": "06f30d710f62e87b6fd784591db0aaac66f9be4c9b93dfd33cac6828ad90f718",
+                "tk_hex": "5c7b7f8e9c47a2179efb91998441aa9c21ded0525b10e47ea050b92477d44772"
+            }
+        },
+        {
+            "id": "soft_api_key",
+            "kind": "soft_secret",
+            "schema": "secrets row, tier soft, type api_key. payload is one cipher object under the MK with AAD \"{uid}:soft\"; it decrypts to {name, type, fields}.",
+            "key": "mk",
+            "stored": {
+                "uid": "QErvkdE7btG10nWEq3hpqw",
+                "tier": "soft",
+                "payload": {
+                    "ct": "lYc9pK37CRT8kTd2AxkRfmMQISQeSoiHfv1_QubAkEl9bIlc2MQ18GcmkH-5FBXQNqSy1_FxicEPczgppZ6Q2Xf5CXg8IrivSlPBsv5NPPuAiEOlE_agmNKBhJBAXGh3fFLlz8xDE_RcaE2K5nvyba90QZyfwCLyLdDXtZAvf_40ExX0osldeuEgVVZ0nGrhOUSk5xc9_aMs1Q",
+                    "nonce": "Butz6YcRdPeTOq2fjPXbI7qIV5Rf0exL"
+                }
+            },
+            "aad": {
+                "utf8": "QErvkdE7btG10nWEq3hpqw:soft",
+                "hex": "514572766b64453762744731306e57457133687071773a736f6674"
+            },
+            "expected": {
+                "plaintext": {
+                    "utf8": "{\"name\":\"Stripe live key\",\"type\":\"api_key\",\"fields\":{\"value\":\"sk_live_51HxEXAMPLEexampleEXAMPLEexample0000\",\"notes\":\"Rotated 2026-11-20\"}}",
+                    "json": {
+                        "name": "Stripe live key",
+                        "type": "api_key",
+                        "fields": {
+                            "value": "sk_live_51HxEXAMPLEexampleEXAMPLEexample0000",
+                            "notes": "Rotated 2026-11-20"
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "id": "soft_login",
+            "kind": "soft_secret",
+            "schema": "secrets row, tier soft, type login. payload is one cipher object under the MK with AAD \"{uid}:soft\"; it decrypts to {name, type, fields}.",
+            "key": "mk",
+            "stored": {
+                "uid": "BrIE4Y_zMHvqUhaYJkEWsQ",
+                "tier": "soft",
+                "payload": {
+                    "ct": "KNtsAi9-6LmRV3cXBmgjM3Wi3VwtK9DKLi5VyuLY-YERse2qBDAZxfjngat-TSFLXiRSMvxBwhNhkLgGTrorzs8OQUyPOqEVmdDM5pUcMQEPUJL-ty3AV2rXw-2th0kD0wsGSjSXcodTK3KAVIE-RbFVpS2OUQemWXjvUO_iNK3Wy1E73v8OMTzii5xaW5jGw2d5rOBhvWuY3HgoEOU-wZeFRvtrTr8pqL558_7SmTBUtk80JcWNWU7-yLHb",
+                    "nonce": "oHnxCxe-fW8uVACvcIrXquSQQwn9cjWc"
+                }
+            },
+            "aad": {
+                "utf8": "BrIE4Y_zMHvqUhaYJkEWsQ:soft",
+                "hex": "4272494534595f7a4d487671556861594a6b455773513a736f6674"
+            },
+            "expected": {
+                "plaintext": {
+                    "utf8": "{\"name\":\"Bank — konto osobiste\",\"type\":\"login\",\"fields\":{\"username\":\"ola@example.com\",\"password\":\"Żółw-hunter2!\\\"\\\\\",\"url\":\"https://bank.example.com/login\",\"notes\":\"\"}}",
+                    "json": {
+                        "name": "Bank — konto osobiste",
+                        "type": "login",
+                        "fields": {
+                            "username": "ola@example.com",
+                            "password": "Żółw-hunter2!\"\\",
+                            "url": "https://bank.example.com/login",
+                            "notes": ""
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "id": "soft_recovery_codes",
+            "kind": "soft_secret",
+            "schema": "secrets row, tier soft, type recovery_codes. payload is one cipher object under the MK with AAD \"{uid}:soft\"; it decrypts to {name, type, fields}.",
+            "key": "mk",
+            "stored": {
+                "uid": "9pQLRqW_UwHcAAaKUxU9nA",
+                "tier": "soft",
+                "payload": {
+                    "ct": "iSBt1mnnZxLa-kn7aLZl8XUV3uTzsDx2BTYvg6IPFIIjH5nm6PRL2v5gTMEMiZ-YCMudsW0QMXMzPNHQbkt8hyNfEVPKLLKJC4FjDzrPvjLYYJZ9_iks6u5-QOi5lY6YoXgvww_BKKPT49Yo7Q0tRYd37Dv-AOOnUp8Y9yUUf-hQqoHOi0-c_pgZ",
+                    "nonce": "33X6PAhQTBAX1nyMrluY_C7ZmRJ2DAbQ"
+                }
+            },
+            "aad": {
+                "utf8": "9pQLRqW_UwHcAAaKUxU9nA:soft",
+                "hex": "3970514c5271575f557748634141614b557855396e413a736f6674"
+            },
+            "expected": {
+                "plaintext": {
+                    "utf8": "{\"name\":\"GitHub recovery\",\"type\":\"recovery_codes\",\"fields\":{\"codes\":\"a1b2c-3d4e5\\nf6g7h-8i9j0\\nk1l2m-3n4o5\\np6q7r-8s9t0\"}}",
+                    "json": {
+                        "name": "GitHub recovery",
+                        "type": "recovery_codes",
+                        "fields": {
+                            "codes": "a1b2c-3d4e5\nf6g7h-8i9j0\nk1l2m-3n4o5\np6q7r-8s9t0"
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "id": "soft_secure_note",
+            "kind": "soft_secret",
+            "schema": "secrets row, tier soft, type secure_note. payload is one cipher object under the MK with AAD \"{uid}:soft\"; it decrypts to {name, type, fields}.",
+            "key": "mk",
+            "stored": {
+                "uid": "v8MDaSFtI6yAXla5xDRmVA",
+                "tier": "soft",
+                "payload": {
+                    "ct": "B8Rru1JBHB7O3xjZMle4lyck6M973hmUnLGyE32DCto5KjGuN6zvQ5pJDEcUIPxrDdLdDVjbSkPcdqNYoaapj9K5qJo8DvMCXqaUegEon2XeuGkTX0WKJXoTNZBbqjbf2vHWEU6bzuJcDsZhHGQyMmPoKv0il4WmRkLcgcxs9iOLeQ",
+                    "nonce": "j0M4oR4aB1L4aABqYw6XFHdGQEF1F63Y"
+                }
+            },
+            "aad": {
+                "utf8": "v8MDaSFtI6yAXla5xDRmVA:soft",
+                "hex": "76384d446153467449367941586c61357844526d56413a736f6674"
+            },
+            "expected": {
+                "plaintext": {
+                    "utf8": "{\"name\":\"Wi-Fi 🔐\",\"type\":\"secure_note\",\"fields\":{\"body\":\"SSID: \\\"Dom\\\"\\tPIN szafki: 0420\\nemoji: 🔐🗝️\"}}",
+                    "json": {
+                        "name": "Wi-Fi 🔐",
+                        "type": "secure_note",
+                        "fields": {
+                            "body": "SSID: \"Dom\"\tPIN szafki: 0420\nemoji: 🔐🗝️"
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "id": "top_login",
+            "kind": "top_secret",
+            "schema": "secrets row, tier top. payload.meta is under the MK and decrypts to {name, type}; payload.value is under the TK and decrypts to the fields object. Both use AAD \"{uid}:top\". The list API serves only meta; value is released by the top-reveal endpoint.",
+            "stored": {
+                "uid": "wqeSDYzg7Q5Ihd8s2oacxA",
+                "tier": "top",
+                "payload": {
+                    "meta": {
+                        "ct": "yJcExCvhJaBAoCViM4evjR_G036YZcZZLDJY4da6NsMWVyekhGhVeyv1Mu10qm1wXmfdiQIzHNK8NA",
+                        "nonce": "9nVfLqbh8x9BtL9CmXODgbCrzOb9mQor"
+                    },
+                    "value": {
+                        "ct": "uAJzEaKcLKfuRD1MU4IcVPVOVw9oDG-YxNOIB4eCRShWzaI5YRYAIPpVmdCqTq1L5TVqX8P7kVPHs1mqnSETs_z0U8PgfIEsHJVmvb5-WJp5PVfO-uekIJcnLmqSvoeJLWrTWm66EqaQlev9madlWcrlm9BTzqDeP51fyKme_8oW6nMQruxqVKzCj9UzpaW7Ri6XghOAGi0",
+                        "nonce": "2IJSHffOQO7YckUjdapLTFw-h1qhKx5B"
+                    }
+                }
+            },
+            "aad": {
+                "utf8": "wqeSDYzg7Q5Ihd8s2oacxA:top",
+                "hex": "7771655344597a673751354968643873326f616378413a746f70"
+            },
+            "expected": {
+                "meta": {
+                    "key": "mk",
+                    "plaintext": {
+                        "utf8": "{\"name\":\"Root AWS account\",\"type\":\"login\"}",
+                        "json": {
+                            "name": "Root AWS account",
+                            "type": "login"
+                        }
+                    }
+                },
+                "value": {
+                    "key": "tk",
+                    "plaintext": {
+                        "utf8": "{\"username\":\"root@example.com\",\"password\":\"top-ŚEKRET-9f8e7d\",\"url\":\"https://signin.aws.amazon.com/\",\"notes\":\"MFA on the hardware key\"}",
+                        "json": {
+                            "username": "root@example.com",
+                            "password": "top-ŚEKRET-9f8e7d",
+                            "url": "https://signin.aws.amazon.com/",
+                            "notes": "MFA on the hardware key"
+                        }
+                    }
+                }
+            }
+        }
+    ]
+}
