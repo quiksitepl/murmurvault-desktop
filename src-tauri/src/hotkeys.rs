@@ -71,6 +71,10 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
                 "palette" => {
                     announce();
                     if let Some(window) = app.get_webview_window("main") {
+                        // On Windows, show() + set_focus() make a minimised
+                        // window foreground but leave it minimised (seen on
+                        // Win11 26300), so the palette never appears.
+                        let _ = window.unminimize();
                         let _ = window.show();
                         let _ = window.set_focus();
                     }
