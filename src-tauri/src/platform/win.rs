@@ -95,6 +95,21 @@ fn register(name: &str) -> u32 {
     unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) }
 }
 
+/// Empties the clipboard if it still holds our write (same sequence number).
+/// Opening first makes the compare and the empty atomic against other
+/// writers, who cannot write while we hold it open.
+fn clear_if_unchanged(sequence: u32) -> bool {
+    // SAFETY: plain clipboard calls; closed on every path that opened it.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let cleared = GetClipboardSequenceNumber() == sequence && EmptyClipboard().is_ok();
+        let _ = CloseClipboard();
+        cleared
+    }
+}
+
 pub fn copy_sensitive<R: Runtime>(
     window: Option<&WebviewWindow<R>>,
     text: SecretString,
@@ -107,41 +122,45 @@ pub fn copy_sensitive<R: Runtime>(
     let outcome = (|| {
         // SAFETY: clipboard is open.
         unsafe { EmptyClipboard() }.map_err(|e| format!("E_EMPTY {e}"))?;
+        // Markers first: a monitor that reacts to the first format must
+        // already see the exclusions. Any data marks the content as excluded
+        // from clipboard monitors; DWORD 0 = not in Win+V history / not
+        // synced to the cloud clipboard.
+        set_format(register("ExcludeClipboardContentFromMonitorProcessing"), &[0])?;
+        set_format(register("CanIncludeInClipboardHistory"), &0u32.to_le_bytes())?;
+        set_format(register("CanUploadToCloudClipboard"), &0u32.to_le_bytes())?;
         // SAFETY: wide is a valid u16 buffer; viewed as bytes for the copy.
         let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
         set_format(CF_UNICODETEXT, bytes)?;
-        // Any data marks the content as excluded from clipboard monitors.
-        set_format(register("ExcludeClipboardContentFromMonitorProcessing"), &[0])?;
-        // DWORD 0 = do not keep in Win+V history / do not sync to the cloud.
-        set_format(register("CanIncludeInClipboardHistory"), &0u32.to_le_bytes())?;
-        set_format(register("CanUploadToCloudClipboard"), &0u32.to_le_bytes())?;
-        Ok::<(), String>(())
+        // Read while still open, so it is exactly our write's number.
+        // SAFETY: plain query.
+        Ok::<u32, String>(unsafe { GetClipboardSequenceNumber() })
     })();
+    if outcome.is_err() {
+        // Never leave text without its markers (or markers half-written).
+        // SAFETY: clipboard is still open.
+        let _ = unsafe { EmptyClipboard() };
+    }
     // SAFETY: we opened it.
     let _ = unsafe { CloseClipboard() };
     wide.zeroize();
     drop(text);
-    outcome?;
-    // SAFETY: plain query.
-    let sequence = unsafe { GetClipboardSequenceNumber() };
+    let sequence = outcome?;
     if clear_after_secs > 0 {
-        let hwnd_raw = hwnd.map(|h| h.0 as isize);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(clear_after_secs));
-            // Only clear if nobody copied anything since (plan Q16).
-            // SAFETY: plain clipboard calls.
-            unsafe {
-                if GetClipboardSequenceNumber() == sequence
-                    && OpenClipboard(hwnd_raw.map(|h| HWND(h as *mut _))).is_ok()
-                {
-                    let _ = EmptyClipboard();
-                    let _ = CloseClipboard();
-                }
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("clipboard-clear".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(clear_after_secs));
+                // Only clear if nobody copied anything since (plan Q16).
+                clear_if_unchanged(sequence);
+            });
+        if spawned.is_err() {
+            clear_if_unchanged(sequence);
+            return Err("E_SPAWN".into());
+        }
     }
     Ok(json!({
-        "formats": ["CF_UNICODETEXT", "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0"],
+        "formats": ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0", "CF_UNICODETEXT"],
         "sequence": sequence,
         "clear_after_secs": clear_after_secs,
     }))

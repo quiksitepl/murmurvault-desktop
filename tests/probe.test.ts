@@ -14,6 +14,7 @@ const status = {
   os: "macos",
   arch: "aarch64",
   debug_build: true,
+  probe_build: true,
   autotype: { os: "macos", permitted: false, secure_input: false, secure_input_pid: null, integrity_level: null },
   hotkeys: [
     { action: "autotype", label: "⌃⌘A", accelerator: "Control+Super+A", registered: true, error: null },
@@ -63,6 +64,20 @@ describe("debug screen", () => {
     expect(w.get("[data-test=hotkey-palette]").text()).toContain("taken");
     expect(w.get("[data-test=results]").text()).toContain("7 records");
     expect(w.text()).not.toContain("WebAuthn PRF");
+  });
+
+  it("hides the probe sections in a build without the probe feature", async () => {
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === "probe_status" ? { ...status, os: "windows", probe_build: false } : { ok: true },
+    );
+    const w = mount(App);
+    await flushPromises();
+    expect(w.find("[data-test=no-probe]").exists()).toBe(true);
+    expect(w.text()).not.toContain("Auto-type");
+    expect(w.text()).not.toContain("WebAuthn PRF");
+    expect(w.text()).not.toContain("Copy all as JSON");
+    // Read-only parts stay.
+    expect(w.text()).toContain("Global hotkeys");
   });
 
   it("shows the Windows-only probes on Windows", async () => {

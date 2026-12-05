@@ -1,6 +1,4 @@
-use super::{AutoTypeError, Status, Step, TargetInfo};
-
-pub struct Target;
+use super::{AbortReason, AutoTypeError, Event, Focus, Platform, Status};
 
 pub fn status() -> Status {
     Status {
@@ -11,24 +9,34 @@ pub fn status() -> Status {
         integrity_level: None,
     }
 }
+
 pub fn request_permission() -> bool {
     false
 }
-pub fn capture_target() -> Result<(Target, TargetInfo), AutoTypeError> {
+
+pub struct Captured {
+    pub focus: Focus<(), ()>,
+}
+
+pub fn capture() -> Result<Captured, AutoTypeError> {
     Err(AutoTypeError::Unsupported)
 }
-pub fn modifiers_held() -> bool {
-    false
-}
-pub fn preflight(_: &Target) -> Result<(), AutoTypeError> {
-    Err(AutoTypeError::Unsupported)
-}
-pub fn is_still_foreground(_: &Target) -> bool {
-    false
-}
-pub fn type_char(_: char) -> Result<(), ()> {
-    Err(())
-}
-pub fn press_key(_: Step<'_>) -> Result<(), ()> {
-    Err(())
+
+pub struct Os;
+
+impl Platform for Os {
+    type Window = ();
+    type Element = ();
+    fn focus(&self) -> Option<Focus<(), ()>> {
+        None
+    }
+    fn modifiers_held(&self) -> bool {
+        false
+    }
+    fn hazard(&self) -> Option<AbortReason> {
+        None
+    }
+    fn post(&self, _: &Focus<(), ()>, _: Event) -> Result<(), ()> {
+        Err(())
+    }
 }

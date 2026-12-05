@@ -1,14 +1,18 @@
-//! Debug-screen commands. Every result is JSON with error codes, never secret
-//! data (the auto-type test string is the one exception: the person typed it).
+//! Debug-screen commands. Results are JSON with error codes, never secret
+//! data and never window titles.
+//!
+//! Always built: read-only status, chord validation, crypto self-test and the
+//! Accessibility prompt. Everything that types, touches the clipboard, the
+//! window's capture state or credentials exists only with the `probe` cargo
+//! feature (dev config), and only the `probe` capability grants it.
 
-use murmurvault_core::record::SecretString;
 use murmurvault_input::autotype;
 use murmurvault_input::chord::{self, Chord, Os};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, Runtime, State, WebviewWindow};
+use tauri::{AppHandle, Runtime, State};
 
-use crate::{hotkeys, platform, selftest, AppState};
+use crate::{hotkeys, selftest, AppState};
 
 #[derive(Serialize)]
 pub struct ProbeStatus {
@@ -17,6 +21,7 @@ pub struct ProbeStatus {
     os: &'static str,
     arch: &'static str,
     debug_build: bool,
+    probe_build: bool,
     autotype: autotype::Status,
     hotkeys: Vec<hotkeys::HotkeyStatus>,
     updater: bool,
@@ -36,6 +41,7 @@ pub fn status<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> ProbeStatus {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         debug_build: cfg!(debug_assertions),
+        probe_build: cfg!(feature = "probe"),
         autotype: autotype::status(),
         hotkeys: state.hotkeys.lock().map(|h| h.clone()).unwrap_or_default(),
         updater: cfg!(target_os = "macos"),
@@ -45,21 +51,6 @@ pub fn status<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> ProbeStatus {
 #[tauri::command]
 pub fn request_accessibility() -> bool {
     autotype::request_permission()
-}
-
-#[tauri::command]
-pub fn set_autotype_text(text: String, state: State<'_, AppState>) -> Result<(), String> {
-    let mut slot = state.autotype_text.lock().map_err(|_| "E_STATE")?;
-    *slot = SecretString::new(text);
-    Ok(())
-}
-
-/// Hides nothing: the person switches to the target app within `delay_ms`,
-/// then the test string is typed as if the hotkey had fired.
-#[tauri::command(async)]
-pub fn autotype_after_delay<R: Runtime>(app: AppHandle<R>, delay_ms: u64) {
-    std::thread::sleep(std::time::Duration::from_millis(delay_ms.min(15_000)));
-    hotkeys::start_autotype(app);
 }
 
 #[tauri::command]
@@ -82,44 +73,140 @@ pub fn crypto_selftest() -> Value {
     }
 }
 
-#[tauri::command]
-pub fn set_capture_exclusion<R: Runtime>(window: WebviewWindow<R>, enabled: bool) -> Value {
-    result(platform::set_capture_exclusion(&window, enabled))
+#[cfg(feature = "probe")]
+pub use probe::*;
+
+#[cfg(feature = "probe")]
+mod probe {
+    use std::time::Duration;
+
+    use murmurvault_core::record::SecretString;
+    use serde_json::{json, Value};
+    use tauri::{AppHandle, Manager, Runtime, State, WebviewWindow};
+
+    use crate::{hotkeys, platform, AppState};
+
+    /// Longest delay the debug screen may ask for.
+    const MAX_DELAY_MS: u64 = 15_000;
+
+    #[tauri::command]
+    pub fn set_autotype_text(text: String, state: State<'_, AppState>) -> Result<(), String> {
+        let mut slot = state.autotype_text.lock().map_err(|_| "E_STATE")?;
+        *slot = SecretString::new(text);
+        Ok(())
+    }
+
+    /// The person switches to the target app within `delay_ms`; then the test
+    /// string is typed as if the hotkey had fired. Rejected with `BUSY` while
+    /// another run is scheduled or running.
+    #[tauri::command]
+    pub fn autotype_after_delay<R: Runtime>(app: AppHandle<R>, delay_ms: u64) -> Result<(), String> {
+        hotkeys::schedule_autotype(app, Some(Duration::from_millis(delay_ms.min(MAX_DELAY_MS))))
+    }
+
+    // Async: it waits for the main thread, and sync commands run there.
+    #[tauri::command(async)]
+    pub fn set_capture_exclusion<R: Runtime>(window: WebviewWindow<R>, enabled: bool) -> Value {
+        result(platform::set_capture_exclusion(&window, enabled))
+    }
+
+    #[tauri::command]
+    pub fn copy_sensitive<R: Runtime>(app: AppHandle<R>, text: String, clear_after_secs: u64) -> Value {
+        let window = app.get_webview_window("main");
+        result(platform::copy_sensitive(
+            window.as_ref(),
+            SecretString::new(text),
+            clear_after_secs,
+        ))
+    }
+
+    #[tauri::command]
+    pub fn webauthn_info() -> Value {
+        platform::webauthn_info()
+    }
+
+    #[tauri::command(async)]
+    pub fn webauthn_prf_probe<R: Runtime>(
+        window: WebviewWindow<R>,
+        rp_id: String,
+        prf_salt: String,
+        credential_ids: Vec<String>,
+    ) -> Value {
+        platform::webauthn_prf_probe(&window, &rp_id, &prf_salt, &credential_ids)
+    }
+
+    #[tauri::command(async)]
+    pub fn hello_sign_probe(key_name: String, challenge: String) -> Value {
+        platform::hello_sign_probe(&key_name, &challenge)
+    }
+
+    fn result(r: Result<Value, String>) -> Value {
+        match r {
+            Ok(v) => json!({ "ok": true, "result": v }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
 }
 
-#[tauri::command]
-pub fn copy_sensitive<R: Runtime>(app: AppHandle<R>, text: String, clear_after_secs: u64) -> Value {
-    let hwnd_window = app.get_webview_window("main");
-    result(platform::copy_sensitive(
-        hwnd_window.as_ref(),
-        SecretString::new(text),
-        clear_after_secs,
-    ))
-}
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
 
-#[tauri::command]
-pub fn webauthn_info() -> Value {
-    platform::webauthn_info()
-}
+    const PROBE_PERMISSIONS: [&str; 7] = [
+        "allow-set-autotype-text",
+        "allow-autotype-after-delay",
+        "allow-set-capture-exclusion",
+        "allow-copy-sensitive",
+        "allow-webauthn-info",
+        "allow-webauthn-prf-probe",
+        "allow-hello-sign-probe",
+    ];
 
-#[tauri::command(async)]
-pub fn webauthn_prf_probe<R: Runtime>(
-    window: WebviewWindow<R>,
-    rp_id: String,
-    prf_salt: String,
-    credential_ids: Vec<String>,
-) -> Value {
-    platform::webauthn_prf_probe(&window, &rp_id, &prf_salt, &credential_ids)
-}
+    fn json(s: &str) -> Value {
+        serde_json::from_str(s).expect("valid JSON")
+    }
 
-#[tauri::command(async)]
-pub fn hello_sign_probe(key_name: String, challenge: String) -> Value {
-    platform::hello_sign_probe(&key_name, &challenge)
-}
+    #[test]
+    fn release_capability_set_has_no_probe_permissions() {
+        let base = json(include_str!("../tauri.conf.json"));
+        assert_eq!(base["app"]["security"]["capabilities"], serde_json::json!(["main"]));
+        let release = json(include_str!("../tauri.release.conf.json"));
+        assert!(
+            release.get("app").is_none(),
+            "release config must not change capabilities"
+        );
+        assert!(
+            release["build"].get("features").is_none(),
+            "release config must not enable features"
+        );
 
-fn result(r: Result<Value, String>) -> Value {
-    match r {
-        Ok(v) => json!({ "ok": true, "result": v }),
-        Err(e) => json!({ "ok": false, "error": e }),
+        let main = json(include_str!("../capabilities/main.json"));
+        let perms: Vec<&str> = main["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for p in PROBE_PERMISSIONS {
+            assert!(!perms.contains(&p), "{p} must not be in the main capability");
+        }
+    }
+
+    #[test]
+    fn probe_capability_is_dev_only() {
+        let probe = json(include_str!("../capabilities/probe.json"));
+        let perms: Vec<&str> = probe["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(perms, PROBE_PERMISSIONS);
+        let dev = json(include_str!("../tauri.dev.conf.json"));
+        assert_eq!(dev["build"]["features"], serde_json::json!(["probe"]));
+        assert_eq!(
+            dev["app"]["security"]["capabilities"],
+            serde_json::json!(["main", "probe"])
+        );
     }
 }

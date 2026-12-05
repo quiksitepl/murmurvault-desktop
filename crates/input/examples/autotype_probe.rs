@@ -1,4 +1,4 @@
-//! M0 probe: type a Unicode string into the focused window.
+//! M0 probe: type a Unicode string into the focused field.
 //!
 //!   cargo run -p murmurvault-input --example autotype_probe -- status
 //!   cargo run -p murmurvault-input --example autotype_probe -- prompt
@@ -37,16 +37,13 @@ fn main() {
             let target = match autotype::capture_target() {
                 Ok(t) => t,
                 Err(e) => {
-                    println!("{{\"ok\":false,\"error\":{}}}", serde_json(&e));
+                    println!("error: {e:?}");
                     std::process::exit(2);
                 }
             };
             if let Some(pid) = expect_pid {
                 if target.info.pid != pid {
-                    println!(
-                        "{{\"ok\":false,\"error\":\"unexpected target pid {} ({})\"}}",
-                        target.info.pid, target.info.title
-                    );
+                    println!("error: unexpected target pid {}", target.info.pid);
                     std::process::exit(3);
                 }
             }
@@ -55,24 +52,13 @@ fn main() {
                 steps.push(Step::Enter);
             }
             match autotype::type_sequence(&target, &steps, Options::default()) {
-                Ok(r) => println!("{{\"ok\":true,\"report\":{r:?}}}"),
+                Ok(r) => println!("ok: {r:?}"),
                 Err(e) => {
-                    println!("{{\"ok\":false,\"error\":{}}}", serde_json(&e));
+                    println!("error: {e:?}");
                     std::process::exit(4);
                 }
             }
         }
-        #[cfg(target_os = "macos")]
-        Some("chord") => {
-            // chord KEYCODE FLAGS   e.g. ⌃⌘A = 0 0x140000
-            let keycode: u16 = args[1].parse().expect("keycode");
-            let flags = u64::from_str_radix(args[2].trim_start_matches("0x"), 16).expect("hex flags");
-            println!("{:?}", autotype::post_chord(keycode, flags));
-        }
         _ => println!("usage: status | prompt | type [--delay-ms N] [--expect-pid PID] [--enter] TEXT"),
     }
-}
-
-fn serde_json(e: &autotype::AutoTypeError) -> String {
-    format!("\"{e}\"")
 }

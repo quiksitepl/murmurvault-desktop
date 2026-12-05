@@ -16,6 +16,13 @@ workspace = true
 name = "murmurvault_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Debug-screen probes that type, touch the clipboard, capture state or
+# credentials. Enabled only by tauri.dev.conf.json (npm run dev /
+# build:debug); release builds have neither the commands nor the
+# `probe` capability.
+probe = []
+
 [build-dependencies]
 tauri-build = { version = "2.8.0", features = [] }
 
@@ -32,8 +39,8 @@ zeroize = "1.8"
 # In-app updates only on macOS; Windows updates come from the Microsoft Store.
 tauri-plugin-updater = "2.14.1"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWindow", "NSResponder", "NSPasteboard"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSData"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWindow", "NSResponder", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSData", "NSArray"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

@@ -224,6 +224,9 @@ fn reserved(os: Os, chord: &Chord) -> bool {
             (win_ctrl && matches!(k, "D" | "F4" | "ArrowLeft" | "ArrowRight" | "Enter" | "O" | "Q" | "S" | "N" | "C" | "F"))
                 // Win+letter is almost entirely taken by the shell.
                 || (win_only && k.len() == 1)
+                // F12 is reserved for the debugger in any combination
+                // (RegisterHotKey docs).
+                || k == "F12"
         }
     }
 }
@@ -241,7 +244,9 @@ pub fn validate(os: Os, chord: &Chord) -> Result<(), ChordError> {
             }
         }
         Os::Macos => {
-            if produces_text && chord.alt && !(chord.ctrl || chord.meta) {
+            // Bare ⌥ / ⇧⌥ types characters; with F-keys it is a system
+            // modifier (⌥F1 = Displays, ⌥F10 = Sound…). Reject both.
+            if chord.alt && !(chord.ctrl || chord.meta) {
                 return Err(ChordError::OptionOnly);
             }
             if produces_text && !(chord.ctrl || chord.meta || chord.alt) {
@@ -330,6 +335,22 @@ mod tests {
         assert_eq!(check(Os::Windows, "Ctrl+Win+D"), Err(ChordError::Reserved));
         assert_eq!(check(Os::Windows, "Win+L"), Err(ChordError::Reserved));
         assert_eq!(check(Os::Windows, "Ctrl+Win+Left"), Err(ChordError::Reserved));
+        for s in ["F12", "Ctrl+F12", "Ctrl+Shift+F12", "Ctrl+Win+F12", "Alt+F12"] {
+            assert_eq!(check(Os::Windows, s), Err(ChordError::Reserved), "{s}");
+        }
+        assert_eq!(check(Os::Windows, "Ctrl+Shift+F11"), Ok(()));
+        // F12 is not special on macOS.
+        assert_eq!(check(Os::Macos, "⌃⌘F12"), Ok(()));
+    }
+
+    #[test]
+    fn macos_rejects_option_with_function_keys() {
+        for s in ["⌥F1", "⌥F10", "⇧⌥F5", "Option+F12"] {
+            assert_eq!(check(Os::Macos, s), Err(ChordError::OptionOnly), "{s}");
+        }
+        assert_eq!(check(Os::Macos, "⌃⌥F1"), Ok(()));
+        assert_eq!(check(Os::Macos, "⌥⌘F1"), Ok(()));
+        assert_eq!(check(Os::Macos, "F9"), Ok(()));
     }
 
     #[test]

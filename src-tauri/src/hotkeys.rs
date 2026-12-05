@@ -2,9 +2,12 @@
 //! Ctrl+Win+K palette). Registration failures are recorded and shown, never
 //! silent (plan Q9).
 
+#[cfg(feature = "probe")]
 use murmurvault_input::autotype::{self, Options, Step};
 use murmurvault_input::chord::{self, Chord, Os};
 use serde::Serialize;
+#[cfg(feature = "probe")]
+use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -48,15 +51,21 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
                 return;
             };
             let os = Os::current().unwrap_or(Os::Windows);
-            let _ = app.emit(
-                "hotkey",
-                HotkeyEvent {
-                    action,
-                    label: chord.label(os),
-                },
-            );
+            let event = HotkeyEvent {
+                action,
+                label: chord.label(os),
+            };
+            crate::probe_log::append("hotkey", &serde_json::to_value(&event).unwrap_or_default());
+            let _ = app.emit("hotkey", event);
             match action {
-                "autotype" => start_autotype(app.clone()),
+                // Typing exists only in probe builds; M2 adds the real engine
+                // (match entry, unlock prompt, then type).
+                #[cfg(feature = "probe")]
+                "autotype" => {
+                    if let Err(code) = schedule_autotype(app.clone(), None) {
+                        emit_result(app, json!({ "ok": false, "error": { "code": code } }));
+                    }
+                }
                 "palette" => {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.show();
@@ -69,32 +78,62 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
-/// Captures the target window right away (before anything can steal focus),
-/// then types the test string on a worker thread.
-pub fn start_autotype<R: Runtime>(app: AppHandle<R>) {
-    let target = autotype::capture_target();
-    std::thread::spawn(move || {
-        let text = app.state::<AppState>().autotype_text.lock().map(|t| t.clone()).ok();
-        let result = match (target, text) {
-            (Ok(target), Some(text)) if i64::from(target.info.pid) == i64::from(std::process::id()) => {
-                let _ = text;
-                Err(serde_json::json!({ "code": "OWN_WINDOW", "title": target.info.title }))
+#[cfg(feature = "probe")]
+fn emit_result<R: Runtime>(app: &AppHandle<R>, payload: serde_json::Value) {
+    crate::probe_log::append("autotype-result", &payload);
+    let _ = app.emit("autotype-result", payload);
+}
+
+/// Starts one auto-type run of the probe test string.
+///
+/// Single-flight: the slot is taken here, before any delay, so neither the
+/// hotkey nor the debug screen can stack runs; it is freed when the run ends.
+/// With no delay the target is captured right away on the calling (hotkey)
+/// thread, before anything can steal focus; with a delay it is captured when
+/// the delay ends. Typing runs on a named worker thread; if that thread cannot
+/// be started the run is reported as failed and nothing is typed.
+#[cfg(feature = "probe")]
+pub fn schedule_autotype<R: Runtime>(app: AppHandle<R>, delay: Option<std::time::Duration>) -> Result<(), String> {
+    let flight = app.state::<AppState>().autotype_flight.clone();
+    let guard = flight.try_begin().ok_or("BUSY")?;
+    let captured = delay.is_none().then(autotype::capture_target);
+    let worker_app = app;
+    let spawned = std::thread::Builder::new().name("autotype".into()).spawn(move || {
+        let _guard = guard;
+        let target = match captured {
+            Some(t) => t,
+            None => {
+                std::thread::sleep(delay.unwrap_or_default());
+                autotype::capture_target()
             }
-            (Ok(target), Some(text)) => {
-                autotype::type_sequence(&target, &[Step::Text(text.expose())], Options::default())
-                    .map(|r| serde_json::to_value(r).unwrap_or_default())
-                    .map_err(|e| serde_json::to_value(e).unwrap_or_default())
-            }
-            (Err(e), _) => Err(serde_json::to_value(e).unwrap_or_default()),
-            (_, None) => Err(serde_json::json!({ "code": "STATE" })),
         };
-        let payload = match result {
-            Ok(report) => serde_json::json!({ "ok": true, "report": report }),
-            Err(error) => serde_json::json!({ "ok": false, "error": error }),
-        };
-        crate::probe_log::append("autotype-result", &payload);
-        let _ = app.emit("autotype-result", payload);
+        let payload = run_probe_text(&worker_app, target);
+        emit_result(&worker_app, payload);
     });
+    // On failure the closure (and the guard in it) is dropped, so the slot is
+    // free again; the caller reports the error.
+    spawned.map(|_| ()).map_err(|_| "SPAWN_FAILED".to_string())
+}
+
+#[cfg(feature = "probe")]
+fn run_probe_text<R: Runtime>(
+    app: &AppHandle<R>,
+    target: Result<autotype::Target, autotype::AutoTypeError>,
+) -> serde_json::Value {
+    let target = match target {
+        Ok(t) => t,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    if i64::from(target.info.pid) == i64::from(std::process::id()) {
+        return json!({ "ok": false, "error": { "code": "OWN_WINDOW" } });
+    }
+    let Ok(text) = app.state::<AppState>().autotype_text.lock().map(|t| t.clone()) else {
+        return json!({ "ok": false, "error": { "code": "STATE" } });
+    };
+    match autotype::type_sequence(&target, &[Step::Text(text.expose())], Options::default()) {
+        Ok(report) => json!({ "ok": true, "report": report }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
 }
 
 pub fn register_defaults<R: Runtime>(app: &AppHandle<R>) {

@@ -1,11 +1,14 @@
 //! Windows: `SendInput` with `KEYEVENTF_UNICODE` (layout-independent; AltGr
 //! never involved). UIPI silently drops input aimed at a window of a higher
 //! integrity level and SendInput does not report it, so we compare integrity
-//! levels first and refuse.
+//! levels at capture and refuse; an unreadable level is an error, never
+//! assumed. SendInput goes to whatever has focus and cannot be aimed, so the
+//! foreground window and its focused control are re-read right before each
+//! single-character SendInput (residual race: docs/m0-report.md).
 
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY,
@@ -17,25 +20,40 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+};
 
-use super::{AutoTypeError, Status, Step, TargetInfo};
+use super::{AbortReason, AutoTypeError, Event, Focus, Platform, Status};
 
-pub struct Target {
-    /// HWND as an integer so the handle can cross threads.
-    hwnd: isize,
-}
-
-fn foreground() -> Option<(HWND, u32)> {
+/// Foreground window and its thread's focused control, as integers so they
+/// can cross threads. `None` when either cannot be read.
+fn read_focus() -> Option<Focus<isize, isize>> {
     // SAFETY: plain query.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_invalid() {
         return None;
     }
     let mut pid = 0u32;
-    // SAFETY: hwnd may go stale; the call then returns 0 and pid stays 0.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    (pid != 0).then_some((hwnd, pid))
+    // SAFETY: hwnd may go stale; the call then returns 0.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if tid == 0 || pid == 0 {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: info is sized; tid is the window's GUI thread.
+    unsafe { GetGUIThreadInfo(tid, &mut info) }.ok()?;
+    if info.hwndFocus.is_invalid() {
+        return None;
+    }
+    Some(Focus {
+        pid: i32::try_from(pid).ok()?,
+        window: hwnd.0 as isize,
+        element: info.hwndFocus.0 as isize,
+    })
 }
 
 struct OwnedHandle(HANDLE);
@@ -91,8 +109,8 @@ fn own_integrity() -> Option<u32> {
     integrity_of(unsafe { GetCurrentProcess() })
 }
 
-/// None = cannot open the process at all (protected or elevated: treat as
-/// higher than us).
+/// None = cannot open the process or read its token (typical for elevated
+/// and protected processes).
 fn integrity_of_pid(pid: u32) -> Option<u32> {
     // SAFETY: plain call; returns a handle we own.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
@@ -114,42 +132,62 @@ pub fn request_permission() -> bool {
     true
 }
 
-pub fn capture_target() -> Result<(Target, TargetInfo), AutoTypeError> {
-    let (hwnd, pid) = foreground().ok_or(AutoTypeError::NoForeground)?;
-    let mut title = [0u16; 512];
-    // SAFETY: buffer is valid for its length.
-    let len = unsafe { GetWindowTextW(hwnd, &mut title) };
-    let title = String::from_utf16_lossy(&title[..usize::try_from(len).unwrap_or(0)]);
-    Ok((
-        Target { hwnd: hwnd.0 as isize },
-        TargetInfo {
-            pid: i32::try_from(pid).unwrap_or(i32::MAX),
-            title,
-        },
-    ))
+pub struct Captured {
+    pub focus: Focus<isize, isize>,
 }
 
-pub fn modifiers_held() -> bool {
-    [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-        .into_iter()
-        // SAFETY: plain query; high bit set = key down.
-        .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
-}
-
-pub fn preflight(target: &Target) -> Result<(), AutoTypeError> {
-    let (hwnd, pid) = foreground().ok_or(AutoTypeError::NoForeground)?;
-    if hwnd.0 as isize != target.hwnd {
-        return Err(AutoTypeError::ForegroundChanged { typed: 0 });
+pub fn capture() -> Result<Captured, AutoTypeError> {
+    // SAFETY: plain query.
+    if unsafe { GetForegroundWindow() }.is_invalid() {
+        return Err(AutoTypeError::NoForeground);
     }
-    let ours = own_integrity().unwrap_or(0x2000);
+    let focus = read_focus().ok_or(AutoTypeError::NoFocusedElement)?;
+    let ours = own_integrity().ok_or(AutoTypeError::IntegrityUnknown)?;
+    let pid = u32::try_from(focus.pid).map_err(|_| AutoTypeError::NoForeground)?;
     match integrity_of_pid(pid) {
-        Some(theirs) if theirs <= ours => Ok(()),
-        _ => Err(AutoTypeError::Elevated),
+        Some(theirs) if theirs <= ours => Ok(Captured { focus }),
+        theirs => Err(AutoTypeError::Elevated {
+            target_integrity: theirs,
+        }),
     }
 }
 
-pub fn is_still_foreground(target: &Target) -> bool {
-    foreground().is_some_and(|(hwnd, _)| hwnd.0 as isize == target.hwnd)
+pub struct Os;
+
+impl Platform for Os {
+    type Window = isize;
+    type Element = isize;
+
+    fn focus(&self) -> Option<Focus<isize, isize>> {
+        read_focus()
+    }
+
+    fn modifiers_held(&self) -> bool {
+        [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .into_iter()
+            // SAFETY: plain query; high bit set = key physically down.
+            .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
+    }
+
+    fn hazard(&self) -> Option<AbortReason> {
+        None
+    }
+
+    fn post(&self, _target: &Focus<isize, isize>, event: Event) -> Result<(), ()> {
+        match event {
+            Event::Char(ch) => {
+                let mut units = [0u16; 2];
+                let mut inputs = Vec::with_capacity(4);
+                for unit in ch.encode_utf16(&mut units).iter() {
+                    inputs.push(key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE));
+                    inputs.push(key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
+                send(&inputs)
+            }
+            Event::Tab => send_vk(VK_TAB),
+            Event::Enter => send_vk(VK_RETURN),
+        }
+    }
 }
 
 fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -167,6 +205,8 @@ fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
+/// One SendInput call per character, so the inputs of a character are
+/// inserted atomically into the input stream.
 fn send(inputs: &[INPUT]) -> Result<(), ()> {
     // SAFETY: inputs is a valid slice of INPUT.
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
@@ -177,22 +217,7 @@ fn send(inputs: &[INPUT]) -> Result<(), ()> {
     }
 }
 
-pub fn type_char(ch: char) -> Result<(), ()> {
-    let mut units = [0u16; 2];
-    let mut inputs = Vec::with_capacity(4);
-    for unit in ch.encode_utf16(&mut units).iter() {
-        inputs.push(key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE));
-        inputs.push(key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-    }
-    send(&inputs)
-}
-
-pub fn press_key(step: Step<'_>) -> Result<(), ()> {
-    let vk = match step {
-        Step::Tab => VK_TAB,
-        Step::Enter => VK_RETURN,
-        Step::Text(_) => return Err(()),
-    };
+fn send_vk(vk: VIRTUAL_KEY) -> Result<(), ()> {
     send(&[
         key_input(vk, 0, KEYBD_EVENT_FLAGS(0)),
         key_input(vk, 0, KEYEVENTF_KEYUP),

@@ -42,16 +42,23 @@ npm run build:release  # release build + updater artifacts (needs TAURI_SIGNING_
 On macOS the debug bundle is ad-hoc signed. Its Accessibility grant is tied
 to that exact binary, so you have to grant it again after each rebuild.
 
-Debug builds only: set `MURMURVAULT_PROBE_REPORT=/path/file.jsonl` to append
-probe results (startup status, crypto self-test, hotkey and auto-type events)
-to a file.
+`npm run dev` and `build:debug` use `src-tauri/tauri.dev.conf.json`, which
+turns on the `probe` cargo feature and the `probe` capability. Those builds
+have the M0 probes: typing, sensitive clipboard, capture exclusion, and on
+Windows WebAuthn/Hello. Release builds have neither the commands nor the
+permissions.
+
+In probe builds, set `MURMURVAULT_PROBE_REPORT=/path/file.jsonl` to append
+probe results to a file: startup status, the crypto self-test, and hotkey and
+auto-type events. Window titles and the typed text are never logged.
 
 ## Checks (same as CI)
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked        # includes all golden crypto vectors
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked   # includes all golden crypto vectors
 npm run typecheck
 npm test
 ```

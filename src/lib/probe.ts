@@ -25,6 +25,8 @@ export type ProbeStatus = {
   os: string;
   arch: string;
   debug_build: boolean;
+  /** Built with the `probe` feature: typing/clipboard/capture/credential probes exist. */
+  probe_build: boolean;
   autotype: AutoTypeStatus;
   hotkeys: HotkeyStatus[];
   updater: boolean;

@@ -1,6 +1,7 @@
-//! macOS: CGEvent keyboard events carrying a Unicode string, posted at the
-//! HID tap. Needs the Accessibility permission; without it the OS discards
-//! posted events silently, so we check trust first.
+//! macOS: CGEvent keyboard events carrying a Unicode string, posted to the
+//! captured process only (`CGEventPostToPid`). Needs the Accessibility
+//! permission; without it the OS discards posted events silently, so trust is
+//! checked at capture and before every event.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -12,7 +13,7 @@ use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation_sys::base::{CFEqual, CFTypeRef};
 
-use super::{AutoTypeError, Status, Step, TargetInfo};
+use super::{AbortReason, AutoTypeError, Event, Focus, Platform, Status};
 
 type AXUIElementRef = CFTypeRef;
 type CGEventRef = *mut c_void;
@@ -21,7 +22,6 @@ type CGEventSourceRef = *mut c_void;
 const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
-const K_CG_HID_EVENT_TAP: u32 = 0;
 const FLAG_SHIFT: u64 = 0x0002_0000;
 const FLAG_CONTROL: u64 = 0x0004_0000;
 const FLAG_OPTION: u64 = 0x0008_0000;
@@ -34,10 +34,13 @@ const KVK_UNICODE_CARRIER: u16 = 0;
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
-    fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    // `Boolean` is an unsigned char: bind as u8 and compare with 0.
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: *mut CFTypeRef) -> i32;
+    fn AXUIElementSetAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: CFTypeRef) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
 }
 
@@ -47,7 +50,7 @@ unsafe extern "C" {
     fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, keycode: u16, keydown: bool) -> CGEventRef;
     fn CGEventKeyboardSetUnicodeString(event: CGEventRef, length: usize, string: *const u16);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
-    fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventPostToPid(pid: i32, event: CGEventRef);
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
 }
@@ -57,10 +60,11 @@ unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
-/// Owned CF object (Create/Copy rule), released on drop.
-struct Owned(CFType);
+/// Owned CF object (Create/Copy rule), released on drop. Equality is
+/// `CFEqual`, which for AXUIElements compares the remote element identity.
+pub struct AxRef(CFType);
 
-impl Owned {
+impl AxRef {
     /// # Safety
     /// `r` must be a +1 retained CF object or null.
     unsafe fn from_create(r: CFTypeRef) -> Option<Self> {
@@ -77,52 +81,73 @@ impl Owned {
     }
 }
 
-fn copy_attribute(element: AXUIElementRef, name: &str) -> Option<Owned> {
+impl PartialEq for AxRef {
+    fn eq(&self, other: &Self) -> bool {
+        // SAFETY: both are live CF objects.
+        unsafe { CFEqual(self.as_ptr(), other.as_ptr()) != 0 }
+    }
+}
+
+// SAFETY: AxRef only holds AXUIElementRefs. CF retain/release is thread-safe,
+// and an AXUIElement is an immutable token (pid + remote id) that is only
+// passed to CFEqual and AX copy calls, which may run on any thread. Capture
+// happens on the hotkey thread and typing on a worker thread.
+unsafe impl Send for AxRef {}
+
+fn copy_attribute(element: AXUIElementRef, name: &str) -> Option<AxRef> {
     let attr = CFString::new(name);
     let mut value: CFTypeRef = ptr::null();
     // SAFETY: element is a live AXUIElement; value receives a +1 reference.
     let err = unsafe { AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value) };
     if err == K_AX_ERROR_SUCCESS {
         // SAFETY: Copy rule.
-        unsafe { Owned::from_create(value) }
+        unsafe { AxRef::from_create(value) }
     } else {
         None
     }
 }
 
-fn string_attribute(element: AXUIElementRef, name: &str) -> Option<String> {
-    copy_attribute(element, name)?
-        .0
-        .downcast::<CFString>()
-        .map(|s| s.to_string())
-}
-
 fn pid_of(element: AXUIElementRef) -> Option<i32> {
     let mut pid = 0;
     // SAFETY: element is a live AXUIElement.
-    (unsafe { AXUIElementGetPid(element, &mut pid) } == K_AX_ERROR_SUCCESS).then_some(pid)
+    (unsafe { AXUIElementGetPid(element, &mut pid) } == K_AX_ERROR_SUCCESS && pid > 0).then_some(pid)
 }
 
-/// Focused application and its focused window, via the system-wide element.
-fn focused() -> Option<(i32, Owned, Option<Owned>)> {
+/// Focused app, its focused window and its focused element. Any missing part
+/// is `None`: the caller treats that as "unknown", never as a match.
+fn read_focus() -> Option<Focus<AxRef, AxRef>> {
     // SAFETY: Create rule.
-    let system = unsafe { Owned::from_create(AXUIElementCreateSystemWide()) }?;
+    let system = unsafe { AxRef::from_create(AXUIElementCreateSystemWide()) }?;
     let app = copy_attribute(system.as_ptr(), "AXFocusedApplication")?;
     let pid = pid_of(app.as_ptr())?;
-    let window = copy_attribute(app.as_ptr(), "AXFocusedWindow");
-    Some((pid, app, window))
+    let window = copy_attribute(app.as_ptr(), "AXFocusedWindow")?;
+    let element = copy_attribute(app.as_ptr(), "AXFocusedUIElement")?;
+    // The element must belong to the same process as the app.
+    (pid_of(element.as_ptr())? == pid).then_some(Focus { pid, window, element })
 }
 
-pub struct Target {
-    pid: i32,
-    window: Option<Owned>,
+/// Chromium/Electron build their accessibility tree only for assistive
+/// clients; this documented attribute asks for it, so the focused element is
+/// a real field instead of the window. Ignored by other apps.
+fn enable_manual_accessibility(pid: i32) {
+    // SAFETY: Create rule; the set call tolerates unsupported attributes.
+    if let Some(app) = unsafe { AxRef::from_create(AXUIElementCreateApplication(pid)) } {
+        let attr = CFString::from_static_string("AXManualAccessibility");
+        // SAFETY: live element, valid CFBoolean.
+        let _ = unsafe {
+            AXUIElementSetAttributeValue(
+                app.as_ptr(),
+                attr.as_concrete_TypeRef(),
+                CFBoolean::true_value().as_CFTypeRef(),
+            )
+        };
+    }
 }
 
-// SAFETY: the only CF object held is an AXUIElementRef. CF retain/release is
-// thread-safe, and the element is an immutable token (pid + remote id) that
-// is only passed to CFEqual and AX copy calls, which may run on any thread.
-// The capture happens on the hotkey thread and typing on a worker thread.
-unsafe impl Send for Target {}
+fn trusted() -> bool {
+    // SAFETY: plain query.
+    unsafe { AXIsProcessTrusted() != 0 }
+}
 
 fn secure_input_pid() -> Option<i32> {
     // SAFETY: Copy rule; may be null.
@@ -146,8 +171,7 @@ fn secure_input_enabled() -> bool {
 pub fn status() -> Status {
     Status {
         os: "macos",
-        // SAFETY: plain query.
-        permitted: unsafe { AXIsProcessTrusted() },
+        permitted: trusted(),
         secure_input: secure_input_enabled(),
         secure_input_pid: secure_input_pid(),
         integrity_level: None,
@@ -159,37 +183,15 @@ pub fn request_permission() -> bool {
     let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
     let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
     // SAFETY: valid dictionary.
-    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) }
+    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0 }
 }
 
-pub fn capture_target() -> Result<(Target, TargetInfo), AutoTypeError> {
-    // SAFETY: plain query.
-    if !unsafe { AXIsProcessTrusted() } {
-        return Err(AutoTypeError::NotPermitted);
-    }
-    let (pid, app, window) = focused().ok_or(AutoTypeError::NoForeground)?;
-    let app_title = string_attribute(app.as_ptr(), "AXTitle").unwrap_or_default();
-    let window_title = window
-        .as_ref()
-        .and_then(|w| string_attribute(w.as_ptr(), "AXTitle"))
-        .unwrap_or_default();
-    let title = match (app_title.is_empty(), window_title.is_empty()) {
-        (false, false) => format!("{app_title} — {window_title}"),
-        (false, true) => app_title,
-        _ => window_title,
-    };
-    Ok((Target { pid, window }, TargetInfo { pid, title }))
+pub struct Captured {
+    pub focus: Focus<AxRef, AxRef>,
 }
 
-pub fn modifiers_held() -> bool {
-    // SAFETY: plain query.
-    let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) };
-    flags & (FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND) != 0
-}
-
-pub fn preflight(_target: &Target) -> Result<(), AutoTypeError> {
-    // SAFETY: plain query.
-    if !unsafe { AXIsProcessTrusted() } {
+pub fn capture() -> Result<Captured, AutoTypeError> {
+    if !trusted() {
         return Err(AutoTypeError::NotPermitted);
     }
     if secure_input_enabled() {
@@ -197,33 +199,66 @@ pub fn preflight(_target: &Target) -> Result<(), AutoTypeError> {
             pid: secure_input_pid(),
         });
     }
-    Ok(())
+    // SAFETY: Create rule.
+    let system = unsafe { AxRef::from_create(AXUIElementCreateSystemWide()) }.ok_or(AutoTypeError::NoForeground)?;
+    let app = copy_attribute(system.as_ptr(), "AXFocusedApplication").ok_or(AutoTypeError::NoForeground)?;
+    let pid = pid_of(app.as_ptr()).ok_or(AutoTypeError::NoForeground)?;
+    copy_attribute(app.as_ptr(), "AXFocusedWindow").ok_or(AutoTypeError::NoForeground)?;
+    enable_manual_accessibility(pid);
+    let focus = read_focus().ok_or(AutoTypeError::NoFocusedElement)?;
+    if focus.pid != pid {
+        return Err(AutoTypeError::NoForeground);
+    }
+    Ok(Captured { focus })
 }
 
-pub fn is_still_foreground(target: &Target) -> bool {
-    let Some((pid, _app, window)) = focused() else {
-        return false;
-    };
-    if pid != target.pid {
-        return false;
+pub struct Os;
+
+impl Platform for Os {
+    type Window = AxRef;
+    type Element = AxRef;
+
+    fn focus(&self) -> Option<Focus<AxRef, AxRef>> {
+        read_focus()
     }
-    match (&target.window, &window) {
-        // SAFETY: both are live CF objects.
-        (Some(a), Some(b)) => unsafe { CFEqual(a.as_ptr(), b.as_ptr()) != 0 },
-        (None, None) => true,
-        _ => false,
+
+    fn modifiers_held(&self) -> bool {
+        // SAFETY: plain query of the physical (HID) modifier state.
+        let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) };
+        flags & (FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND) != 0
+    }
+
+    fn hazard(&self) -> Option<AbortReason> {
+        if !trusted() {
+            Some(AbortReason::PermissionLost)
+        } else if secure_input_enabled() {
+            Some(AbortReason::SecureInput)
+        } else {
+            None
+        }
+    }
+
+    fn post(&self, target: &Focus<AxRef, AxRef>, event: Event) -> Result<(), ()> {
+        let mut units = [0u16; 2];
+        match event {
+            Event::Char(ch) => post_key(target.pid, KVK_UNICODE_CARRIER, Some(ch.encode_utf16(&mut units))),
+            Event::Tab => post_key(target.pid, KVK_TAB, None),
+            Event::Enter => post_key(target.pid, KVK_RETURN, None),
+        }
     }
 }
 
-fn post_key(keycode: u16, flags: u64, text: Option<&[u16]>) -> Result<(), ()> {
+fn post_key(pid: i32, keycode: u16, text: Option<&[u16]>) -> Result<(), ()> {
     // SAFETY: Create rule; a private source keeps the physical modifier state
     // out of our events.
     let source =
-        unsafe { Owned::from_create(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) as CFTypeRef) }.ok_or(())?;
+        unsafe { AxRef::from_create(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) as CFTypeRef) }.ok_or(())?;
+    // Build both events first so a failure never leaves a key "down".
+    let mut pair = Vec::with_capacity(2);
     for down in [true, false] {
         // SAFETY: valid source; Create rule.
         let event = unsafe {
-            Owned::from_create(
+            AxRef::from_create(
                 CGEventCreateKeyboardEvent(source.as_ptr() as CGEventSourceRef, keycode, down) as CFTypeRef,
             )
         }
@@ -231,30 +266,16 @@ fn post_key(keycode: u16, flags: u64, text: Option<&[u16]>) -> Result<(), ()> {
         let e = event.as_ptr() as CGEventRef;
         // SAFETY: e is a live CGEvent; text outlives the call.
         unsafe {
-            CGEventSetFlags(e, flags);
+            CGEventSetFlags(e, 0);
             if let Some(units) = text {
                 CGEventKeyboardSetUnicodeString(e, units.len(), units.as_ptr());
             }
-            CGEventPost(K_CG_HID_EVENT_TAP, e);
         }
+        pair.push(event);
+    }
+    for event in &pair {
+        // SAFETY: live CGEvent; delivered to the captured process only.
+        unsafe { CGEventPostToPid(pid, event.as_ptr() as CGEventRef) };
     }
     Ok(())
-}
-
-pub fn type_char(ch: char) -> Result<(), ()> {
-    let mut units = [0u16; 2];
-    let encoded = ch.encode_utf16(&mut units);
-    post_key(KVK_UNICODE_CARRIER, 0, Some(encoded))
-}
-
-pub fn press_key(step: Step<'_>) -> Result<(), ()> {
-    match step {
-        Step::Tab => post_key(KVK_TAB, 0, None),
-        Step::Enter => post_key(KVK_RETURN, 0, None),
-        Step::Text(_) => Err(()),
-    }
-}
-
-pub fn post_chord(keycode: u16, flags: u64) -> Result<(), AutoTypeError> {
-    post_key(keycode, flags, None).map_err(|()| AutoTypeError::Injection { typed: 0 })
 }

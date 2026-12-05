@@ -40,10 +40,12 @@ jobs:
       - run: npm run ui:build
       - name: rustfmt
         run: cargo fmt --all --check
-      - name: clippy
+      - name: clippy (release feature set)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy (probe feature)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: tests (incl. golden crypto vectors)
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --all-features --locked
 
   frontend:
     name: Frontend

@@ -33,6 +33,7 @@ const helloChallenge = ref("murmurvault.m0.hello.v1");
 let unlisten: (() => void) | null = null;
 
 const isWindows = () => status.value?.os === "windows";
+const isProbe = () => status.value?.probe_build === true;
 const isMac = () => status.value?.os === "macos";
 
 const run = async (key: string, fn: () => Promise<unknown>) => {
@@ -82,6 +83,7 @@ const copyReport = async () => {
       <span v-if="status" class="font-mono text-xs opacity-70">
         {{ status.identifier }} {{ status.app_version }} · {{ status.os }}/{{ status.arch }}
         <template v-if="status.debug_build"> · debug</template>
+        <template v-if="status.probe_build"> · probe</template>
       </span>
     </header>
 
@@ -121,10 +123,16 @@ const copyReport = async () => {
       </div>
     </section>
 
-    <section class="card">
+    <p v-if="status && !isProbe()" class="card" data-test="no-probe">
+      This build has no probe commands (release). Use <code>npm run build:debug</code> for the M0 probes.
+    </p>
+
+    <section v-if="isProbe()" class="card">
       <h2>Auto-type</h2>
       <p class="opacity-70">
-        Focus another app's text field and press the auto-type hotkey, or click "Type in 4 s" and switch to it.
+        Focus another app's text field and press the auto-type hotkey, or click "Type in 4 s" and switch to it. Typing
+        stops if the app, window or field changes, a modifier goes down, or (macOS) Secure Input turns on. One run at a
+        time: a second request gets <code>BUSY</code>.
       </p>
       <div class="mt-2 flex gap-2">
         <input v-model="testText" class="field w-64" aria-label="Auto-type test text" />
@@ -133,15 +141,17 @@ const copyReport = async () => {
       </div>
     </section>
 
-    <section class="card">
+    <section v-if="isProbe()" class="card">
       <h2>Clipboard + capture</h2>
       <div class="flex flex-wrap gap-2">
         <button @click="copyTest">Copy test text as sensitive (clears in 30 s)</button>
-        <button @click="toggleCapture">{{ captureExcluded ? "Allow" : "Exclude" }} window from capture</button>
+        <button @click="toggleCapture">
+          {{ captureExcluded ? "Allow" : "Exclude" }} window from capture{{ isMac() ? " (best effort)" : "" }}
+        </button>
       </div>
     </section>
 
-    <section v-if="isWindows()" class="card">
+    <section v-if="isWindows() && isProbe()" class="card">
       <h2>Windows: WebAuthn PRF</h2>
       <div class="grid grid-cols-[10rem_1fr] items-center gap-2">
         <label for="rp">rpId</label><input id="rp" v-model="rpId" class="field" />
@@ -164,7 +174,7 @@ const copyReport = async () => {
     <section class="card">
       <div class="flex items-center justify-between">
         <h2>Results</h2>
-        <button @click="copyReport">Copy all as JSON</button>
+        <button v-if="isProbe()" @click="copyReport">Copy all as JSON</button>
       </div>
       <pre class="mt-2 max-h-96 overflow-auto rounded bg-black/40 p-3 font-mono text-xs" data-test="results">{{
         JSON.stringify(results, null, 2)

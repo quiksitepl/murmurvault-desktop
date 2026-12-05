@@ -61,14 +61,23 @@ from Q14).
   connections only to Tauri IPC. `freezePrototype` is on.
   - Verified in the built bundle: the page loads and reaches Rust over IPC
     under the production CSP.
-  - Each command needs its own permission (`build.rs` + `capabilities/main.json`).
+  - Each command needs its own permission (`build.rs`).
+  - **Probe commands are not in release builds.** Typing, sensitive
+    clipboard, capture exclusion and the WebAuthn/Hello probes only exist
+    with the `probe` cargo feature, and only the `probe` capability grants
+    them. `tauri.dev.conf.json` (`npm run dev`, `build:debug`, the CI debug
+    bundles) enables both; the base and release configs enable neither. A
+    Rust test fails if the release capability set ever gains a probe
+    permission. Release builds keep only status, chord validation, the
+    crypto self-test and the Accessibility prompt.
   - The release build has no devtools (the Tauri `devtools` feature is off).
 - **Updater:** `tauri-plugin-updater` is configured on macOS only, with the
   pubkey from plan §6 and the endpoint
   `https://github.com/quiksitepl/murmurvault-desktop/releases/latest/download/latest.json`.
   `build:release` sets `createUpdaterArtifacts`. Windows updates go through
   the Store.
-- **CI:** rustfmt, clippy `-D warnings`, `cargo test` on macOS and Windows,
+- **CI:** rustfmt, clippy `-D warnings` (with and without the `probe`
+  feature), `cargo test` on macOS and Windows,
   Vitest and typecheck, and an unsigned `tauri build --debug` on both OSes
   with the bundles uploaded as artifacts. No signing, no secrets, and no
   `release` environment in PR workflows.
@@ -84,12 +93,80 @@ from Q14).
 | Probe | Result |
 |---|---|
 | Global hotkeys ⌃⌘A / ⌃⌘K | **Registered** in the built app; no conflict reported. |
-| Chord validator | Unit-tested. It rejects Ctrl+Alt (AltGr) on Windows, bare ⌥ / ⇧⌥ on macOS, modifier-less chords, and the listed OS-reserved chords. |
-| Accessibility check | Works. It correctly reports **not granted**, and auto-type refuses with `NOT_PERMITTED` instead of typing nothing silently. |
+| Chord validator | Unit-tested. It rejects Ctrl+Alt (AltGr) and any F12 chord (reserved for debuggers) on Windows; bare ⌥ / ⇧⌥ on macOS, F-keys included; modifier-less chords; and the listed OS-reserved chords. |
+| Accessibility check | Works. It correctly reports **not granted**, and auto-type refuses with `NOT_PERMITTED` instead of typing nothing silently. Re-verified after the review fixes through the scheduled probe run (`MURMURVAULT_PROBE_AUTOTYPE_MS`). |
 | Secure Input detection | Works. A helper that turned on `EnableSecureEventInput` flipped `secure_input` to true, then false. **Caveat:** `kCGSSessionSecureInputPID` named a different process (Chrome) than the one that held it. Use the pid only as a hint; the UI must not blame an app by name. |
 | Auto-type `ząb€Łódź!` into TextEdit / Chrome / Terminal | **Not run.** macOS ties the Accessibility grant to the process that launched the app. Neither this agent session nor the ad-hoc-signed bundle has the grant, and granting it requires a person in System Settings. See "Pending: you on this Mac" below. |
 | Capture exclusion (`NSWindow.sharingType = .none`) | Implemented, not screenshot-verified. Screen Recording permission is also not granted to this session. Best effort per plan Q18: macOS 15+ ScreenCaptureKit may ignore it. |
-| Sensitive copy (`org.nspasteboard.ConcealedType` + `TransientType`, auto-clear only while our value is still on the clipboard) | Implemented; manual check pending. |
+| Sensitive copy (one pasteboard item carrying the text plus `org.nspasteboard.ConcealedType` and `TransientType`, current host only, auto-clear only while the change count is still ours) | Implemented; manual check pending. The auto-clear is best effort: NSPasteboard has no atomic compare-and-clear. |
+
+## Auto-type safety model (after the PR #2 review)
+
+- **Capture.** When the hotkey fires, the app captures:
+  - the focused app (pid)
+  - its top-level window
+  - the **focused control/element**: `AXFocusedUIElement` on macOS,
+    `GetGUIThreadInfo().hwndFocus` on Windows
+
+  A missing window or element refuses the run (`NO_FOCUSED_ELEMENT` /
+  `NO_FOREGROUND`); it is never treated as a match. Further checks at
+  capture:
+  - macOS: Accessibility trust and Secure Input
+  - Windows: integrity levels. An unreadable own level gives
+    `INTEGRITY_UNKNOWN`. A target that is higher or unreadable gives
+    `ELEVATED` with `target_integrity`.
+- **Before every event**, including each poll while waiting for the
+  modifiers to be released, the app re-checks:
+  1. macOS trust and Secure Input
+  2. the physical modifiers (except during that wait)
+  3. app, window and element, read last so the check sits as close to the
+     post as possible
+
+  Any change or failed lookup stops the run with
+  `ABORTED { reason, events_posted }`. Reports say "events posted", never
+  "typed", because the OS does not confirm delivery.
+- **macOS** posts with `CGEventPostToPid` to the captured pid. Even if the
+  check races a focus change, keys cannot reach another app.
+- **Single flight.** Only one auto-type is running or scheduled at a time,
+  including the debug screen's delayed run; the rest get `BUSY`. Worker
+  threads use `thread::Builder::spawn`; a spawn failure is reported and
+  frees the slot.
+- **Unit-tested without an OS:** the comparison rules, the per-event guard
+  order, the modifier wait that keeps checking focus, abort counts, and
+  single flight (including across threads).
+- **Window titles** are no longer captured or sent anywhere; only the pid
+  is.
+
+### Decision for M1: residual race on Windows
+
+`SendInput` cannot be aimed at a window. It goes to whatever has focus when
+Windows processes it. The check (`GetForegroundWindow` plus `hwndFocus`) and
+the post are two calls, so a focus change in between can deliver **one
+character** to the new focus. The window is kept as small as possible:
+
+- one check immediately before each single-character `SendInput`
+- each character's down and up events in a single atomic `SendInput` call
+
+There are also two detection gaps:
+
+1. **Shared window handles.** XAML (Win11 Notepad), Chromium and Electron
+   apps host many fields and every browser tab in one window handle, so
+   `hwndFocus` does not change when a field or a tab changes. A switch made
+   with the keyboard still aborts on the modifier; a mouse click does not.
+2. **macOS without Chromium's tree.** `AXFocusedUIElement` covers fields
+   inside the window. Chromium only exposes elements after
+   `AXManualAccessibility` is set, which the app does at capture. Before
+   that, the first run in Chrome can return the window as the element.
+
+The checklist measures both, and M1 decides between these options:
+
+- (a) accept and document
+- (b) track the UI Automation focused element on Windows for these apps
+- (c) for browsers, abort when the captured app is a browser and the
+  document changes. Option (c) needs a UIA or AX document id.
+
+None of these lets keys leave the captured **app** on macOS. On Windows,
+the worst case is one character into whatever took focus.
 
 ## Pending: you on this Mac (about 5 minutes, no Apple account needed)
 
@@ -106,10 +183,22 @@ from Q14).
    - Terminal
 5. In Terminal, turn on *Terminal → Secure Keyboard Entry* and press ⌃⌘A
    again. Expected: nothing is typed, and a `SECURE_INPUT` result appears.
-6. Click **Copy test text as sensitive**, paste it once, and confirm the
+6. Focus a **password** field in Safari or Chrome and press ⌃⌘A. Browsers
+   turn Secure Input on for password fields, so the run is expected to be
+   refused with `SECURE_INPUT`. Record what happens: if it is, M2 needs a
+   rule for "Secure Input held by the target app itself", because
+   `CGEventPostToPid` may still deliver the keys.
+7. Field change: set a long test text (about 300 characters, **Use this
+   text**), start **Type in 4 s** into TextEdit, then click into another
+   document window mid-run. Expected: `ABORTED` / `FOREGROUND_CHANGED`.
+   Repeat with two fields of a Safari or Chrome page: click the second
+   field mid-run. Expected: `ABORTED` / `FOCUS_CHANGED`. Record how many
+   characters got through.
+8. Click **Copy test text as sensitive**, paste it once, and confirm the
    clipboard is empty after 30 s. If you use a clipboard manager, check that
-   it ignored the entry.
-7. Click **Copy all as JSON** and paste the result back.
+   it ignored the entry. Copy something else within 30 s and confirm it is
+   *not* cleared.
+9. Click **Copy all as JSON** and paste the result back.
 
 ## Pending: Apple Developer approval
 
@@ -136,9 +225,17 @@ On Win11 and on Win10 22H2:
 - Hotkeys Ctrl+Win+A and Ctrl+Win+K register and fire, and don't trigger any
   OS action.
 - SendInput `ząb€Łódź!` into Notepad, a browser and Windows Terminal. Also
-  check the modifier wait, `FOREGROUND_CHANGED`, `ELEVATED` (UIPI) and
-  layout independence.
-- Clipboard: excluded from Win+V history and cloud sync; auto-clear works.
+  check:
+  - the modifier wait
+  - aborts with a `reason` of `FOREGROUND_CHANGED`, `FOCUS_CHANGED` or
+    `MODIFIERS_PRESSED`
+  - how many characters get past a field change (the residual race)
+  - browser tab switching
+  - `BUSY`
+  - `ELEVATED` (UIPI)
+  - layout independence
+- Clipboard: excluded from Win+V history and cloud sync; auto-clear works
+  and never wipes a later copy.
 - `WDA_EXCLUDEFROMCAPTURE` turns the window black in screenshots.
 - webauthn.dll PRF against a browser reference fingerprint:
   - Win11: Hello, hybrid, security key
@@ -157,6 +254,7 @@ The Windows code compiles and passes clippy, but **it has never run.** Expect
 small fixes after the first Windows pass. Specifically:
 
 - the webauthn options-version fallback (v7 → v6)
+- `GetGUIThreadInfo` focus tracking in Windows Terminal and browsers
 - whether the Hello prompt appears in front of the app
 - `.join()` on WinRT async calls from a Tauri worker thread
 
@@ -181,10 +279,25 @@ These are suggestions; the Windows and Apple results may add more.
 5. **Unknown record fields:** the core currently drops unknown JSON keys. M3
    writes must preserve them, which is also a precondition for plan §4 v1.1.
 
+## Deferred to M1 (from the PR #2 review)
+
+- **WebAuthn assertion parsing:**
+  - versioned struct access (read only the fields `dwVersion` covers)
+  - pointer and length validation on every returned buffer
+  - an RAII wrapper around `WebAuthNFreeAssertion`
+
+  It is probe-only code today, so nothing ships with it.
+- **Residual auto-type race and the UIA/AX element gap**, as decided above.
+- **Clipboard clear on macOS:** it stays best effort; there is no atomic
+  primitive.
+- **Secure Input:** decide on the rule for Secure Input held by the target
+  app itself (password fields) after the macOS run.
+
 ## Where things are
 
 - **PR #1** `spike/m0-crypto` → `main`: crypto core, golden vectors, CI.
-- **PR #2** `spike/m0` → `spike/m0-crypto` (stacked):
+  Merged.
+- **PR #2** `spike/m0` → `main`:
   - the app shell, input crate and platform probes
   - CI bundle jobs
   - the MSIX manifest
