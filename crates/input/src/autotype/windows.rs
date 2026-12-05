@@ -157,6 +157,7 @@ pub struct Os;
 impl Platform for Os {
     type Window = isize;
     type Element = isize;
+    type Keys = Vec<INPUT>;
 
     fn focus(&self) -> Option<Focus<isize, isize>> {
         read_focus()
@@ -173,8 +174,8 @@ impl Platform for Os {
         None
     }
 
-    fn post(&self, _target: &Focus<isize, isize>, event: Event) -> Result<(), ()> {
-        match event {
+    fn prepare(&self, event: Event) -> Result<Vec<INPUT>, ()> {
+        Ok(match event {
             Event::Char(ch) => {
                 let mut units = [0u16; 2];
                 let mut inputs = Vec::with_capacity(4);
@@ -182,11 +183,17 @@ impl Platform for Os {
                     inputs.push(key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE));
                     inputs.push(key_input(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                 }
-                send(&inputs)
+                inputs
             }
-            Event::Tab => send_vk(VK_TAB),
-            Event::Enter => send_vk(VK_RETURN),
-        }
+            Event::Tab => vk_pair(VK_TAB),
+            Event::Enter => vk_pair(VK_RETURN),
+        })
+    }
+
+    /// One SendInput call for the whole pair: down and up enter the input
+    /// stream together, with nothing in between.
+    fn post(&self, _target: &Focus<isize, isize>, keys: Vec<INPUT>) -> Result<(), ()> {
+        send(&keys)
     }
 }
 
@@ -217,9 +224,9 @@ fn send(inputs: &[INPUT]) -> Result<(), ()> {
     }
 }
 
-fn send_vk(vk: VIRTUAL_KEY) -> Result<(), ()> {
-    send(&[
+fn vk_pair(vk: VIRTUAL_KEY) -> Vec<INPUT> {
+    vec![
         key_input(vk, 0, KEYBD_EVENT_FLAGS(0)),
         key_input(vk, 0, KEYEVENTF_KEYUP),
-    ])
+    ]
 }

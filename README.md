@@ -47,6 +47,9 @@ turns on the `probe` cargo feature and the `probe` capability. Those builds
 have the M0 probes: typing, sensitive clipboard, capture exclusion, and on
 Windows WebAuthn/Hello. Release builds have neither the commands nor the
 permissions.
+Each binary carries a marker for its feature set;
+`node scripts/check-probe-free.mjs <exe>` fails on a probe build. Store
+packaging runs it before packing (see [`msix/`](msix/README.md)).
 
 In probe builds, set `MURMURVAULT_PROBE_REPORT=/path/file.jsonl` to append
 probe results to a file: startup status, the crypto self-test, and hotkey and

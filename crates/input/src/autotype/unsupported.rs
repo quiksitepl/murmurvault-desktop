@@ -27,6 +27,7 @@ pub struct Os;
 impl Platform for Os {
     type Window = ();
     type Element = ();
+    type Keys = ();
     fn focus(&self) -> Option<Focus<(), ()>> {
         None
     }
@@ -36,7 +37,10 @@ impl Platform for Os {
     fn hazard(&self) -> Option<AbortReason> {
         None
     }
-    fn post(&self, _: &Focus<(), ()>, _: Event) -> Result<(), ()> {
+    fn prepare(&self, _: Event) -> Result<(), ()> {
+        Err(())
+    }
+    fn post(&self, _: &Focus<(), ()>, _: ()) -> Result<(), ()> {
         Err(())
     }
 }

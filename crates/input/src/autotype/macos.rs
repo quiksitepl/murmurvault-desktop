@@ -13,7 +13,7 @@ use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation_sys::base::{CFEqual, CFTypeRef};
 
-use super::{AbortReason, AutoTypeError, Event, Focus, Platform, Status};
+use super::{confirm_capture, AbortReason, AutoTypeError, Event, Focus, Platform, PreFocus, Status};
 
 type AXUIElementRef = CFTypeRef;
 type CGEventRef = *mut c_void;
@@ -128,20 +128,30 @@ fn read_focus() -> Option<Focus<AxRef, AxRef>> {
 
 /// Chromium/Electron build their accessibility tree only for assistive
 /// clients; this documented attribute asks for it, so the focused element is
-/// a real field instead of the window. Ignored by other apps.
-fn enable_manual_accessibility(pid: i32) {
-    // SAFETY: Create rule; the set call tolerates unsupported attributes.
-    if let Some(app) = unsafe { AxRef::from_create(AXUIElementCreateApplication(pid)) } {
-        let attr = CFString::from_static_string("AXManualAccessibility");
-        // SAFETY: live element, valid CFBoolean.
-        let _ = unsafe {
-            AXUIElementSetAttributeValue(
-                app.as_ptr(),
-                attr.as_concrete_TypeRef(),
-                CFBoolean::true_value().as_CFTypeRef(),
-            )
-        };
-    }
+/// a real field instead of the window. Other apps reject the attribute.
+///
+/// Returns true when this call may just have built the tree: the set was
+/// accepted and the attribute was not already on. Only then may the focused
+/// element legitimately differ from the one read before the call.
+fn enable_manual_accessibility(pid: i32) -> bool {
+    // SAFETY: Create rule.
+    let Some(app) = (unsafe { AxRef::from_create(AXUIElementCreateApplication(pid)) }) else {
+        return false;
+    };
+    let attr = CFString::from_static_string("AXManualAccessibility");
+    let already_on = copy_attribute(app.as_ptr(), "AXManualAccessibility")
+        .and_then(|v| v.0.downcast::<CFBoolean>())
+        .is_some_and(bool::from);
+    // SAFETY: live element, valid CFBoolean; unsupported attributes return
+    // an error code, nothing else.
+    let set = unsafe {
+        AXUIElementSetAttributeValue(
+            app.as_ptr(),
+            attr.as_concrete_TypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        )
+    };
+    set == K_AX_ERROR_SUCCESS && !already_on
 }
 
 fn trusted() -> bool {
@@ -199,16 +209,21 @@ pub fn capture() -> Result<Captured, AutoTypeError> {
             pid: secure_input_pid(),
         });
     }
+    // Snapshot first: the app, window and (if it already exposes one) the
+    // field the person was in when the hotkey fired.
     // SAFETY: Create rule.
     let system = unsafe { AxRef::from_create(AXUIElementCreateSystemWide()) }.ok_or(AutoTypeError::NoForeground)?;
     let app = copy_attribute(system.as_ptr(), "AXFocusedApplication").ok_or(AutoTypeError::NoForeground)?;
     let pid = pid_of(app.as_ptr()).ok_or(AutoTypeError::NoForeground)?;
-    copy_attribute(app.as_ptr(), "AXFocusedWindow").ok_or(AutoTypeError::NoForeground)?;
-    enable_manual_accessibility(pid);
-    let focus = read_focus().ok_or(AutoTypeError::NoFocusedElement)?;
-    if focus.pid != pid {
-        return Err(AutoTypeError::NoForeground);
-    }
+    let window = copy_attribute(app.as_ptr(), "AXFocusedWindow").ok_or(AutoTypeError::NoForeground)?;
+    let element = copy_attribute(app.as_ptr(), "AXFocusedUIElement").filter(|e| pid_of(e.as_ptr()) == Some(pid));
+    let before = PreFocus { pid, window, element };
+    // Then ask for the tree, read twice more, and keep the capture only if
+    // it still describes that snapshot (see `confirm_capture`).
+    let tree_built = enable_manual_accessibility(pid);
+    let after = read_focus();
+    let again = read_focus();
+    let focus = confirm_capture(before, tree_built, after, again)?;
     Ok(Captured { focus })
 }
 
@@ -217,6 +232,7 @@ pub struct Os;
 impl Platform for Os {
     type Window = AxRef;
     type Element = AxRef;
+    type Keys = KeyPair;
 
     fn focus(&self) -> Option<Focus<AxRef, AxRef>> {
         read_focus()
@@ -238,22 +254,35 @@ impl Platform for Os {
         }
     }
 
-    fn post(&self, target: &Focus<AxRef, AxRef>, event: Event) -> Result<(), ()> {
+    fn prepare(&self, event: Event) -> Result<KeyPair, ()> {
         let mut units = [0u16; 2];
         match event {
-            Event::Char(ch) => post_key(target.pid, KVK_UNICODE_CARRIER, Some(ch.encode_utf16(&mut units))),
-            Event::Tab => post_key(target.pid, KVK_TAB, None),
-            Event::Enter => post_key(target.pid, KVK_RETURN, None),
+            Event::Char(ch) => key_pair(KVK_UNICODE_CARRIER, Some(ch.encode_utf16(&mut units))),
+            Event::Tab => key_pair(KVK_TAB, None),
+            Event::Enter => key_pair(KVK_RETURN, None),
         }
+    }
+
+    fn post(&self, target: &Focus<AxRef, AxRef>, keys: KeyPair) -> Result<(), ()> {
+        // Down then up, back to back: no check between them, so a key is
+        // never left logically held.
+        for event in &keys.0 {
+            // SAFETY: live CGEvent; delivered to the captured process only.
+            unsafe { CGEventPostToPid(target.pid, event.as_ptr() as CGEventRef) };
+        }
+        Ok(())
     }
 }
 
-fn post_key(pid: i32, keycode: u16, text: Option<&[u16]>) -> Result<(), ()> {
+/// A built key-down + key-up pair (CGEvents, owned).
+pub struct KeyPair([AxRef; 2]);
+
+fn key_pair(keycode: u16, text: Option<&[u16]>) -> Result<KeyPair, ()> {
     // SAFETY: Create rule; a private source keeps the physical modifier state
     // out of our events.
     let source =
         unsafe { AxRef::from_create(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) as CFTypeRef) }.ok_or(())?;
-    // Build both events first so a failure never leaves a key "down".
+    // Build both events up front so a failure never leaves a key "down".
     let mut pair = Vec::with_capacity(2);
     for down in [true, false] {
         // SAFETY: valid source; Create rule.
@@ -273,9 +302,6 @@ fn post_key(pid: i32, keycode: u16, text: Option<&[u16]>) -> Result<(), ()> {
         }
         pair.push(event);
     }
-    for event in &pair {
-        // SAFETY: live CGEvent; delivered to the captured process only.
-        unsafe { CGEventPostToPid(pid, event.as_ptr() as CGEventRef) };
-    }
-    Ok(())
+    let [down, up]: [AxRef; 2] = pair.try_into().map_err(|_| ())?;
+    Ok(KeyPair([down, up]))
 }

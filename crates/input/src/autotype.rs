@@ -5,20 +5,27 @@
 //!   the hotkey fires; a capture with any of them missing is refused;
 //! * while waiting for the hotkey's modifiers to be released, keep checking
 //!   that focus has not moved;
-//! * immediately before **every** posted event, re-check: Accessibility
-//!   trust and Secure Input (macOS), physically held modifiers, and the
-//!   app/window/element. Any change or failed lookup aborts and reports how
-//!   many events had been posted;
+//! * immediately before **every** posted key pair, re-check the
+//!   app/window/element first (the slow accessibility query), then
+//!   Accessibility trust and Secure Input (macOS) and physically held
+//!   modifiers, then post at once. The key events are built before the
+//!   checks, so nothing slow sits between the last check and the post. Any
+//!   change or failed lookup aborts and reports how many pairs had been
+//!   posted;
+//! * a key pair is atomic: key-up follows key-down immediately with no check
+//!   in between, so a check can never leave a key logically held down;
 //! * refuse when the OS would silently drop or redirect synthetic input
 //!   (macOS Secure Input, Windows UIPI), or when the integrity level cannot
 //!   be read;
 //! * never touch the clipboard.
 //!
-//! Residual race: the check and the post are two calls. On macOS events go
-//! to the captured pid only (`CGEventPostToPid`), so a focus change can at
-//! worst land a key in another field of the same app. On Windows `SendInput`
-//! cannot be targeted; the window is one check per single character (see
-//! docs/m0-report.md, decision for M1).
+//! Residual races (docs/m0-report.md, decisions for M1): the check and the
+//! post are two calls. On macOS events go to the captured pid only
+//! (`CGEventPostToPid`), so a focus change can at worst land a key in another
+//! field of the same app. On Windows `SendInput` cannot be targeted, so a
+//! foreground switch can take at most the one character in flight; apps that
+//! draw all their fields in one HWND (XAML, Chromium) hide field switches
+//! from the focus check entirely.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -172,25 +179,84 @@ pub(crate) fn compare<W: PartialEq, E: PartialEq>(
 pub(crate) trait Platform {
     type Window: PartialEq;
     type Element: PartialEq;
+    /// One key press + release, ready to post.
+    type Keys;
     /// Current focus; `None` when any part of it cannot be read.
     fn focus(&self) -> Option<Focus<Self::Window, Self::Element>>;
     fn modifiers_held(&self) -> bool;
     /// Environment hazards that must stop typing (trust, Secure Input).
     fn hazard(&self) -> Option<AbortReason>;
-    /// Posts one key press + release, aimed at `target` where the OS allows.
-    fn post(&self, target: &Focus<Self::Window, Self::Element>, event: Event) -> Result<(), ()>;
+    /// Builds the key-down/key-up pair for `event`. Runs before the guard so
+    /// the guard can be followed by the post with nothing in between.
+    fn prepare(&self, event: Event) -> Result<Self::Keys, ()>;
+    /// Posts key-down then key-up back to back, aimed at `target` where the
+    /// OS allows. No check runs between the two: once key-down is posted,
+    /// key-up always follows.
+    fn post(&self, target: &Focus<Self::Window, Self::Element>, keys: Self::Keys) -> Result<(), ()>;
 }
 
-/// The guard run right before every event, cheapest-to-change last so the
-/// focus read is as close to the post as possible.
+/// The guard run right before every key pair. The focus query goes first
+/// because it is the slow one (a synchronous accessibility round trip to the
+/// target app); the hazard and modifier checks are cheap local reads, so they
+/// run last and Secure Input or a modifier that changed during the focus
+/// query is still caught right before the post.
 fn guard<P: Platform>(p: &P, target: &Focus<P::Window, P::Element>, check_modifiers: bool) -> Result<(), AbortReason> {
+    compare(target, p.focus().as_ref())?;
     if let Some(h) = p.hazard() {
         return Err(h);
     }
     if check_modifiers && p.modifiers_held() {
         return Err(AbortReason::ModifiersPressed);
     }
-    compare(target, p.focus().as_ref())
+    Ok(())
+}
+
+/// What capture saw before asking the app to build its accessibility tree
+/// (macOS `AXManualAccessibility`). The element may be missing at that point
+/// (Chromium/Electron expose no field until asked).
+// macOS capture only; the rule is unit-tested on every OS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct PreFocus<W, E> {
+    pub pid: i32,
+    pub window: W,
+    pub element: Option<E>,
+}
+
+/// Decides whether a capture stands. `before` is the snapshot taken before
+/// the tree request, `after` and `again` two reads after it.
+///
+/// * `after` must exist (else no field) and keep `before`'s app and window.
+/// * When the request did not just build a tree (`tree_built == false`), the
+///   element must exist before and be unchanged after: a different element
+///   means the person moved on and the capture would hit the wrong field.
+/// * When it did, the element is allowed to appear or change once (the window
+///   or web area becomes the real field), and must then be stable: `again`
+///   must equal `after`.
+// macOS capture only; the rule is unit-tested on every OS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn confirm_capture<W: PartialEq, E: PartialEq>(
+    before: PreFocus<W, E>,
+    tree_built: bool,
+    after: Option<Focus<W, E>>,
+    again: Option<Focus<W, E>>,
+) -> Result<Focus<W, E>, AutoTypeError> {
+    let aborted = |reason| AutoTypeError::Aborted {
+        reason,
+        events_posted: 0,
+    };
+    let after = after.ok_or(AutoTypeError::NoFocusedElement)?;
+    if after.pid != before.pid || after.window != before.window {
+        return Err(aborted(AbortReason::ForegroundChanged));
+    }
+    if !tree_built {
+        match before.element {
+            None => return Err(AutoTypeError::NoFocusedElement),
+            Some(e) if e != after.element => return Err(aborted(AbortReason::FocusChanged)),
+            Some(_) => {}
+        }
+    }
+    compare(&after, again.as_ref()).map_err(aborted)?;
+    Ok(after)
 }
 
 pub(crate) fn run<P: Platform>(
@@ -213,8 +279,11 @@ pub(crate) fn run<P: Platform>(
     }
     let mut posted = 0usize;
     for event in events {
+        let keys = p
+            .prepare(event)
+            .map_err(|()| AutoTypeError::Injection { events_posted: posted })?;
         guard(p, target, true).map_err(|r| aborted(r, posted))?;
-        p.post(target, event)
+        p.post(target, keys)
             .map_err(|()| AutoTypeError::Injection { events_posted: posted })?;
         posted += 1;
         if !options.key_delay.is_zero() {
@@ -348,6 +417,7 @@ mod tests {
         posted: RefCell<Vec<Event>>,
         fail_post_at: Option<usize>,
         focus_reads: Cell<usize>,
+        calls: RefCell<Vec<&'static str>>,
     }
 
     fn next<T: Clone>(v: &RefCell<Vec<T>>) -> T {
@@ -368,6 +438,7 @@ mod tests {
                 posted: RefCell::new(Vec::new()),
                 fail_post_at: None,
                 focus_reads: Cell::new(0),
+                calls: RefCell::new(Vec::new()),
             }
         }
     }
@@ -375,17 +446,26 @@ mod tests {
     impl Platform for Fake {
         type Window = u32;
         type Element = u32;
+        type Keys = Event;
         fn focus(&self) -> Option<F> {
+            self.calls.borrow_mut().push("focus");
             self.focus_reads.set(self.focus_reads.get() + 1);
             next(&self.focus)
         }
         fn modifiers_held(&self) -> bool {
+            self.calls.borrow_mut().push("modifiers");
             next(&self.modifiers)
         }
         fn hazard(&self) -> Option<AbortReason> {
+            self.calls.borrow_mut().push("hazard");
             next(&self.hazard)
         }
+        fn prepare(&self, e: Event) -> Result<Event, ()> {
+            self.calls.borrow_mut().push("prepare");
+            Ok(e)
+        }
         fn post(&self, _: &F, e: Event) -> Result<(), ()> {
+            self.calls.borrow_mut().push("post");
             if self.fail_post_at == Some(self.posted.borrow().len()) {
                 return Err(());
             }
@@ -411,6 +491,9 @@ mod tests {
     #[test]
     fn types_every_event_and_checks_focus_before_each() {
         let p = Fake::new();
+        // The fake focus stays put across the Tab. A real Tab moves focus and
+        // the engine would abort with FOCUS_CHANGED: intentional transitions
+        // are an M1 item (docs/m0-report.md).
         let steps = [Step::Text("ząb€"), Step::Tab, Step::Enter];
         assert_eq!(run(&p, &TARGET, events(&steps), fast()), Ok(6));
         assert_eq!(
@@ -521,6 +604,109 @@ mod tests {
         assert_eq!(
             run(&p, &TARGET, events(&[Step::Text("abc")]), fast()),
             Err(AutoTypeError::Injection { events_posted: 2 })
+        );
+    }
+
+    #[test]
+    fn keys_are_built_before_the_guard_and_hazards_run_after_the_focus_read() {
+        let p = Fake::new();
+        assert_eq!(run(&p, &TARGET, events(&[Step::Text("a")]), fast()), Ok(1));
+        assert_eq!(
+            *p.calls.borrow(),
+            vec![
+                // modifier-release wait: guard (no modifier check) + release poll
+                "focus",
+                "hazard",
+                "modifiers",
+                // the key pair: build, then focus → hazard → modifiers → post
+                "prepare",
+                "focus",
+                "hazard",
+                "modifiers",
+                "post",
+            ]
+        );
+    }
+
+    #[test]
+    fn secure_input_turning_on_during_the_focus_read_is_caught_before_posting() {
+        let p = Fake::new();
+        // The focus read for "a" succeeds; Secure Input is on by the time the
+        // hazard check (which follows it) runs.
+        *p.hazard.borrow_mut() = vec![None, Some(AbortReason::SecureInput)];
+        let r = run(&p, &TARGET, events(&[Step::Text("a")]), fast());
+        assert_eq!(
+            r,
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::SecureInput,
+                events_posted: 0
+            })
+        );
+        assert!(!p.calls.borrow().contains(&"post"));
+    }
+
+    fn pre(pid: i32, window: u32, element: Option<u32>) -> PreFocus<u32, u32> {
+        PreFocus { pid, window, element }
+    }
+
+    #[test]
+    fn capture_stands_when_nothing_changed() {
+        let got = confirm_capture(pre(10, 1, Some(100)), false, Some(TARGET), Some(TARGET));
+        assert_eq!(got, Ok(TARGET));
+    }
+
+    #[test]
+    fn capture_aborts_when_the_snapshot_changed() {
+        let aborted = |reason| {
+            Err(AutoTypeError::Aborted {
+                reason,
+                events_posted: 0,
+            })
+        };
+        // Another app or window after the tree request.
+        assert_eq!(
+            confirm_capture(pre(10, 1, Some(100)), false, Some(f(11, 1, 100)), Some(f(11, 1, 100))),
+            aborted(AbortReason::ForegroundChanged)
+        );
+        assert_eq!(
+            confirm_capture(pre(10, 1, Some(100)), true, Some(f(10, 2, 100)), Some(f(10, 2, 100))),
+            aborted(AbortReason::ForegroundChanged)
+        );
+        // Same window, other field, and no tree was built: the person moved.
+        assert_eq!(
+            confirm_capture(pre(10, 1, Some(100)), false, Some(f(10, 1, 101)), Some(f(10, 1, 101))),
+            aborted(AbortReason::FocusChanged)
+        );
+        // Unstable after the tree request.
+        assert_eq!(
+            confirm_capture(pre(10, 1, None), true, Some(TARGET), Some(f(10, 1, 101))),
+            aborted(AbortReason::FocusChanged)
+        );
+        assert_eq!(
+            confirm_capture(pre(10, 1, None), true, Some(TARGET), None),
+            aborted(AbortReason::FocusLookupFailed)
+        );
+    }
+
+    #[test]
+    fn capture_needs_a_field() {
+        assert_eq!(
+            confirm_capture(pre(10, 1, Some(100)), true, None, Some(TARGET)),
+            Err(AutoTypeError::NoFocusedElement)
+        );
+        // No element before and no tree built: nothing to compare against.
+        assert_eq!(
+            confirm_capture(pre(10, 1, None), false, Some(TARGET), Some(TARGET)),
+            Err(AutoTypeError::NoFocusedElement)
+        );
+        // A freshly built tree may reveal the field once.
+        assert_eq!(
+            confirm_capture(pre(10, 1, None), true, Some(TARGET), Some(TARGET)),
+            Ok(TARGET)
+        );
+        assert_eq!(
+            confirm_capture(pre(10, 1, Some(5)), true, Some(TARGET), Some(TARGET)),
+            Ok(TARGET)
         );
     }
 

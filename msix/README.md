@@ -19,20 +19,32 @@ not a secret:
 Name and Publisher must match Partner Center exactly, or the upload is
 rejected. Do not edit them.
 
+## Two staging folders
+
+The Store package and the local test package are staged in **separate**
+folders, because they hold different executables:
+
+| Folder | Executable | Use |
+|---|---|---|
+| `msix\dev` | any build, including the probe build (`murmurvault-dev-windows` CI artifact, `npm run build:debug`) | sideload testing on your own machine only |
+| `msix\store` | the probe-free release exe only (`target\release\murmurvault-desktop.exe`) | Store upload |
+
+Probe builds expose test IPC (typing arbitrary text, clipboard, WebAuthn and
+Hello probes). They must never reach the Store. Never copy an exe from
+`msix\dev` (or the CI artifact) into `msix\store`.
+
 ## Local test install (developer certificate)
 
-Run in PowerShell from the repo root. You need the Windows build: the
-`murmurvault-dev-windows` CI artifact (`murmurvault-desktop.exe`), or a local
-`npm run build:debug` / `npm run build:release`.
+Run in PowerShell from the repo root.
 
 ```powershell
 winget install Microsoft.winappcli --source winget
 
-# Stage the package folder.
-New-Item -ItemType Directory -Force msix\dist | Out-Null
-Copy-Item path\to\murmurvault-desktop.exe msix\dist\
-Copy-Item msix\Package.appxmanifest msix\dist\
-Copy-Item -Recurse -Force msix\Assets msix\dist\
+# Stage the test package folder.
+New-Item -ItemType Directory -Force msix\dev | Out-Null
+Copy-Item path\to\murmurvault-desktop.exe msix\dev\
+Copy-Item msix\Package.appxmanifest msix\dev\
+Copy-Item -Recurse -Force msix\Assets msix\dev\
 
 # Self-signed cert whose subject equals the manifest Publisher.
 # winapp reads the Publisher from the manifest; default password "password".
@@ -40,14 +52,14 @@ winapp cert generate --manifest msix\Package.appxmanifest --output msix\devcert.
 # Elevated PowerShell (adds the cert to LocalMachine\TrustedPeople):
 winapp cert install msix\devcert.pfx
 
-winapp pack msix\dist --manifest msix\Package.appxmanifest --cert msix\devcert.pfx --output msix\MurmurVault_0.1.0.0_x64.msix
-Add-AppxPackage msix\MurmurVault_0.1.0.0_x64.msix
+winapp pack msix\dev --manifest msix\Package.appxmanifest --cert msix\devcert.pfx --output msix\MurmurVault_dev_x64.msix
+Add-AppxPackage msix\MurmurVault_dev_x64.msix
 ```
 
 Start **MurmurVault** from the Start menu. To remove it:
 `Get-AppxPackage PatrykImioa.MurmurVault | Remove-AppxPackage`.
 
-`*.pfx`, `*.cer` and `msix/dist` are git-ignored. Never commit the cert.
+`*.pfx`, `*.cer`, `*.msix`, `msix/dev` and `msix/store` are git-ignored. Never commit the cert.
 
 ### Fallback: no `winapp cert` on this machine
 
@@ -61,13 +73,33 @@ Export-PfxCertificate -Cert $c -FilePath msix\devcert.pfx -Password $pw
 Import-PfxCertificate -FilePath msix\devcert.pfx -CertStoreLocation Cert:\LocalMachine\TrustedPeople -Password $pw
 ```
 
-## Store upload (unsigned)
+## Store upload (unsigned, probe-free)
 
-The Store re-signs packages, so the upload is unsigned:
+Build the release exe (no `probe` feature, no dev config), stage it alone,
+and check it before packing. The check reads the build marker compiled into
+the exe (`PROBE_IPC_MARKER` in `src-tauri/src/commands.rs`) and fails on a
+probe build or on an exe with no marker.
 
 ```powershell
-winapp pack msix\dist --manifest msix\Package.appxmanifest --no-sign --output msix\MurmurVault_0.1.0.0_x64.msix
+npm ci
+npm run tauri -- build --no-bundle            # target\release\murmurvault-desktop.exe, release feature set
+
+Remove-Item -Recurse -Force msix\store -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force msix\store | Out-Null
+Copy-Item target\release\murmurvault-desktop.exe msix\store\
+Copy-Item msix\Package.appxmanifest msix\store\
+Copy-Item -Recurse -Force msix\Assets msix\store\
+
+# Must print "probe-free; expected probe-free" and exit 0. Do not pack otherwise.
+node scripts\check-probe-free.mjs msix\store\murmurvault-desktop.exe
+if ($LASTEXITCODE -ne 0) { throw "probe build staged for the Store" }
+
+# The Store re-signs packages, so the upload is unsigned.
+winapp pack msix\store --manifest msix\Package.appxmanifest --no-sign --output msix\MurmurVault_0.1.0.0_x64.msix
 ```
+
+CI checks the marker itself on every PR: the probe bundle must carry the
+probe marker and a build without the feature only the probe-free one.
 
 A multi-arch bundle comes later (M4):
 `winapp pack .\publish\x64 .\publish\arm64 --no-sign`.
