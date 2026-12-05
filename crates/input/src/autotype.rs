@@ -135,6 +135,12 @@ pub enum AutoTypeError {
     /// The foreground window has no focused control/element to type into.
     #[error("no focused field")]
     NoFocusedElement,
+    /// macOS: this hotkey press just asked the app (Chromium/Electron) to
+    /// build its accessibility tree, so the field it was pressed in could not
+    /// be identified yet. Nothing was typed; pressing the hotkey again works
+    /// once the tree is up.
+    #[error("app accessibility not ready; press the hotkey again")]
+    AccessibilityNotReady,
     /// Modifiers were still held when the release wait timed out.
     #[error("modifier keys still held")]
     ModifiersHeld,
@@ -225,13 +231,18 @@ pub(crate) struct PreFocus<W, E> {
 /// Decides whether a capture stands. `before` is the snapshot taken before
 /// the tree request, `after` and `again` two reads after it.
 ///
-/// * `after` must exist (else no field) and keep `before`'s app and window.
-/// * When the request did not just build a tree (`tree_built == false`), the
-///   element must exist before and be unchanged after: a different element
-///   means the person moved on and the capture would hit the wrong field.
-/// * When it did, the element is allowed to appear or change once (the window
-///   or web area becomes the real field), and must then be stable: `again`
-///   must equal `after`.
+/// The capture must identify the real field the hotkey was pressed in, and
+/// keep identifying that same field:
+///
+/// * `before.element` must be a real field (the platform maps window and
+///   web-area placeholders to `None`), else there is nothing to type into.
+/// * If the tree request just built the app's accessibility tree
+///   (`tree_built`), the field read before it cannot be trusted to match the
+///   field after it (Electron builds its tree after a delay and may expose a
+///   stable placeholder meanwhile), so the capture is refused with
+///   `AccessibilityNotReady` and the person presses the hotkey again.
+/// * `after` must exist and keep `before`'s app, window and element, and
+///   `again` must equal `after`.
 // macOS capture only; the rule is unit-tested on every OS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn confirm_capture<W: PartialEq, E: PartialEq>(
@@ -244,16 +255,16 @@ pub(crate) fn confirm_capture<W: PartialEq, E: PartialEq>(
         reason,
         events_posted: 0,
     };
+    if tree_built {
+        return Err(AutoTypeError::AccessibilityNotReady);
+    }
+    let field = before.element.ok_or(AutoTypeError::NoFocusedElement)?;
     let after = after.ok_or(AutoTypeError::NoFocusedElement)?;
     if after.pid != before.pid || after.window != before.window {
         return Err(aborted(AbortReason::ForegroundChanged));
     }
-    if !tree_built {
-        match before.element {
-            None => return Err(AutoTypeError::NoFocusedElement),
-            Some(e) if e != after.element => return Err(aborted(AbortReason::FocusChanged)),
-            Some(_) => {}
-        }
+    if after.element != field {
+        return Err(aborted(AbortReason::FocusChanged));
     }
     compare(&after, again.as_ref()).map_err(aborted)?;
     Ok(after)
@@ -669,45 +680,49 @@ mod tests {
             aborted(AbortReason::ForegroundChanged)
         );
         assert_eq!(
-            confirm_capture(pre(10, 1, Some(100)), true, Some(f(10, 2, 100)), Some(f(10, 2, 100))),
+            confirm_capture(pre(10, 1, Some(100)), false, Some(f(10, 2, 100)), Some(f(10, 2, 100))),
             aborted(AbortReason::ForegroundChanged)
         );
-        // Same window, other field, and no tree was built: the person moved.
+        // Same window, other field: the person moved, even if it is stable.
         assert_eq!(
             confirm_capture(pre(10, 1, Some(100)), false, Some(f(10, 1, 101)), Some(f(10, 1, 101))),
             aborted(AbortReason::FocusChanged)
         );
-        // Unstable after the tree request.
+        // Unstable between the two reads.
         assert_eq!(
-            confirm_capture(pre(10, 1, None), true, Some(TARGET), Some(f(10, 1, 101))),
+            confirm_capture(pre(10, 1, Some(100)), false, Some(TARGET), Some(f(10, 1, 101))),
             aborted(AbortReason::FocusChanged)
         );
         assert_eq!(
-            confirm_capture(pre(10, 1, None), true, Some(TARGET), None),
+            confirm_capture(pre(10, 1, Some(100)), false, Some(TARGET), None),
             aborted(AbortReason::FocusLookupFailed)
         );
     }
 
     #[test]
-    fn capture_needs_a_field() {
+    fn capture_needs_the_original_field() {
         assert_eq!(
-            confirm_capture(pre(10, 1, Some(100)), true, None, Some(TARGET)),
+            confirm_capture(pre(10, 1, Some(100)), false, None, Some(TARGET)),
             Err(AutoTypeError::NoFocusedElement)
         );
-        // No element before and no tree built: nothing to compare against.
+        // No real field before (none, or a window/web-area placeholder the
+        // platform mapped to None): nothing to hold the later reads to.
         assert_eq!(
             confirm_capture(pre(10, 1, None), false, Some(TARGET), Some(TARGET)),
             Err(AutoTypeError::NoFocusedElement)
         );
-        // A freshly built tree may reveal the field once.
-        assert_eq!(
-            confirm_capture(pre(10, 1, None), true, Some(TARGET), Some(TARGET)),
-            Ok(TARGET)
-        );
-        assert_eq!(
-            confirm_capture(pre(10, 1, Some(5)), true, Some(TARGET), Some(TARGET)),
-            Ok(TARGET)
-        );
+    }
+
+    #[test]
+    fn capture_refuses_when_the_tree_was_just_built() {
+        // A stable field after the tree request is not proof it is the field
+        // the hotkey was pressed in: refuse and let the person retry.
+        for before in [None, Some(100), Some(5)] {
+            assert_eq!(
+                confirm_capture(pre(10, 1, before), true, Some(TARGET), Some(TARGET)),
+                Err(AutoTypeError::AccessibilityNotReady)
+            );
+        }
     }
 
     #[test]
