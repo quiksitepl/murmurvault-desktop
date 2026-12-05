@@ -113,11 +113,16 @@ from Q14).
   `NO_FOREGROUND`); it is never treated as a match.
 
   On macOS, capture is a snapshot, then `AXManualAccessibility` (so
-  Chromium/Electron build their tree), then two more reads. The capture is
-  refused (`ABORTED`, 0 events) if the app or window changed, if the second
-  and third reads differ, or, when the request did not just build a tree, if
-  the focused element changed. Only a freshly built tree may turn the window
-  or web area into the real field, once. Further checks at capture:
+  Chromium/Electron build their tree), then two more reads. The snapshot
+  must already name a real field: the window itself, `AXWebArea`,
+  `AXApplication` or an unreadable role count as no field
+  (`NO_FOCUSED_ELEMENT`). If the request just built the tree, the capture is
+  refused with `ACCESSIBILITY_NOT_READY` and the person presses the hotkey
+  again: Electron builds its tree after a delay and can expose a stable
+  placeholder meanwhile, so a field seen after the request is not proof it
+  is the one the hotkey was pressed in. Otherwise the capture is refused
+  (`ABORTED`, 0 events) if the app, window or field changed, or if the
+  second and third reads differ. Further checks at capture:
   - macOS: Accessibility trust and Secure Input
   - Windows: integrity levels. An unreadable own level gives
     `INTEGRITY_UNKNOWN`. A target that is higher or unreadable gives

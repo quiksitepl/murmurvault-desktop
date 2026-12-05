@@ -131,8 +131,9 @@ fn read_focus() -> Option<Focus<AxRef, AxRef>> {
 /// a real field instead of the window. Other apps reject the attribute.
 ///
 /// Returns true when this call may just have built the tree: the set was
-/// accepted and the attribute was not already on. Only then may the focused
-/// element legitimately differ from the one read before the call.
+/// accepted and the attribute was not already on. `confirm_capture` then
+/// refuses the capture (`AccessibilityNotReady`) and the next hotkey press,
+/// with the tree already on, captures normally.
 fn enable_manual_accessibility(pid: i32) -> bool {
     // SAFETY: Create rule.
     let Some(app) = (unsafe { AxRef::from_create(AXUIElementCreateApplication(pid)) }) else {
@@ -196,6 +197,26 @@ pub fn request_permission() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0 }
 }
 
+/// Roles that stand in for a field rather than being one: what Chromium and
+/// Electron report as focused before their accessibility tree is built.
+const PLACEHOLDER_ROLES: [&str; 3] = ["AXWindow", "AXWebArea", "AXApplication"];
+
+/// True when the focused element is the window itself or a placeholder role,
+/// so it cannot identify the field the hotkey was pressed in. An unreadable
+/// role also counts: capture must not guess.
+fn is_placeholder(element: &AxRef, window: &AxRef) -> bool {
+    if element == window {
+        return true;
+    }
+    let role = copy_attribute(element.as_ptr(), "AXRole")
+        .and_then(|r| r.0.downcast::<CFString>())
+        .map(|r| r.to_string());
+    match role {
+        Some(role) => PLACEHOLDER_ROLES.contains(&role.as_str()),
+        None => true,
+    }
+}
+
 pub struct Captured {
     pub focus: Focus<AxRef, AxRef>,
 }
@@ -216,7 +237,9 @@ pub fn capture() -> Result<Captured, AutoTypeError> {
     let app = copy_attribute(system.as_ptr(), "AXFocusedApplication").ok_or(AutoTypeError::NoForeground)?;
     let pid = pid_of(app.as_ptr()).ok_or(AutoTypeError::NoForeground)?;
     let window = copy_attribute(app.as_ptr(), "AXFocusedWindow").ok_or(AutoTypeError::NoForeground)?;
-    let element = copy_attribute(app.as_ptr(), "AXFocusedUIElement").filter(|e| pid_of(e.as_ptr()) == Some(pid));
+    let element = copy_attribute(app.as_ptr(), "AXFocusedUIElement")
+        .filter(|e| pid_of(e.as_ptr()) == Some(pid))
+        .filter(|e| !is_placeholder(e, &window));
     let before = PreFocus { pid, window, element };
     // Then ask for the tree, read twice more, and keep the capture only if
     // it still describes that snapshot (see `confirm_capture`).
