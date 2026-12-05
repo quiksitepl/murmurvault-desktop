@@ -140,6 +140,17 @@ mod probe {
         platform::hello_sign_probe(&key_name, &challenge)
     }
 
+    /// macOS: Secure Enclave ECDH (Touch ID) → quick-unlock key fingerprint.
+    #[tauri::command(async)]
+    pub fn secure_enclave_probe<R: Runtime>(app: AppHandle<R>, key_name: String) -> Value {
+        platform::secure_enclave_probe(&app, &key_name)
+    }
+
+    #[tauri::command(async)]
+    pub fn secure_enclave_delete<R: Runtime>(app: AppHandle<R>, key_name: String) -> Value {
+        platform::secure_enclave_delete(&app, &key_name)
+    }
+
     fn result(r: Result<Value, String>) -> Value {
         match r {
             Ok(v) => json!({ "ok": true, "result": v }),
@@ -152,7 +163,7 @@ mod probe {
 mod tests {
     use serde_json::Value;
 
-    const PROBE_PERMISSIONS: [&str; 7] = [
+    const PROBE_PERMISSIONS: [&str; 9] = [
         "allow-set-autotype-text",
         "allow-autotype-after-delay",
         "allow-set-capture-exclusion",
@@ -160,6 +171,8 @@ mod tests {
         "allow-webauthn-info",
         "allow-webauthn-prf-probe",
         "allow-hello-sign-probe",
+        "allow-secure-enclave-probe",
+        "allow-secure-enclave-delete",
     ];
 
     fn json(s: &str) -> Value {

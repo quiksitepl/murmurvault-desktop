@@ -9,6 +9,7 @@ mod hotkeys;
 mod platform;
 mod probe_log;
 mod selftest;
+mod updates;
 
 use std::sync::Mutex;
 
@@ -48,6 +49,8 @@ pub fn run() {
         commands::request_accessibility,
         commands::validate_chord,
         commands::crypto_selftest,
+        updates::check_update,
+        updates::install_update,
         commands::set_autotype_text,
         commands::autotype_after_delay,
         commands::set_capture_exclusion,
@@ -55,6 +58,8 @@ pub fn run() {
         commands::webauthn_info,
         commands::webauthn_prf_probe,
         commands::hello_sign_probe,
+        commands::secure_enclave_probe,
+        commands::secure_enclave_delete,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -62,6 +67,8 @@ pub fn run() {
         commands::request_accessibility,
         commands::validate_chord,
         commands::crypto_selftest,
+        updates::check_update,
+        updates::install_update,
     ]);
 
     builder

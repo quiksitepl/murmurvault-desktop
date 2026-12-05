@@ -1,0 +1,199 @@
+{
+  "salt": "murmurvault/desktop/quick-unlock/v1",
+  "algorithm": "HKDF-SHA256",
+  "length": 32,
+  "cases": [
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "1",
+      "vault_id": "1",
+      "secret_hex": "611ab2d676374651466a46f6974ce81490ec5398ee0f3dc99f0aaef10d2bff96",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:1:1",
+      "key_hex": "ce79b707261bb8451dcafe32ca2e3e6de53208080dc1e268d6a8486bb2c9a4b8"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "42",
+      "vault_id": "9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "secret_hex": "611ab2d676374651466a46f6974ce81490ec5398ee0f3dc99f0aaef10d2bff96",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:42:9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "key_hex": "cb5ab75d9deca64d07c478036c22eb7d492af9a7e8783c1e7e3b6e3361424a6a"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "8d9e",
+      "vault_id": "12",
+      "secret_hex": "611ab2d676374651466a46f6974ce81490ec5398ee0f3dc99f0aaef10d2bff96",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:8d9e:12",
+      "key_hex": "411358cd671018bff247b36c11d2b073a9ad6aac3d9ff385ce289feb365475c1"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "1",
+      "vault_id": "1",
+      "secret_hex": "611ab2d676374651466a46f6974ce81490ec5398ee0f3dc99f0aaef10d2bff96",
+      "info": "mv-qu:v1:windows-hello-rsa:1:1",
+      "key_hex": "c870c2f538f1235add774949e3d6aa3d206c18cd7f595bb9a73d8adf3e6265ef"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "42",
+      "vault_id": "9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "secret_hex": "611ab2d676374651466a46f6974ce81490ec5398ee0f3dc99f0aaef10d2bff96",
+      "info": "mv-qu:v1:windows-hello-rsa:42:9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "key_hex": "9655d3de4f2936d4d8f1a4a6cd9f62a6ecaf73f14ccb25f5f873dd6f227e8b03"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "8d9e",
+      "vault_id": "12",
+      "secret_hex": "611ab2d676374651466a46f6974ce81490ec5398ee0f3dc99f0aaef10d2bff96",
+      "info": "mv-qu:v1:windows-hello-rsa:8d9e:12",
+      "key_hex": "4781ec25f2f11fe1e2cdcfca2128e94a3b6281483aeda17c1f6d2232d1bc4a91"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "1",
+      "vault_id": "1",
+      "secret_hex": "e0d34d3181e780a3766e39f94eca6ba6dd7557f40232317c6d55e92a7d1de4a91a1741d2f0a39381dbd7a409edd7911f77d53369af66b606c6f1f572ee428fe5ac2db8cce4b6613ac55a92110137dca905f58f0e7df6a08e474627617253b7051f200dbc176bee47831ef3cd2bfcbdee6e712cf72285d08b05cdb83b4e01022252767bf76e4ed5f6337d32e53a2698eaba9c664f5068413c6339a6dd7d296c4147ffe777d1bc1cf2f7ab3fdac97ed5b978803c07a47a14ee102a617bf84e0e011a09d904bcf3cbbf4451a92f5ca4bcd29b7c781045a11076d0a9c69286c8a6c23bc7240652e2481083629c85c7395ba91cbe9fa303c36d21bd53f04fad0c3c60",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:1:1",
+      "key_hex": "cf2ffcf4160b336c1aacbaadeb9d4aadbc2097d7998cbcb08b885150f159e0cd"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "42",
+      "vault_id": "9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "secret_hex": "e0d34d3181e780a3766e39f94eca6ba6dd7557f40232317c6d55e92a7d1de4a91a1741d2f0a39381dbd7a409edd7911f77d53369af66b606c6f1f572ee428fe5ac2db8cce4b6613ac55a92110137dca905f58f0e7df6a08e474627617253b7051f200dbc176bee47831ef3cd2bfcbdee6e712cf72285d08b05cdb83b4e01022252767bf76e4ed5f6337d32e53a2698eaba9c664f5068413c6339a6dd7d296c4147ffe777d1bc1cf2f7ab3fdac97ed5b978803c07a47a14ee102a617bf84e0e011a09d904bcf3cbbf4451a92f5ca4bcd29b7c781045a11076d0a9c69286c8a6c23bc7240652e2481083629c85c7395ba91cbe9fa303c36d21bd53f04fad0c3c60",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:42:9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "key_hex": "430b196f266b415937b1fe475fe617981a3fc630f41e25cbf09f10f5a9b18a81"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "8d9e",
+      "vault_id": "12",
+      "secret_hex": "e0d34d3181e780a3766e39f94eca6ba6dd7557f40232317c6d55e92a7d1de4a91a1741d2f0a39381dbd7a409edd7911f77d53369af66b606c6f1f572ee428fe5ac2db8cce4b6613ac55a92110137dca905f58f0e7df6a08e474627617253b7051f200dbc176bee47831ef3cd2bfcbdee6e712cf72285d08b05cdb83b4e01022252767bf76e4ed5f6337d32e53a2698eaba9c664f5068413c6339a6dd7d296c4147ffe777d1bc1cf2f7ab3fdac97ed5b978803c07a47a14ee102a617bf84e0e011a09d904bcf3cbbf4451a92f5ca4bcd29b7c781045a11076d0a9c69286c8a6c23bc7240652e2481083629c85c7395ba91cbe9fa303c36d21bd53f04fad0c3c60",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:8d9e:12",
+      "key_hex": "cd8e73049aef83ec8d7af7ebf7eb59d9585fabc8e1078cf22ca9873615abb847"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "1",
+      "vault_id": "1",
+      "secret_hex": "e0d34d3181e780a3766e39f94eca6ba6dd7557f40232317c6d55e92a7d1de4a91a1741d2f0a39381dbd7a409edd7911f77d53369af66b606c6f1f572ee428fe5ac2db8cce4b6613ac55a92110137dca905f58f0e7df6a08e474627617253b7051f200dbc176bee47831ef3cd2bfcbdee6e712cf72285d08b05cdb83b4e01022252767bf76e4ed5f6337d32e53a2698eaba9c664f5068413c6339a6dd7d296c4147ffe777d1bc1cf2f7ab3fdac97ed5b978803c07a47a14ee102a617bf84e0e011a09d904bcf3cbbf4451a92f5ca4bcd29b7c781045a11076d0a9c69286c8a6c23bc7240652e2481083629c85c7395ba91cbe9fa303c36d21bd53f04fad0c3c60",
+      "info": "mv-qu:v1:windows-hello-rsa:1:1",
+      "key_hex": "65027b46d9ca537134d7c034d527765f8bbc67cd0e2fdc91854dbb15e728c5ec"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "42",
+      "vault_id": "9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "secret_hex": "e0d34d3181e780a3766e39f94eca6ba6dd7557f40232317c6d55e92a7d1de4a91a1741d2f0a39381dbd7a409edd7911f77d53369af66b606c6f1f572ee428fe5ac2db8cce4b6613ac55a92110137dca905f58f0e7df6a08e474627617253b7051f200dbc176bee47831ef3cd2bfcbdee6e712cf72285d08b05cdb83b4e01022252767bf76e4ed5f6337d32e53a2698eaba9c664f5068413c6339a6dd7d296c4147ffe777d1bc1cf2f7ab3fdac97ed5b978803c07a47a14ee102a617bf84e0e011a09d904bcf3cbbf4451a92f5ca4bcd29b7c781045a11076d0a9c69286c8a6c23bc7240652e2481083629c85c7395ba91cbe9fa303c36d21bd53f04fad0c3c60",
+      "info": "mv-qu:v1:windows-hello-rsa:42:9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "key_hex": "9b8fcb4737a5908b21ec691b60d6ecd749631ca3417ec5c840f6d0d5b73e5162"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "8d9e",
+      "vault_id": "12",
+      "secret_hex": "e0d34d3181e780a3766e39f94eca6ba6dd7557f40232317c6d55e92a7d1de4a91a1741d2f0a39381dbd7a409edd7911f77d53369af66b606c6f1f572ee428fe5ac2db8cce4b6613ac55a92110137dca905f58f0e7df6a08e474627617253b7051f200dbc176bee47831ef3cd2bfcbdee6e712cf72285d08b05cdb83b4e01022252767bf76e4ed5f6337d32e53a2698eaba9c664f5068413c6339a6dd7d296c4147ffe777d1bc1cf2f7ab3fdac97ed5b978803c07a47a14ee102a617bf84e0e011a09d904bcf3cbbf4451a92f5ca4bcd29b7c781045a11076d0a9c69286c8a6c23bc7240652e2481083629c85c7395ba91cbe9fa303c36d21bd53f04fad0c3c60",
+      "info": "mv-qu:v1:windows-hello-rsa:8d9e:12",
+      "key_hex": "be95c2a01d3651949f82c4334abfd4e3e92aa2b4343edabe6aa5924a2ac9b6cf"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "1",
+      "vault_id": "1",
+      "secret_hex": "03d937496f2e86ff8c77db0668d0b5d064c4e2b03c91da87920e59769ebd30dd",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:1:1",
+      "key_hex": "a181dbbd43ec09b731a06b5362076354f66cd9b1a640f39018553b7e9f33c48a"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "42",
+      "vault_id": "9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "secret_hex": "03d937496f2e86ff8c77db0668d0b5d064c4e2b03c91da87920e59769ebd30dd",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:42:9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "key_hex": "93c2c4dff7a9e49d98ee5d6c9749bb68a0a97aff36b5dba5dcdede1bb89972ee"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "8d9e",
+      "vault_id": "12",
+      "secret_hex": "03d937496f2e86ff8c77db0668d0b5d064c4e2b03c91da87920e59769ebd30dd",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:8d9e:12",
+      "key_hex": "55624b23093c5bf3ce1c239c717ef1a7696e4d0506042a490c8f550854da3888"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "1",
+      "vault_id": "1",
+      "secret_hex": "03d937496f2e86ff8c77db0668d0b5d064c4e2b03c91da87920e59769ebd30dd",
+      "info": "mv-qu:v1:windows-hello-rsa:1:1",
+      "key_hex": "0e43fcf53d7c791315bd65fefd55d2ffd676d8628360e47c2f0b26d12b3bb006"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "42",
+      "vault_id": "9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "secret_hex": "03d937496f2e86ff8c77db0668d0b5d064c4e2b03c91da87920e59769ebd30dd",
+      "info": "mv-qu:v1:windows-hello-rsa:42:9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "key_hex": "a04cd6c11b3ed445c82b06afcecb4c89e710f2ea228344c2d8f701172bc5837c"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "8d9e",
+      "vault_id": "12",
+      "secret_hex": "03d937496f2e86ff8c77db0668d0b5d064c4e2b03c91da87920e59769ebd30dd",
+      "info": "mv-qu:v1:windows-hello-rsa:8d9e:12",
+      "key_hex": "4b091418c81505012c3cf31bec36e63410d5155dd4f9a329e6112952184094b7"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "1",
+      "vault_id": "1",
+      "secret_hex": "bc7eb81855956d5277218c13600c75c5c8ca4b240c7144d5bdc9271dbd719c13f2492c8b18eea3abf29a9b02bad13652a1c5f529b607a6685413918556862d82e96a4fe3a1809797f80574739b4c6bdbeb6367355d0bf9507661fc1a5af27769eebb079b574a6955f951fa9c411a19729a39e7cdcbf0401e9c5d3d1671ff164eb049a5ae52dc45481789d5bb021239ae1e78afa9b94c67e3b18e27961fe442e17508683995f76ed12c5ff4fe797aeb1274c2f07697879cd743844bf95a43d3bedf124d66ba7c25e703fa956aa235bf8cef446108801a658c760fb9ee0759ac314190a0d463cd989ca514cba1fecf904470fa1b046311681088ab5ae156436766b2a6ad635408663f5c8a7011c3bc5e7dd056474bfd082592b40614a86596eb3b1e012e064e429898186bce803bae8de01efd0c091c671ed87825ee104c9e3ff541cfd9ccfe49a04fad8e6a0527e9d4ec1a45b80f1ba7d1f8b368ddd1610cf4ae0ae6bfeb0c72a22858b64a61fa4f5f13f0836b084b5fe878d15bcec57c44e87d",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:1:1",
+      "key_hex": "28934c4e1394a3eb3c903fd6be8a17d48fc5ea3ba2a28708e7b160902f985855"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "42",
+      "vault_id": "9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "secret_hex": "bc7eb81855956d5277218c13600c75c5c8ca4b240c7144d5bdc9271dbd719c13f2492c8b18eea3abf29a9b02bad13652a1c5f529b607a6685413918556862d82e96a4fe3a1809797f80574739b4c6bdbeb6367355d0bf9507661fc1a5af27769eebb079b574a6955f951fa9c411a19729a39e7cdcbf0401e9c5d3d1671ff164eb049a5ae52dc45481789d5bb021239ae1e78afa9b94c67e3b18e27961fe442e17508683995f76ed12c5ff4fe797aeb1274c2f07697879cd743844bf95a43d3bedf124d66ba7c25e703fa956aa235bf8cef446108801a658c760fb9ee0759ac314190a0d463cd989ca514cba1fecf904470fa1b046311681088ab5ae156436766b2a6ad635408663f5c8a7011c3bc5e7dd056474bfd082592b40614a86596eb3b1e012e064e429898186bce803bae8de01efd0c091c671ed87825ee104c9e3ff541cfd9ccfe49a04fad8e6a0527e9d4ec1a45b80f1ba7d1f8b368ddd1610cf4ae0ae6bfeb0c72a22858b64a61fa4f5f13f0836b084b5fe878d15bcec57c44e87d",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:42:9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "key_hex": "fb1a1ac1bb841b5c0f7ed2a3985d6e604953a27086fcee1609bdbdeeae170730"
+    },
+    {
+      "source": "MacSecureEnclaveEcdh",
+      "user_id": "8d9e",
+      "vault_id": "12",
+      "secret_hex": "bc7eb81855956d5277218c13600c75c5c8ca4b240c7144d5bdc9271dbd719c13f2492c8b18eea3abf29a9b02bad13652a1c5f529b607a6685413918556862d82e96a4fe3a1809797f80574739b4c6bdbeb6367355d0bf9507661fc1a5af27769eebb079b574a6955f951fa9c411a19729a39e7cdcbf0401e9c5d3d1671ff164eb049a5ae52dc45481789d5bb021239ae1e78afa9b94c67e3b18e27961fe442e17508683995f76ed12c5ff4fe797aeb1274c2f07697879cd743844bf95a43d3bedf124d66ba7c25e703fa956aa235bf8cef446108801a658c760fb9ee0759ac314190a0d463cd989ca514cba1fecf904470fa1b046311681088ab5ae156436766b2a6ad635408663f5c8a7011c3bc5e7dd056474bfd082592b40614a86596eb3b1e012e064e429898186bce803bae8de01efd0c091c671ed87825ee104c9e3ff541cfd9ccfe49a04fad8e6a0527e9d4ec1a45b80f1ba7d1f8b368ddd1610cf4ae0ae6bfeb0c72a22858b64a61fa4f5f13f0836b084b5fe878d15bcec57c44e87d",
+      "info": "mv-qu:v1:macos-se-ecdh-p256:8d9e:12",
+      "key_hex": "146f7987c2324f7d31341be2ddccf0877b897d9163f2ff89450f0efcdd333d06"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "1",
+      "vault_id": "1",
+      "secret_hex": "bc7eb81855956d5277218c13600c75c5c8ca4b240c7144d5bdc9271dbd719c13f2492c8b18eea3abf29a9b02bad13652a1c5f529b607a6685413918556862d82e96a4fe3a1809797f80574739b4c6bdbeb6367355d0bf9507661fc1a5af27769eebb079b574a6955f951fa9c411a19729a39e7cdcbf0401e9c5d3d1671ff164eb049a5ae52dc45481789d5bb021239ae1e78afa9b94c67e3b18e27961fe442e17508683995f76ed12c5ff4fe797aeb1274c2f07697879cd743844bf95a43d3bedf124d66ba7c25e703fa956aa235bf8cef446108801a658c760fb9ee0759ac314190a0d463cd989ca514cba1fecf904470fa1b046311681088ab5ae156436766b2a6ad635408663f5c8a7011c3bc5e7dd056474bfd082592b40614a86596eb3b1e012e064e429898186bce803bae8de01efd0c091c671ed87825ee104c9e3ff541cfd9ccfe49a04fad8e6a0527e9d4ec1a45b80f1ba7d1f8b368ddd1610cf4ae0ae6bfeb0c72a22858b64a61fa4f5f13f0836b084b5fe878d15bcec57c44e87d",
+      "info": "mv-qu:v1:windows-hello-rsa:1:1",
+      "key_hex": "1327ea8e6d0ebfa37336b85f028c694602e6bd3b97042eaaf5780a80ae75392d"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "42",
+      "vault_id": "9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "secret_hex": "bc7eb81855956d5277218c13600c75c5c8ca4b240c7144d5bdc9271dbd719c13f2492c8b18eea3abf29a9b02bad13652a1c5f529b607a6685413918556862d82e96a4fe3a1809797f80574739b4c6bdbeb6367355d0bf9507661fc1a5af27769eebb079b574a6955f951fa9c411a19729a39e7cdcbf0401e9c5d3d1671ff164eb049a5ae52dc45481789d5bb021239ae1e78afa9b94c67e3b18e27961fe442e17508683995f76ed12c5ff4fe797aeb1274c2f07697879cd743844bf95a43d3bedf124d66ba7c25e703fa956aa235bf8cef446108801a658c760fb9ee0759ac314190a0d463cd989ca514cba1fecf904470fa1b046311681088ab5ae156436766b2a6ad635408663f5c8a7011c3bc5e7dd056474bfd082592b40614a86596eb3b1e012e064e429898186bce803bae8de01efd0c091c671ed87825ee104c9e3ff541cfd9ccfe49a04fad8e6a0527e9d4ec1a45b80f1ba7d1f8b368ddd1610cf4ae0ae6bfeb0c72a22858b64a61fa4f5f13f0836b084b5fe878d15bcec57c44e87d",
+      "info": "mv-qu:v1:windows-hello-rsa:42:9f1c2d3e-4b5a-6789-8abc-def012345678",
+      "key_hex": "ad591d0bf686ff679678e14e8faca2e68f8e45054f104bf071bacd70b666e886"
+    },
+    {
+      "source": "WindowsHelloSignature",
+      "user_id": "8d9e",
+      "vault_id": "12",
+      "secret_hex": "bc7eb81855956d5277218c13600c75c5c8ca4b240c7144d5bdc9271dbd719c13f2492c8b18eea3abf29a9b02bad13652a1c5f529b607a6685413918556862d82e96a4fe3a1809797f80574739b4c6bdbeb6367355d0bf9507661fc1a5af27769eebb079b574a6955f951fa9c411a19729a39e7cdcbf0401e9c5d3d1671ff164eb049a5ae52dc45481789d5bb021239ae1e78afa9b94c67e3b18e27961fe442e17508683995f76ed12c5ff4fe797aeb1274c2f07697879cd743844bf95a43d3bedf124d66ba7c25e703fa956aa235bf8cef446108801a658c760fb9ee0759ac314190a0d463cd989ca514cba1fecf904470fa1b046311681088ab5ae156436766b2a6ad635408663f5c8a7011c3bc5e7dd056474bfd082592b40614a86596eb3b1e012e064e429898186bce803bae8de01efd0c091c671ed87825ee104c9e3ff541cfd9ccfe49a04fad8e6a0527e9d4ec1a45b80f1ba7d1f8b368ddd1610cf4ae0ae6bfeb0c72a22858b64a61fa4f5f13f0836b084b5fe878d15bcec57c44e87d",
+      "info": "mv-qu:v1:windows-hello-rsa:8d9e:12",
+      "key_hex": "2389841aefb2911b050ddfeb73e95a4ddbca12f0d640054595d759d26ecca7e2"
+    }
+  ]
+}

@@ -11,6 +11,8 @@
     "allow-probe-status",
     "allow-request-accessibility",
     "allow-validate-chord",
-    "allow-crypto-selftest"
+    "allow-crypto-selftest",
+    "allow-check-update",
+    "allow-install-update"
   ]
 }
