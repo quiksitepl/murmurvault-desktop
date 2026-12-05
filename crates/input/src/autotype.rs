@@ -82,11 +82,23 @@ pub struct Options {
     pub poll_interval: Duration,
 }
 
+/// Windows: Win11 Notepad (and other XAML/TSF text hosts) can resolve a
+/// queued `VK_PACKET` key to a later packet's character when keys arrive
+/// faster than it processes them, so text comes out with characters replaced
+/// by ones typed after them. Measured on Win11 26300 with a 35-character
+/// string: 9/10 runs corrupted at 8 ms per key, 10/10 exact at 25 ms. Win32
+/// edits, Edge and Windows Terminal were exact at either speed.
+const DEFAULT_KEY_DELAY: Duration = if cfg!(windows) {
+    Duration::from_millis(25)
+} else {
+    Duration::from_millis(8)
+};
+
 impl Default for Options {
     fn default() -> Self {
         Self {
             modifier_release_timeout: Duration::from_secs(3),
-            key_delay: Duration::from_millis(8),
+            key_delay: DEFAULT_KEY_DELAY,
             poll_interval: Duration::from_millis(15),
         }
     }
