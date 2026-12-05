@@ -132,7 +132,9 @@ mod probe {
         prf_salt: String,
         credential_ids: Vec<String>,
     ) -> Value {
-        platform::webauthn_prf_probe(&window, &rp_id, &prf_salt, &credential_ids)
+        let result = platform::webauthn_prf_probe(&window, &rp_id, &prf_salt, &credential_ids);
+        crate::probe_log::append("webauthn_prf", &result);
+        result
     }
 
     #[tauri::command(async)]
@@ -143,7 +145,9 @@ mod probe {
     /// macOS: Secure Enclave ECDH (Touch ID) → quick-unlock key fingerprint.
     #[tauri::command(async)]
     pub fn secure_enclave_probe<R: Runtime>(app: AppHandle<R>, key_name: String) -> Value {
-        platform::secure_enclave_probe(&app, &key_name)
+        let result = platform::secure_enclave_probe(&app, &key_name);
+        crate::probe_log::append("secure_enclave", &result);
+        result
     }
 
     #[tauri::command(async)]

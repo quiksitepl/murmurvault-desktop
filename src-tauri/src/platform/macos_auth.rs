@@ -56,8 +56,8 @@ use security_framework_sys::item::{
     kSecUseDataProtectionKeychain,
 };
 use security_framework_sys::key::{
-    kSecKeyAlgorithmECDHKeyExchangeStandard, SecKeyCopyExternalRepresentation, SecKeyCopyKeyExchangeResult,
-    SecKeyCopyPublicKey, SecKeyCreateRandomKey, SecKeyCreateWithData,
+    kSecKeyAlgorithmECDHKeyExchangeStandard, SecKeyCopyAttributes, SecKeyCopyExternalRepresentation,
+    SecKeyCopyKeyExchangeResult, SecKeyCopyPublicKey, SecKeyCreateRandomKey, SecKeyCreateWithData,
 };
 use security_framework_sys::keychain_item::{SecItemCopyMatching, SecItemDelete};
 use serde_json::{json, Value};
@@ -467,6 +467,30 @@ fn public_key_bytes(private: &CFType) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Token and access-control constraints of the key, for the report
+/// (descriptions only; no key material).
+fn key_attributes(private: &CFType) -> Value {
+    // SAFETY: private is a SecKey; Create rule on the dictionary.
+    let attrs = unsafe { SecKeyCopyAttributes(private.as_CFTypeRef() as _) };
+    if attrs.is_null() {
+        return json!(null);
+    }
+    // SAFETY: +1 dictionary we own.
+    let attrs: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_create_rule(attrs) };
+    let describe = |key: CFStringRefStatic| {
+        // SAFETY: framework constant.
+        let k = unsafe { CFString::wrap_under_get_rule(key) };
+        attrs.find(&k).map(|v| format!("{v:?}"))
+    };
+    json!({
+        // SAFETY: framework constants.
+        "token_id": describe(unsafe { kSecAttrTokenID }),
+        "access_control": describe(unsafe { kSecAttrAccessControl }),
+    })
+}
+
+type CFStringRefStatic = core_foundation_sys::string::CFStringRef;
+
 /// Touch ID prompt happens here (private key use).
 fn ecdh(private: &CFType, peer: &CFType) -> Result<Vec<u8>, String> {
     let params: CFDictionary<CFString, CFType> = CFDictionary::from_CFType_pairs(&[]);
@@ -501,7 +525,9 @@ pub fn secure_enclave_probe<R: Runtime>(app: &AppHandle<R>, key_name: &str) -> V
         };
         let public = public_key_bytes(&key)?;
         let peer = peer_public_key()?;
+        let started = std::time::Instant::now();
         let mut secret = ecdh(&key, &peer)?;
+        let ecdh_ms = started.elapsed().as_millis();
         let wrap = quick_unlock::derive_key(&secret, Source::MacSecureEnclaveEcdh, "m0", key_name)
             .map_err(|e| e.code().to_string());
         let out = json!({
@@ -509,7 +535,10 @@ pub fn secure_enclave_probe<R: Runtime>(app: &AppHandle<R>, key_name: &str) -> V
             "key_name": key_name,
             "created_now": created,
             "se_public_key_fingerprint": fingerprint(&public),
+            "key_attributes": key_attributes(&key),
             "ecdh_secret_len": secret.len(),
+            // Includes the Touch ID prompt: a human touch takes >= ~500 ms.
+            "ecdh_ms": ecdh_ms,
             "ecdh_secret_fingerprint": fingerprint(&secret),
             "quick_unlock_key_fingerprint": fingerprint(wrap?.expose()),
         });
