@@ -24,8 +24,9 @@ export type SearchHit = { vault: VaultRef; item: Item };
 
 /**
  * Unlock with the vault's passphrase (Argon2id runs in Rust). Rejects with
- * `E_PASSPHRASE_INCORRECT`, `E_VERIFIER_MISMATCH`, `E_LOCKED` (superseded
- * by a lock meanwhile)…
+ * `E_PASSPHRASE_INCORRECT`, `E_VERIFIER_MISMATCH`, `E_LOCK_WATCH` (OS lock
+ * events not watched yet: Windows, just after sign-in), `E_LOCKED`
+ * (superseded by a lock meanwhile)…
  */
 export const vaultUnlockPassphrase = (vault: VaultRef, passphrase: string) =>
   invoke<void>("vault_unlock_passphrase", { vault, passphrase });

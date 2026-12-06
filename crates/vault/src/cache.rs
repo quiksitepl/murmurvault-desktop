@@ -17,6 +17,8 @@ use murmurvault_client::types::{
     ApiSecret, ApiTeamVault, ApiVault, SecretPayload, VaultKind, VaultRef, VaultState, VaultSync,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::keyring::Keyring;
 use serde::{de::DeserializeOwned, Serialize};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -67,6 +69,16 @@ pub struct Cache {
     /// includes: readers that publish derived data (the keyring's
     /// decrypted lists) keep only the newest.
     revision: std::sync::atomic::AtomicU64,
+    /// Resident keys to bring up to date in the same critical section as
+    /// each commit (see [`Cache::attach_keyring`]).
+    keyring: std::sync::OnceLock<std::sync::Arc<Keyring>>,
+}
+
+/// Which unlocked vaults a commit may affect.
+#[derive(Clone, Copy)]
+enum Touched {
+    All,
+    Vault(VaultRef),
 }
 
 /// One vault's state and rows as of one cache revision, read together.
@@ -249,6 +261,7 @@ impl Cache {
                     conn: Mutex::new(conn),
                     purge_pending: std::sync::atomic::AtomicBool::new(false),
                     revision: std::sync::atomic::AtomicU64::new(0),
+                    keyring: std::sync::OnceLock::new(),
                 };
                 cache.clear()?;
                 cache.lock()?.execute(
@@ -262,6 +275,7 @@ impl Cache {
             conn: Mutex::new(conn),
             purge_pending: std::sync::atomic::AtomicBool::new(false),
             revision: std::sync::atomic::AtomicU64::new(0),
+            keyring: std::sync::OnceLock::new(),
         })
     }
 
@@ -278,12 +292,64 @@ impl Cache {
         Ok(conn)
     }
 
+    /// Keep `keyring` in step with the cache: after every commit, while
+    /// still holding the connection, each affected unlocked vault is
+    /// refreshed (or locked: removed, key changed, access narrowed). A read
+    /// of the keyring therefore never sees rows older than a commit that
+    /// finished; the keyring's events go out after the connection is
+    /// released. Unlocks install their key under the same lock
+    /// ([`Cache::with_snapshot`]).
+    pub fn attach_keyring(&self, keyring: std::sync::Arc<Keyring>) {
+        let _ = self.keyring.set(keyring);
+    }
+
+    /// After a commit: bring the keyring up to date under the connection
+    /// lock (`conn`), then release it and announce what changed.
+    fn publish(&self, conn: std::sync::MutexGuard<'_, Connection>, touched: Touched, narrowed: &[VaultRef]) {
+        let Some(keyring) = self.keyring.get() else { return };
+        let mut changes = Vec::new();
+        for r in narrowed {
+            changes.extend(keyring.invalidate_quiet(*r));
+        }
+        let refs = match touched {
+            Touched::All => {
+                let (refs, idle) = keyring.unlocked_quiet();
+                changes.extend(idle);
+                refs
+            }
+            Touched::Vault(r) => vec![r],
+        };
+        let revision = self.revision.load(std::sync::atomic::Ordering::Acquire);
+        for r in refs {
+            // An unreadable snapshot locks the vault rather than leave an
+            // index the cache can no longer vouch for.
+            let snap = Self::read_snapshot(&conn, r, revision).ok().flatten();
+            changes.extend(keyring.refresh_quiet(r, snap.as_ref()));
+        }
+        drop(conn);
+        keyring.emit(changes);
+    }
+
+    /// Run `f` on the vault's snapshot while holding the connection, so no
+    /// commit (and its keyring refresh) lands while `f` installs a key
+    /// built from it. Keep `f` short; announce keyring changes after.
+    pub fn with_snapshot<T>(&self, r: VaultRef, f: impl FnOnce(Option<Snapshot>) -> T) -> Result<T> {
+        let conn = self.lock()?;
+        let revision = self.revision.load(std::sync::atomic::Ordering::Acquire);
+        let snap = Self::read_snapshot(&conn, r, revision)?;
+        Ok(f(snap))
+    }
+
     /// The vault's unlock state and its rows (newest first), read under one
     /// lock with the revision they belong to. `None` when not held.
     pub fn snapshot(&self, r: VaultRef) -> Result<Option<Snapshot>> {
-        let (vaults, secrets) = tables(r.kind);
         let conn = self.lock()?;
         let revision = self.revision.load(std::sync::atomic::Ordering::Acquire);
+        Self::read_snapshot(&conn, r, revision)
+    }
+
+    fn read_snapshot(conn: &Connection, r: VaultRef, revision: u64) -> Result<Option<Snapshot>> {
+        let (vaults, secrets) = tables(r.kind);
         let json: Option<String> = conn
             .query_row(
                 &format!("SELECT resource FROM {vaults} WHERE id = ?1"),
@@ -424,8 +490,9 @@ impl Cache {
         kind: VaultKind,
         items: &[(u64, i64, T)],
         skip: &HashSet<VaultRef>,
-    ) -> Result<(Vec<VaultRef>, Vec<VaultRef>)> {
+    ) -> Result<(Vec<VaultRef>, Vec<VaultRef>, Vec<VaultRef>)> {
         let (vaults, secrets) = tables(kind);
+        let mut narrowed = Vec::new();
         let skipped = |id: &u64| skip.contains(&VaultRef { kind, id: *id });
         let keep: HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
         let existing: std::collections::HashMap<u64, (i64, String)> = {
@@ -452,6 +519,7 @@ impl Cache {
                 let json = serde_json::to_string(resource).map_err(|_| CacheError::Corrupt)?;
                 if existing.get(id).is_some_and(|(_, old)| team_narrowed(old, &json)) {
                     Self::invalidate(tx, *id)?;
+                    narrowed.push(VaultRef { kind, id: *id });
                 }
             }
         }
@@ -468,6 +536,7 @@ impl Cache {
                 if let Some((_, old)) = existing.get(id) {
                     if team_narrowed(old, &json) {
                         Self::invalidate(tx, *id)?;
+                        narrowed.push(VaultRef { kind, id: *id });
                     }
                 }
             }
@@ -482,7 +551,7 @@ impl Cache {
         }
         let removed: Vec<VaultRef> = removed.into_iter().map(|id| VaultRef { kind, id }).collect();
         written.extend(removed.iter().copied());
-        Ok((removed, written))
+        Ok((removed, written, narrowed))
     }
 
     /// Write both lists and the team flag in one transaction: either the
@@ -513,12 +582,12 @@ impl Cache {
         }
         // `None`: the private list didn't arrive; leave private vaults as
         // they are and still apply the team answer.
-        let (mut removed, mut written) = match private {
+        let (mut removed, mut written, mut narrowed) = match private {
             Some(private) => {
                 let items: Vec<_> = private.iter().map(|v| (v.id, v.position, v)).collect();
                 Self::replace(&tx, VaultKind::Private, &items, skip)?
             }
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
         let available = match team {
             TeamList::Rows(rows) => {
@@ -533,9 +602,10 @@ impl Cache {
             )),
             TeamList::Keep => None,
         };
-        if let Some(((team_removed, team_written), available)) = available {
+        if let Some(((team_removed, team_written, team_narrowed), available)) = available {
             removed.extend(team_removed);
             written.extend(team_written);
+            narrowed.extend(team_narrowed);
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('team_available', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -544,6 +614,7 @@ impl Cache {
         }
         tx.commit()?;
         self.purge(&conn, true);
+        self.publish(conn, Touched::All, &narrowed);
         Ok(ListWrite { removed, written })
     }
 
@@ -552,7 +623,7 @@ impl Cache {
     pub fn drop_team(&self) -> Result<Vec<VaultRef>> {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
-        let (removed, _) = Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new())?;
+        let (removed, _, _) = Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new())?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('team_available', '0')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -560,6 +631,7 @@ impl Cache {
         )?;
         tx.commit()?;
         self.purge(&conn, !removed.is_empty());
+        self.publish(conn, Touched::All, &[]);
         Ok(removed)
     }
 
@@ -569,8 +641,9 @@ impl Cache {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
-        let (removed, _) = Self::replace(&tx, VaultKind::Private, &items, skip)?;
+        let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Private, &items, skip)?;
         tx.commit()?;
+        self.publish(conn, Touched::All, &narrowed);
         Ok(removed)
     }
 
@@ -579,8 +652,9 @@ impl Cache {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
-        let (removed, _) = Self::replace(&tx, VaultKind::Team, &items, skip)?;
+        let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Team, &items, skip)?;
         tx.commit()?;
+        self.publish(conn, Touched::All, &narrowed);
         Ok(removed)
     }
 
@@ -593,6 +667,7 @@ impl Cache {
         let n = tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [r.id as i64])?;
         tx.commit()?;
         self.purge(&conn, true);
+        self.publish(conn, Touched::Vault(r), &[]);
         Ok(n > 0)
     }
 
@@ -672,6 +747,7 @@ impl Cache {
         )?;
         tx.commit()?;
         self.purge(&conn, deleted);
+        self.publish(conn, Touched::Vault(r), &[]);
         Ok(true)
     }
 
@@ -747,8 +823,9 @@ impl Cache {
         // Fold the WAL back so deleted pages don't linger in the -wal file.
         // A busy checkpoint (a reader holding an old snapshot) leaves them
         // there, so the wipe counts as failed and is retried.
-        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        if busy != 0 {
+        let busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0));
+        self.publish(conn, Touched::All, &[]);
+        if busy? != 0 {
             return Err(CacheError::Query);
         }
         Ok(())
@@ -778,6 +855,7 @@ impl Cache {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use murmurvault_core::keys::Key32;
     use serde_json::json;
 
     use super::*;
@@ -1103,6 +1181,72 @@ pub(crate) mod tests {
         assert_eq!(second.rows.iter().map(|s| s.id).collect::<Vec<_>>(), vec![10]);
         c.remove_vault(r).unwrap();
         assert!(c.snapshot(r).unwrap().is_none());
+    }
+
+    #[test]
+    fn commits_reach_the_keyring_before_they_return() {
+        use crate::keyring::tests::{fixture, row};
+        use crate::locked::LockedKey;
+
+        let c = Cache::open_in_memory().unwrap();
+        let k = std::sync::Arc::new(Keyring::new());
+        c.attach_keyring(k.clone());
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        let mut v = vault(1, 0);
+        v.state = state;
+        c.write_vaults(std::slice::from_ref(&v), &HashSet::new()).unwrap();
+        let key = LockedKey::new(Key32::from_bytes(*mk.expose()));
+        let changes = c
+            .with_snapshot(r, |s| {
+                let s = s.unwrap();
+                k.adopt_quiet(k.begin(r), &s.state, key, &s.rows, s.revision)
+            })
+            .unwrap()
+            .unwrap();
+        k.emit(changes);
+        let items = || k.with_index(r, |i| i.items.len()).unwrap();
+        assert_eq!(items(), 0);
+        let entry = row(&mk, 10, "soft", json!({"name": "Bank", "type": "login", "fields": {}}));
+        c.apply_sync(&sync(v.clone(), vec![entry], vec![10], Some("c1")), 1)
+            .unwrap();
+        assert_eq!(items(), 1, "visible as soon as the commit returns");
+        c.apply_sync(&sync(v.clone(), vec![], vec![], Some("c2")), 2).unwrap();
+        assert_eq!(items(), 0, "a deleted entry is gone as soon as the commit returns");
+        c.remove_vault(r).unwrap();
+        assert!(!k.is_unlocked(r), "a removed vault locks with the commit");
+    }
+
+    #[test]
+    fn narrowed_team_access_locks_even_when_the_resource_is_kept() {
+        use crate::keyring::tests::{fixture, team_details};
+        use crate::locked::LockedKey;
+
+        let c = Cache::open_in_memory().unwrap();
+        let k = std::sync::Arc::new(Keyring::new());
+        c.attach_keyring(k.clone());
+        let r = VaultRef::team(4);
+        let (mut state, mk, _) = fixture(r);
+        state.team = Some(team_details("edit"));
+        let mut tv = team_vault(4);
+        tv.state = state;
+        c.write_team_vaults(std::slice::from_ref(&tv), &HashSet::new()).unwrap();
+        let s = c.snapshot(r).unwrap().unwrap();
+        let copy = Key32::from_bytes(*mk.expose());
+        k.adopt(k.begin(r), &s.state, LockedKey::new(mk), &s.rows, s.revision)
+            .unwrap();
+        let pending = k.begin(r);
+        // A newer sync already wrote this vault (skipped by the list), but the
+        // list narrows its scope: the rows go, and so does the key.
+        let mut narrowed = tv.clone();
+        narrowed.scope = "selected".into();
+        c.write_team_vaults(&[narrowed], &HashSet::from([r])).unwrap();
+        assert!(!k.is_unlocked(r));
+        assert_eq!(
+            k.adopt(pending, &tv.state, LockedKey::new(copy), &[], 99).unwrap_err(),
+            crate::UnlockError::Superseded,
+            "an unlock in flight is superseded"
+        );
     }
 
     #[test]

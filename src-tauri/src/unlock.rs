@@ -10,9 +10,8 @@ use murmurvault_client::types::{VaultRef, VaultState};
 use murmurvault_core::record::SecretString;
 use murmurvault_vault::cache::Snapshot;
 use murmurvault_vault::index::Tier;
-use murmurvault_vault::keyring::{self, KeyringChange};
-use murmurvault_vault::sync::Change;
-use murmurvault_vault::{Cache, Keyring, LockReason, UnlockError};
+use murmurvault_vault::keyring::{self, Changes, KeyringChange};
+use murmurvault_vault::{Keyring, LockReason, UnlockError};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
@@ -48,27 +47,6 @@ pub fn forward_events<R: Runtime>(app: &AppHandle<R>, keyring: &Keyring) {
     keyring.set_on_change(move |change: KeyringChange| {
         let _ = handle.emit(KEYRING_EVENT, change);
     });
-}
-
-/// After the cache changed (before the UI hears of it): bring every
-/// affected unlocked vault up to the cache's current snapshot (see
-/// [`Keyring::refresh`]: a changed key or membership locks it, otherwise
-/// its idle setting and decrypted list follow). Snapshots carry the cache
-/// revision, so of two racing refreshes the newer one wins.
-pub fn after_cache_change(keyring: &Keyring, cache: &Cache, change: Change) {
-    let refs = match change {
-        Change::Lists => keyring.unlocked(),
-        Change::Vault { vault } => vec![vault],
-    };
-    for r in refs {
-        if !keyring.is_unlocked(r) {
-            continue;
-        }
-        // A vault no longer held was locked by the removal hook.
-        if let Ok(Some(snap)) = cache.snapshot(r) {
-            keyring.refresh(r, &snap);
-        }
-    }
 }
 
 /// Idle locks and the periodic sync of unlocked vaults.
@@ -142,7 +120,8 @@ fn snapshot_for(vaults: &Vaults, generation: u64, owner: &str, r: VaultRef) -> R
 }
 
 enum Install {
-    Done,
+    /// Installed; these keyring changes are announced once every lock is let go.
+    Done(Changes),
     /// The unlock terms changed while deriving: derive again with these.
     Again(Box<Snapshot>),
 }
@@ -152,16 +131,31 @@ enum Install {
 /// locked page; the passphrase is wiped when dropped.
 ///
 /// Order matters: the ticket is taken before anything is read, so a lock,
-/// sign-out or removal during the unlock supersedes it; the key is then
-/// installed under the same signed-in session it was derived for, against
-/// the cache's state and rows as they are at that moment. The vault then
-/// syncs in the background.
+/// sign-out or removal during the unlock supersedes it. The key is then
+/// installed under the same signed-in session it was derived for and under
+/// the cache lock, against the state and rows as they are at that moment:
+/// no commit (whose keyring refresh would miss a vault not yet unlocked)
+/// can land in between. If the unlock terms changed while deriving (a
+/// passphrase change synced meanwhile), the passphrase is tried again on
+/// the fresh terms, whether or not the first derive succeeded. The vault
+/// then syncs in the background.
+///
+/// `E_LOCK_WATCH` while the OS lock triggers aren't registered (Windows,
+/// moments after sign-in): a key mustn't be resident that a screen lock
+/// couldn't remove.
 #[tauri::command]
 pub async fn vault_unlock_passphrase(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
     passphrase: SecretString,
 ) -> Result<(), CommandError> {
+    if !crate::lock_triggers::ready() {
+        return Err(CommandError {
+            code: "E_LOCK_WATCH",
+            status: 0,
+            message: None,
+        });
+    }
     let keyring: Arc<Keyring> = vaults.keyring.clone();
     let ticket = keyring.begin(vault);
     let (generation, bearer) = vaults.session.credential().ok_or_else(locked)?;
@@ -172,11 +166,11 @@ pub async fn vault_unlock_passphrase(
     // A change mid-derive costs one more derive; give up after a few.
     for _ in 0..3 {
         let (state, pw) = (snap.state.clone(), passphrase.clone());
-        let key = tauri::async_runtime::spawn_blocking(move || {
+        let derived = tauri::async_runtime::spawn_blocking(move || {
             keyring::derive_with_passphrase(&state, pw.expose().as_bytes())
         })
         .await
-        .map_err(|_| UnlockError::Crypto)??;
+        .map_err(|_| UnlockError::Crypto)?;
         let installed = vaults
             .session
             .with_generation(generation, || -> Result<Install, CommandError> {
@@ -184,19 +178,23 @@ pub async fn vault_unlock_passphrase(
                 if cache.owner().ok().flatten().as_deref() != Some(owner.as_str()) {
                     return Err(locked());
                 }
-                let fresh = cache.snapshot(vault).ok().flatten().ok_or_else(locked)?;
-                if passphrase_terms(&fresh.state) != passphrase_terms(&snap.state) {
-                    return Ok(Install::Again(Box::new(fresh)));
-                }
-                keyring.adopt(ticket, &fresh.state, key, &fresh.rows, fresh.revision)?;
-                Ok(Install::Done)
+                cache
+                    .with_snapshot(vault, |fresh| {
+                        let fresh = fresh.ok_or_else(locked)?;
+                        if passphrase_terms(&fresh.state) != passphrase_terms(&snap.state) {
+                            return Ok(Install::Again(Box::new(fresh)));
+                        }
+                        let changes =
+                            keyring.adopt_quiet(ticket, &fresh.state, derived?, &fresh.rows, fresh.revision)?;
+                        Ok(Install::Done(changes))
+                    })
+                    .map_err(|_| locked())?
             })
             .unwrap_or_else(|| Err(locked()))?;
         match installed {
             Install::Again(fresh) => snap = *fresh,
-            Install::Done => {
-                // Anything committed since the install's snapshot.
-                after_cache_change(&keyring, vaults.syncer.cache(), Change::Vault { vault });
+            Install::Done(changes) => {
+                keyring.emit(changes);
                 let syncer = vaults.syncer.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = syncer.sync(vault).await;

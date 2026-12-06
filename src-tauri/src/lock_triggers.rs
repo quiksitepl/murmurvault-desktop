@@ -8,8 +8,9 @@
 //!   and suspend (`PBT_APMSUSPEND`). Session notifications can't be
 //!   registered before the Terminal Services service is up (an app started
 //!   at sign-in may get there first): a failed registration is retried
-//!   every 5 s, then every minute, for as long as the app runs; the idle
-//!   timers still lock vaults meanwhile.
+//!   every 5 s, then every minute, for as long as the app runs. Until it
+//!   succeeds no vault unlocks ([`ready`]): a key mustn't be resident that
+//!   a screen lock couldn't remove.
 
 use murmurvault_vault::LockReason;
 use tauri::{AppHandle, Runtime};
@@ -18,6 +19,13 @@ use tauri::{AppHandle, Runtime};
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     imp::watch(Box::new(move |reason| crate::unlock::lock_all(&app, reason)));
+}
+
+/// Whether screen-lock and session events are being watched, so an unlock
+/// may proceed. macOS observers register synchronously; Windows waits for
+/// its session notification registration.
+pub fn ready() -> bool {
+    imp::ready()
 }
 
 type OnLock = Box<dyn Fn(LockReason) + Send + Sync + 'static>;
@@ -44,6 +52,10 @@ mod imp {
         std::mem::forget(token);
     }
 
+    pub fn ready() -> bool {
+        true
+    }
+
     pub fn watch(on_lock: OnLock) {
         let on_lock = Arc::new(on_lock);
         let distributed = NSDistributedNotificationCenter::defaultCenter();
@@ -68,7 +80,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::OnceLock;
 
     use murmurvault_vault::LockReason;
@@ -78,10 +90,10 @@ mod imp {
     use windows::Win32::System::Power::RegisterSuspendResumeNotification;
     use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, RegisterClassW, SetTimer,
-        TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMSUSPEND, WINDOW_EX_STYLE, WM_POWERBROADCAST,
-        WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT,
-        WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW, RegisterClassW,
+        SetTimer, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMSUSPEND, WINDOW_EX_STYLE,
+        WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT,
+        WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
     };
 
     use super::OnLock;
@@ -93,6 +105,12 @@ mod imp {
     /// Fast retries (5 s apart) before slowing to one a minute.
     const FAST_RETRIES: u32 = 24;
     static FAILURES: AtomicU32 = AtomicU32::new(0);
+    /// Session notifications registered: unlocks may proceed.
+    static READY: AtomicBool = AtomicBool::new(false);
+
+    pub fn ready() -> bool {
+        READY.load(Ordering::Acquire)
+    }
 
     fn note(event: &str, failures: u32) {
         #[cfg(feature = "probe")]
@@ -113,6 +131,7 @@ mod imp {
         // SAFETY: per the function contract.
         let ok = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
         if ok {
+            READY.store(true, Ordering::Release);
             let failures = FAILURES.swap(0, Ordering::AcqRel);
             if failures > 0 {
                 // SAFETY: our window, our timer id.
@@ -127,7 +146,30 @@ mod imp {
             note("registration_failed", failures);
         }
         // SAFETY: our window; WM_TIMER comes back to `wndproc`.
-        unsafe { SetTimer(Some(hwnd), RETRY_TIMER, every, None) };
+        if unsafe { SetTimer(Some(hwnd), RETRY_TIMER, every, None) } == 0 {
+            // No timer (out of timers): a one-shot thread posts the same
+            // message instead.
+            note("timer_failed", failures);
+            let target = hwnd.0 as isize;
+            let spawned = std::thread::Builder::new()
+                .name("lock-triggers-retry".into())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(every)));
+                    // SAFETY: posting to our window; it lives as long as the
+                    // process. A failed post leaves unlocks refused.
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(HWND(target as *mut core::ffi::c_void)),
+                            WM_TIMER,
+                            WPARAM(RETRY_TIMER),
+                            LPARAM(0),
+                        )
+                    };
+                });
+            if spawned.is_err() {
+                note("retry_failed", failures);
+            }
+        }
     }
 
     fn fire(reason: LockReason) {
@@ -212,5 +254,11 @@ mod imp {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
+    /// No lock triggers on this platform (not a release target); idle
+    /// timers only.
+    pub fn ready() -> bool {
+        true
+    }
+
     pub fn watch(_: super::OnLock) {}
 }

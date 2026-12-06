@@ -122,6 +122,28 @@ describe("UnlockCard", () => {
     expect(w.find("[data-test=unlock-items]").exists()).toBe(false);
   });
 
+  it("drops a synced vault's hits and asks again", async () => {
+    backend();
+    const w = mount(UnlockCard);
+    await flushPromises();
+    await w.get("[data-test=unlock-select]").trigger("click");
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("form").trigger("submit");
+    await flushPromises();
+    await w.get("[data-test=unlock-search]").setValue("git");
+    await flushPromises();
+    expect(w.get("[data-test=unlock-hits]").text()).toContain("GitHub");
+    // Deleted on the web; the sync dropped it.
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_search" ? new Promise(() => {}) : before(cmd, args),
+    );
+    listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
+    await w.vm.$nextTick();
+    expect(w.find("[data-test=unlock-hits]").text()).not.toContain("GitHub");
+  });
+
   it("shows why a vault locked", async () => {
     backend();
     const w = mount(UnlockCard);

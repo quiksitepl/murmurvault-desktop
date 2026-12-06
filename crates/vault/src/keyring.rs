@@ -176,7 +176,19 @@ impl Inner {
     }
 }
 
-type Hook = Box<dyn Fn(KeyringChange) + Send + Sync>;
+type Hook = std::sync::Arc<dyn Fn(KeyringChange) + Send + Sync>;
+
+/// Changes to announce once every lock is released ([`Keyring::emit`]).
+pub type Changes = Vec<KeyringChange>;
+
+fn idle_locks(refs: Vec<VaultRef>) -> Changes {
+    refs.into_iter()
+        .map(|vault| KeyringChange::Locked {
+            vault,
+            reason: LockReason::Idle,
+        })
+        .collect()
+}
 
 #[derive(Default)]
 pub struct Keyring {
@@ -194,10 +206,11 @@ impl Keyring {
         Self::default()
     }
 
-    /// Called after every lock and unlock, never with the keyring lock held.
+    /// Called after every lock and unlock, never with the keyring lock held
+    /// (nor, for changes coming from the cache, the cache's).
     pub fn set_on_change(&self, f: impl Fn(KeyringChange) + Send + Sync + 'static) {
         if let Ok(mut slot) = self.on_change.lock() {
-            *slot = Some(Box::new(f));
+            *slot = Some(std::sync::Arc::new(f));
         }
     }
 
@@ -205,31 +218,28 @@ impl Keyring {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Run `f` on the keyring with every expired vault locked first; the
-    /// idle locks are announced after the keyring lock is released.
+    /// Run `f` on the keyring with every expired vault locked first. Returns
+    /// the idle locks for the caller to announce once its locks are released.
+    fn live_quiet<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> (T, Changes) {
+        let mut inner = self.lock_inner();
+        let expired = inner.sweep(Instant::now(), SystemTime::now());
+        (f(&mut inner), idle_locks(expired))
+    }
+
+    /// [`Self::live_quiet`], announcing the idle locks itself.
     fn live<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
-        let (out, expired) = {
-            let mut inner = self.lock_inner();
-            let expired = inner.sweep(Instant::now(), SystemTime::now());
-            (f(&mut inner), expired)
-        };
-        self.emit_idle(&expired);
+        let (out, changes) = self.live_quiet(f);
+        self.emit(changes);
         out
     }
 
-    fn emit_idle(&self, refs: &[VaultRef]) {
-        self.emit(refs.iter().map(|&vault| KeyringChange::Locked {
-            vault,
-            reason: LockReason::Idle,
-        }));
-    }
-
-    fn emit(&self, changes: impl IntoIterator<Item = KeyringChange>) {
-        if let Ok(cb) = self.on_change.lock() {
-            if let Some(cb) = cb.as_ref() {
-                for change in changes {
-                    cb(change);
-                }
+    /// Announce changes. The hook is cloned out first, so it may call back
+    /// into the keyring.
+    pub fn emit(&self, changes: impl IntoIterator<Item = KeyringChange>) {
+        let cb = self.on_change.lock().ok().and_then(|cb| cb.clone());
+        if let Some(cb) = cb {
+            for change in changes {
+                cb(change);
             }
         }
     }
@@ -255,6 +265,21 @@ impl Keyring {
         rows: &[ApiSecret],
         revision: u64,
     ) -> Result<(), UnlockError> {
+        let changes = self.adopt_quiet(ticket, state, key, rows, revision)?;
+        self.emit(changes);
+        Ok(())
+    }
+
+    /// [`Self::adopt`] for a caller holding the cache lock: the changes are
+    /// announced by the caller once it lets go.
+    pub fn adopt_quiet(
+        &self,
+        ticket: Ticket,
+        state: &VaultState,
+        key: LockedKey,
+        rows: &[ApiSecret],
+        revision: u64,
+    ) -> Result<Changes, UnlockError> {
         let r = ticket.vault;
         if state.id != r.id || state_kind(state) != r.kind {
             return Err(UnlockError::BadState);
@@ -262,7 +287,7 @@ impl Keyring {
         usable(state)?;
         private::check_verifier(key.key(), &state.verifier).map_err(|_| UnlockError::VerifierMismatch)?;
         let index = build_index(key.key(), r, state, rows);
-        self.live(|inner| {
+        let (adopted, mut changes) = self.live_quiet(|inner| {
             if inner.epoch(r) != ticket.epoch {
                 return Err(UnlockError::Superseded);
             }
@@ -279,9 +304,14 @@ impl Keyring {
                 },
             );
             Ok(())
-        })?;
-        self.emit([KeyringChange::Unlocked { vault: r }]);
-        Ok(())
+        });
+        if let Err(e) = adopted {
+            // Expired vaults were still locked: announce them.
+            self.emit(changes);
+            return Err(e);
+        }
+        changes.push(KeyringChange::Unlocked { vault: r });
+        Ok(changes)
     }
 
     pub fn is_unlocked(&self, r: VaultRef) -> bool {
@@ -289,9 +319,16 @@ impl Keyring {
     }
 
     pub fn unlocked(&self) -> Vec<VaultRef> {
-        let mut refs: Vec<VaultRef> = self.live(|inner| inner.vaults.keys().copied().collect());
-        refs.sort();
+        let (refs, changes) = self.unlocked_quiet();
+        self.emit(changes);
         refs
+    }
+
+    /// [`Self::unlocked`] for a caller holding the cache lock.
+    pub fn unlocked_quiet(&self) -> (Vec<VaultRef>, Changes) {
+        let (mut refs, changes) = self.live_quiet(|inner| inner.vaults.keys().copied().collect::<Vec<_>>());
+        refs.sort();
+        (refs, changes)
     }
 
     /// Borrow the vault's key for one operation. The key is never copied
@@ -302,15 +339,31 @@ impl Keyring {
     }
 
     /// The cache changed (sync, list refresh): bring the resident vault up
-    /// to `snap`, unless it already holds that revision or a newer one.
-    /// Locks it (`KeyChanged`) when the key no longer opens the fresh
-    /// verifier or the team membership changed; otherwise picks up the idle
-    /// setting and rebuilds the decrypted list. Runs under the keyring
-    /// lock, so the index lands only in the slot it was built for. Returns
-    /// true when it locked.
-    pub fn refresh(&self, r: VaultRef, snap: &Snapshot) -> bool {
-        let locked = self.live(|inner| {
+    /// to `snap` (`None`: the vault is gone), unless it already holds that
+    /// revision or a newer one. Locks it (`KeyChanged`) when the key no
+    /// longer opens the fresh verifier or the team membership changed;
+    /// otherwise picks up the idle setting and rebuilds the decrypted list.
+    /// Runs under the keyring lock, so the index lands only in the slot it
+    /// was built for. Returns true when it locked.
+    pub fn refresh(&self, r: VaultRef, snap: Option<&Snapshot>) -> bool {
+        let changes = self.refresh_quiet(r, snap);
+        let locked = changes.iter().any(
+            |c| matches!(c, KeyringChange::Locked { vault, reason } if *vault == r && *reason != LockReason::Idle),
+        );
+        self.emit(changes);
+        locked
+    }
+
+    /// [`Self::refresh`] for the cache, which calls it under its own lock
+    /// right after a commit, so no read sees the committed rows before the
+    /// keyring does.
+    pub fn refresh_quiet(&self, r: VaultRef, snap: Option<&Snapshot>) -> Changes {
+        let (locked, mut changes) = self.live_quiet(|inner| {
             let res = inner.vaults.get_mut(&r)?;
+            let Some(snap) = snap else {
+                inner.evict(r);
+                return Some(LockReason::Removed);
+            };
             if snap.revision <= res.revision {
                 return None;
             }
@@ -326,9 +379,22 @@ impl Keyring {
             None
         });
         if let Some(reason) = locked {
-            self.emit([KeyringChange::Locked { vault: r, reason }]);
+            changes.push(KeyringChange::Locked { vault: r, reason });
         }
-        locked.is_some()
+        changes
+    }
+
+    /// The vault's access narrowed (the cache dropped its rows): lock it and
+    /// supersede any unlock of it in flight. For the cache, under its lock.
+    pub fn invalidate_quiet(&self, r: VaultRef) -> Changes {
+        let (was, mut changes) = self.live_quiet(|inner| inner.evict(r));
+        if was {
+            changes.push(KeyringChange::Locked {
+                vault: r,
+                reason: LockReason::KeyChanged,
+            });
+        }
+        changes
     }
 
     /// Read the vault's index. `None` when locked or not built yet.
@@ -413,7 +479,7 @@ impl Keyring {
 
     fn lock_idle_at(&self, mono: Instant, wall: SystemTime) -> Vec<VaultRef> {
         let refs = self.lock_inner().sweep(mono, wall);
-        self.emit_idle(&refs);
+        self.emit(idle_locks(refs.clone()));
         refs
     }
 }
@@ -505,7 +571,7 @@ pub fn derive_with_prf(state: &VaultState, credential_id: &str, prf_output: &[u8
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use murmurvault_client::types::{KdfDto, KdfParamsDto, PasskeyWrapper};
@@ -516,7 +582,7 @@ mod tests {
 
     /// A vault whose MK is wrapped under passphrase "correct horse" with
     /// the cheapest params the KDF accepts, and under a fake PRF output.
-    fn fixture(r: VaultRef) -> (VaultState, Key32, Vec<u8>) {
+    pub(crate) fn fixture(r: VaultRef) -> (VaultState, Key32, Vec<u8>) {
         let mk = Key32::generate(&mut OsRng);
         let params = KdfParams {
             algo: "argon2id".into(),
@@ -681,7 +747,7 @@ mod tests {
         }
     }
 
-    fn team_details(permission: &str) -> murmurvault_client::types::TeamDetails {
+    pub(crate) fn team_details(permission: &str) -> murmurvault_client::types::TeamDetails {
         serde_json::from_value(serde_json::json!({
             "keyVersion": 1, "rekeyRequired": false, "ownerName": "O",
             "member": {"id": 1, "role": "member", "scope": "vault", "permission": permission, "status": "active",
@@ -698,13 +764,30 @@ mod tests {
         let r = VaultRef::private(1);
         let (state, mk, _) = fixture(r);
         k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
-        assert!(!k.refresh(r, &snap(&state, &[], 2)));
+        assert!(!k.refresh(r, Some(&snap(&state, &[], 2))));
         let (other, _, _) = fixture(r);
         // A stale snapshot (older than what the slot holds) changes nothing.
-        assert!(!k.refresh(r, &snap(&other, &[], 2)));
+        assert!(!k.refresh(r, Some(&snap(&other, &[], 2))));
         assert!(k.is_unlocked(r));
-        assert!(k.refresh(r, &snap(&other, &[], 3)));
+        assert!(k.refresh(r, Some(&snap(&other, &[], 3))));
         assert!(!k.is_unlocked(r));
+    }
+
+    #[test]
+    fn the_hook_may_call_back_into_the_keyring() {
+        let k = Arc::new(Keyring::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (hook_k, log) = (k.clone(), seen.clone());
+        k.set_on_change(move |c| {
+            if let KeyringChange::Locked { vault, .. } = c {
+                log.lock().unwrap().push(hook_k.is_unlocked(vault));
+            }
+        });
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
+        k.lock(r, LockReason::Manual);
+        assert_eq!(*seen.lock().unwrap(), vec![false]);
     }
 
     #[test]
@@ -714,9 +797,9 @@ mod tests {
         let (mut state, mk, _) = fixture(r);
         state.team = Some(team_details("edit"));
         k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
-        assert!(!k.refresh(r, &snap(&state, &[], 2)), "same terms");
+        assert!(!k.refresh(r, Some(&snap(&state, &[], 2))), "same terms");
         state.team = Some(team_details("view"));
-        assert!(k.refresh(r, &snap(&state, &[], 3)), "narrowed permission");
+        assert!(k.refresh(r, Some(&snap(&state, &[], 3))), "narrowed permission");
         assert!(!k.is_unlocked(r));
     }
 
@@ -768,7 +851,7 @@ mod tests {
         );
     }
 
-    fn row(mk: &Key32, id: u64, tier: &str, json: serde_json::Value) -> ApiSecret {
+    pub(crate) fn row(mk: &Key32, id: u64, tier: &str, json: serde_json::Value) -> ApiSecret {
         let uid = format!("uid{id}");
         let bytes = serde_json::to_vec(&json).unwrap();
         let payload = if tier == "soft" {
@@ -817,19 +900,19 @@ mod tests {
             ),
         ];
         let counts = |k: &Keyring| k.with_index(r, |i| (i.items.len(), i.skipped));
-        assert!(!k.refresh(r, &snap(&state, &rows, 1)), "locked: nothing to build");
+        assert!(!k.refresh(r, Some(&snap(&state, &rows, 1))), "locked: nothing to build");
         k.adopt(k.begin(r), &state, LockedKey::new(copy(&mk)), &rows, 5)
             .unwrap();
         assert_eq!(counts(&k), Some((2, 2)), "built on unlock");
-        k.refresh(r, &snap(&state, &rows[..1], 4));
+        k.refresh(r, Some(&snap(&state, &rows[..1], 4)));
         assert_eq!(
             counts(&k),
             Some((2, 2)),
             "an older revision never replaces a newer list"
         );
-        k.refresh(r, &snap(&state, &rows[..1], 6));
+        k.refresh(r, Some(&snap(&state, &rows[..1], 6)));
         assert_eq!(counts(&k), Some((1, 0)));
-        k.refresh(r, &snap(&state, &rows, 7));
+        k.refresh(r, Some(&snap(&state, &rows, 7)));
         assert_eq!(counts(&k), Some((2, 2)));
         let hits = k.search("lodz", 10);
         assert_eq!(hits.len(), 1);

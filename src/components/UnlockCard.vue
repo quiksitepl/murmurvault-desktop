@@ -29,6 +29,10 @@ const error = ref<string | null>(null);
 const lastLock = ref<LockReason | null>(null);
 const busy = ref(false);
 const unlisteners: Array<() => void> = [];
+// Only the answer to the latest request is shown: one asked before a lock
+// or a sync never lands after it.
+let reloads = 0;
+let searches = 0;
 
 const show = (e: unknown) => {
   error.value = isCommandError(e) ? e.code : String(e);
@@ -36,13 +40,18 @@ const show = (e: unknown) => {
 const isUnlocked = (r: VaultRef) => unlocked.value.some((u) => sameVault(u, r));
 
 const reload = async () => {
+  const mine = ++reloads;
   try {
     const lists = await vaultsList();
+    const open = await vaultsUnlocked();
+    const r = selected.value;
+    const list = r && open.some((u) => sameVault(u, r)) ? (await vaultItems(r)).items : [];
+    if (mine !== reloads) return;
     vaults.value = [...lists.vaults, ...(lists.teamAvailable ? lists.teamVaults : [])];
-    unlocked.value = await vaultsUnlocked();
-    items.value = selected.value && isUnlocked(selected.value) ? (await vaultItems(selected.value)).items : [];
+    unlocked.value = open;
+    items.value = list;
   } catch (e) {
-    show(e);
+    if (mine === reloads) show(e);
   }
 };
 
@@ -74,18 +83,36 @@ const lock = async () => {
 };
 
 const search = async () => {
-  hits.value = query.value.trim() ? await vaultSearch(query.value).catch(() => []) : [];
+  const mine = ++searches;
+  const found = query.value.trim() ? await vaultSearch(query.value).catch(() => []) : [];
+  if (mine === searches) hits.value = found;
+};
+
+/** What was decrypted from `r` leaves the screen now; fresh answers follow. */
+const drop = (r: VaultRef) => {
+  hits.value = hits.value.filter((h) => !sameVault(h.vault, r));
+  if (selected.value && sameVault(selected.value, r)) items.value = [];
 };
 
 onMounted(async () => {
   unlisteners.push(
     await onKeyringChanged((change) => {
-      if (change.what === "locked") lastLock.value = change.reason;
+      if (change.what === "locked") {
+        lastLock.value = change.reason;
+        drop(change.vault);
+      }
       void reload();
       void search();
     }),
   );
-  unlisteners.push(await onVaultsChanged(() => void reload()));
+  unlisteners.push(
+    await onVaultsChanged((change) => {
+      // Rows may be gone (deleted, access narrowed): re-ask both.
+      if (change.what === "vault") drop(change.vault);
+      void reload();
+      void search();
+    }),
+  );
   await reload();
 });
 onBeforeUnmount(() => unlisteners.forEach((u) => u()));

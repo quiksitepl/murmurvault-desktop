@@ -169,10 +169,11 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     syncer.add_on_removed(move |r| {
         removed.lock(r, LockReason::Removed);
     });
+    // Every commit brings the unlocked vaults up to date under the cache
+    // lock, before the UI hears of it.
+    cache.attach_keyring(keyring.clone());
     let handle = app.clone();
-    let (hook_keyring, hook_cache) = (keyring.clone(), cache);
     syncer.set_on_change(move |change: Change| {
-        crate::unlock::after_cache_change(&hook_keyring, &hook_cache, change);
         let _ = handle.emit(VAULTS_EVENT, change);
     });
     app.manage(Vaults {
