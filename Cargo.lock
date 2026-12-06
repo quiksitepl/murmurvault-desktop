@@ -2255,6 +2255,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "murmurvault-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "http",
+ "rand_core",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "windows",
+ "zeroize",
+]
+
+[[package]]
 name = "murmurvault-core"
 version = "0.1.0"
 dependencies = [
@@ -2286,6 +2310,7 @@ dependencies = [
  "base64 0.22.1",
  "core-foundation 0.10.1",
  "core-foundation-sys",
+ "murmurvault-client",
  "murmurvault-core",
  "murmurvault-input",
  "objc2",
@@ -2301,6 +2326,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-updater",
+ "url",
  "windows",
  "zeroize",
 ]
@@ -3102,6 +3128,7 @@ version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -4203,7 +4230,19 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "socket2",
+ "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

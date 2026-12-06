@@ -3,8 +3,10 @@
 //! Crypto lives in `murmurvault-core`, auto-type in `murmurvault-input`. The
 //! webview never holds keys; in this spike it only shows probe results.
 
+mod account;
 mod commands;
 mod hotkeys;
+mod native;
 #[cfg(feature = "probe")]
 mod platform;
 mod probe_log;
@@ -35,6 +37,26 @@ impl Default for AppState {
     }
 }
 
+/// Held for the life of the process (see `instance_lock`).
+struct InstanceLock(#[allow(dead_code)] std::fs::File);
+
+/// An exclusive lock on `<local app data>/instance.lock`; `None` when
+/// another process of this app (same bundle id, same user, same machine)
+/// holds it. Local, not roaming: the device files it guards are per
+/// machine. The OS drops the lock when the process exits, crashes included.
+fn instance_lock<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::fs::File> {
+    let dir = app.path().app_local_data_dir().ok()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("instance.lock"))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(hotkeys::plugin())
@@ -60,6 +82,13 @@ pub fn run() {
         commands::hello_sign_probe,
         commands::secure_enclave_probe,
         commands::secure_enclave_delete,
+        account::session_status,
+        account::sign_in,
+        account::sign_in_cancel,
+        account::sign_out,
+        account::session_refresh,
+        account::set_locale,
+        account::open_web,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -69,10 +98,29 @@ pub fn run() {
         commands::crypto_selftest,
         updates::check_update,
         updates::install_update,
+        account::session_status,
+        account::sign_in,
+        account::sign_in_cancel,
+        account::sign_out,
+        account::session_refresh,
+        account::set_locale,
+        account::open_web,
     ]);
 
     builder
         .setup(|app| {
+            // One process per user: the device token, cache and wipe marker
+            // are shared slots, so a second process would race the first.
+            match instance_lock(app.handle()) {
+                Some(lock) => {
+                    app.manage(InstanceLock(lock));
+                }
+                None => {
+                    probe_log::append("startup", &serde_json::json!({ "error": "E_ALREADY_RUNNING" }));
+                    std::process::exit(0);
+                }
+            }
+            account::init(app.handle()).map_err(|e| format!("session init failed: {}", e.code))?;
             hotkeys::register_defaults(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());

@@ -29,6 +29,13 @@ fn main() {
         "hello_sign_probe",
         "secure_enclave_probe",
         "secure_enclave_delete",
+        "session_status",
+        "sign_in",
+        "sign_in_cancel",
+        "sign_out",
+        "session_refresh",
+        "set_locale",
+        "open_web",
     ])))
     .expect("Tauri build configuration failed");
 }
