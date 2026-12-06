@@ -510,10 +510,15 @@ impl Cache {
             let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, (r.get(1)?, r.get(2)?))))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
+        // A team vault the list no longer offers goes even if a newer sync
+        // wrote it: that sync may have read the membership just before it
+        // was revoked. Failing closed costs at most a re-sync if access
+        // came back meanwhile (the next list brings it). A private vault a
+        // newer answer vouches for stays.
         let removed: Vec<u64> = existing
             .keys()
             .copied()
-            .filter(|id| !keep.contains(id) && !skipped(id))
+            .filter(|id| !keep.contains(id) && (kind == VaultKind::Team || !skipped(id)))
             .collect();
         for id in &removed {
             tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [*id as i64])?;

@@ -411,6 +411,9 @@ impl<R: Remote> Syncer<R> {
                 // started before this commit (it may carry rows and access
                 // from before the narrowing) never lands for these vaults.
                 self.record(self.ticket(), write.narrowed);
+                // Same for removals: no sync already out may bring a removed
+                // vault's rows back.
+                self.record(self.ticket(), write.removed.iter().copied());
                 Ok(write.removed)
             })
             .ok_or(SyncError::SessionChanged)??;
@@ -944,6 +947,29 @@ mod tests {
         );
         assert!(s.cache().secrets(r).unwrap().is_empty(), "rows dropped");
         assert!(s.newer_than(old_sync).contains(&r), "the older sync can't land");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_team_vault_goes_even_when_a_newer_sync_wrote_it() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![])];
+        *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)])];
+        let (s, session) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        let r = VaultRef::team(4);
+        let (generation, bearer) = session.credential().unwrap();
+        // The list goes out; a sync then commits under the old membership;
+        // the list answers after the revocation, without the vault.
+        let list = s.ticket();
+        s.record(s.ticket(), [r]);
+        let old_sync = s.ticket();
+        s.commit_lists(generation, list, &bearer.fingerprint(), Some(&[]), TeamList::Rows(&[]))
+            .unwrap();
+        assert!(s.cache().team_vault(4).unwrap().is_none());
+        assert!(
+            s.newer_than(old_sync).contains(&r),
+            "no sync already out brings it back"
+        );
     }
 
     #[tokio::test]

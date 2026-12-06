@@ -12,6 +12,7 @@ import {
   vaultLockAll,
   vaultSearch,
   vaultsUnlocked,
+  vaultTouch,
   vaultUnlockPassphrase,
 } from "../lib/unlock";
 import { onVaultsChanged, type VaultRef, type VaultSummary, vaultsList } from "../lib/vaults";
@@ -22,6 +23,8 @@ const vaults = ref<VaultSummary[]>([]);
 const unlocked = ref<VaultRef[]>([]);
 const selected = ref<VaultRef | null>(null);
 const items = ref<Item[]>([]);
+/** The vault `items` came from: they're dropped with it, whatever is selected. */
+let itemsOf: VaultRef | null = null;
 const passphrase = ref("");
 const query = ref("");
 const hits = ref<SearchHit[]>([]);
@@ -50,14 +53,27 @@ const reload = async () => {
     vaults.value = [...lists.vaults, ...(lists.teamAvailable ? lists.teamVaults : [])];
     unlocked.value = open;
     items.value = list;
+    itemsOf = list.length && r ? { kind: r.kind, id: r.id } : null;
   } catch (e) {
     if (mine === reloads) show(e);
   }
 };
 
+/** Activity in an unlocked vault restarts its idle timer (at most every 10 s). */
+let lastTouch = 0;
+const touch = (r: VaultRef | null) => {
+  if (!r || !isUnlocked(r) || Date.now() - lastTouch < 10_000) return;
+  lastTouch = Date.now();
+  void vaultTouch(r).catch(() => {});
+};
+
 const select = async (r: VaultRef) => {
   selected.value = { kind: r.kind, id: r.id };
   error.value = null;
+  // The previous vault's names never stay on screen under this one.
+  items.value = [];
+  itemsOf = null;
+  touch(r);
   await reload();
 };
 
@@ -83,6 +99,7 @@ const lock = async () => {
 };
 
 const search = async () => {
+  touch(selected.value);
   const mine = ++searches;
   const found = query.value.trim() ? await vaultSearch(query.value).catch(() => []) : [];
   if (mine === searches) hits.value = found;
@@ -90,8 +107,14 @@ const search = async () => {
 
 /** What was decrypted from `r` leaves the screen now; fresh answers follow. */
 const drop = (r: VaultRef) => {
+  // Answers asked before this event are stale.
+  reloads++;
+  searches++;
   hits.value = hits.value.filter((h) => !sameVault(h.vault, r));
-  if (selected.value && sameVault(selected.value, r)) items.value = [];
+  if (itemsOf && sameVault(itemsOf, r)) {
+    items.value = [];
+    itemsOf = null;
+  }
 };
 
 onMounted(async () => {
