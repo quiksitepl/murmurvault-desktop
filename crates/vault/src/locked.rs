@@ -13,7 +13,7 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 
-use murmurvault_core::keys::Key32;
+use murmurvault_core::keys::{Key32, KEY_LEN};
 
 pub struct LockedKey {
     page: NonNull<Key32>,
@@ -33,10 +33,16 @@ impl std::fmt::Debug for LockedKey {
     }
 }
 
+// The page is filled byte by byte and then read as a `Key32`: it must be
+// exactly its 32 bytes (a single `[u8; 32]` field, no padding).
+const _: () = assert!(std::mem::size_of::<Key32>() == KEY_LEN && std::mem::align_of::<Key32>() == 1);
+
 impl LockedKey {
-    /// Move `key` onto a fresh locked page. The original is zeroed as it
-    /// drops here.
-    pub fn new(key: Key32) -> Self {
+    /// Copy `key` onto a fresh locked page, straight from the caller's
+    /// bytes: no intermediate copy (a move of a `Key32` leaves its old
+    /// bytes behind, unwiped, wherever it moved from). The caller keeps
+    /// `key` and drops it where it lies, which zeroes it there.
+    pub fn copy_of(key: &Key32) -> Self {
         let size = page_size();
         let layout = Layout::from_size_align(size, size).expect("page layout");
         // SAFETY: non-zero size, power-of-two alignment.
@@ -44,14 +50,25 @@ impl LockedKey {
         let Some(raw) = NonNull::new(raw) else {
             std::alloc::handle_alloc_error(layout);
         };
+        // Locked before the key is in it.
         let locked = os::lock(raw.as_ptr(), size);
-        let page = raw.cast::<Key32>();
-        // SAFETY: the page is at least 32 bytes, page-aligned (≥ Key32's
-        // alignment), and ours. The bytes are copied in place; `key` is
-        // dropped (zeroed) right after.
-        unsafe { page.as_ptr().write(Key32::from_bytes(*key.expose())) };
-        drop(key);
-        Self { page, layout, locked }
+        // SAFETY: the page is at least 32 bytes, ours, and doesn't overlap
+        // `key`; zeroed memory of `Key32`'s size and alignment 1 (checked
+        // above) is already a valid `Key32`, so pointer-to-pointer copying
+        // its bytes keeps it valid.
+        unsafe { std::ptr::copy_nonoverlapping(key.expose().as_ptr(), raw.as_ptr(), KEY_LEN) };
+        Self {
+            page: raw.cast::<Key32>(),
+            layout,
+            locked,
+        }
+    }
+
+    /// Tests' shorthand. Not for real keys: the move into the argument
+    /// leaves a copy in the caller's frame.
+    #[cfg(test)]
+    pub fn new(key: Key32) -> Self {
+        Self::copy_of(&key)
     }
 
     pub fn key(&self) -> &Key32 {
