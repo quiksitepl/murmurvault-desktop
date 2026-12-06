@@ -252,6 +252,40 @@ describe("VaultShell", () => {
     expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
   });
 
+  it("hides the synced vault's list and open entry until the fresh list answers", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    await w.findAll("[data-test=item-row]")[0]!.trigger("click");
+    expect(w.get("[data-test=detail]").text()).toContain("GitHub");
+    const answers: Array<(v: unknown) => void> = [];
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_items" ? new Promise((resolve) => answers.push(resolve)) : before(cmd, args),
+    );
+    const sync = () =>
+      listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
+    // Still there after the sync: it comes back once the fresh list holds it.
+    sync();
+    await w.vm.$nextTick();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+    expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
+    answers.shift()!({ items: [item], skipped: 0 });
+    await flushPromises();
+    expect(w.get("[data-test=detail]").text()).toContain("GitHub");
+    // Deleted on the web: it never comes back.
+    sync();
+    await w.vm.$nextTick();
+    expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
+    answers.shift()!({ items: [], skipped: 0 });
+    await flushPromises();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+    expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
+  });
+
   it("a search answered after a lock never shows the locked vault", async () => {
     backend();
     const w = mount(VaultShell, { props: { status, probe: false } });

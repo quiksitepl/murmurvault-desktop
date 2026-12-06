@@ -233,9 +233,14 @@ export function useVaultShell() {
           return;
         }
         // Rows of the synced vault may be gone, changed or new: drop what is
-        // shown from it until the fresh answers arrive.
+        // shown from it (list, hits and so the open entry) until the fresh
+        // answers arrive. The open entry comes back only if they still hold it.
         const r = change.vault;
         researchWithout(r);
+        if (itemsOf.value && sameVault(itemsOf.value, r)) {
+          nextItems();
+          clearItems();
+        }
         if (selected.value && sameVault(r, selected.value)) void loadItems();
       }),
     );
