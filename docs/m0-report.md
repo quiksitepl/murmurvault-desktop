@@ -94,11 +94,68 @@ from Q14).
 |---|---|
 | Global hotkeys ⌃⌘A / ⌃⌘K | **Registered** in the built app; no conflict reported. |
 | Chord validator | Unit-tested. It rejects Ctrl+Alt (AltGr) and any F12 chord (reserved for debuggers) on Windows; bare ⌥ / ⇧⌥ on macOS, F-keys included; modifier-less chords; and the listed OS-reserved chords. |
-| Accessibility check | Works. It correctly reports **not granted**, and auto-type refuses with `NOT_PERMITTED` instead of typing nothing silently. Re-verified after the review fixes through the scheduled probe run (`MURMURVAULT_PROBE_AUTOTYPE_MS`). |
+| Accessibility check | Works. Without the grant it reports **not granted** and auto-type refuses with `NOT_PERMITTED`. With the grant on the Apple Development-signed build it reports granted (see "macOS with the Apple Developer account"). |
 | Secure Input detection | Works. A helper that turned on `EnableSecureEventInput` flipped `secure_input` to true, then false. **Caveat:** `kCGSSessionSecureInputPID` named a different process (Chrome) than the one that held it. Use the pid only as a hint; the UI must not blame an app by name. |
-| Auto-type `ząb€Łódź!` into TextEdit / Chrome / Terminal | **Not run.** macOS ties the Accessibility grant to the process that launched the app. Neither this agent session nor the ad-hoc-signed bundle has the grant, and granting it requires a person in System Settings. See "Pending: you on this Mac" below. |
+| Auto-type `ząb€Łódź!` into TextEdit / Chrome / Terminal | **Pass** on the signed dev build; results in "macOS with the Apple Developer account" below. |
 | Capture exclusion (`NSWindow.sharingType = .none`) | Implemented, not screenshot-verified. Screen Recording permission is also not granted to this session. Best effort per plan Q18: macOS 15+ ScreenCaptureKit may ignore it. |
 | Sensitive copy (one pasteboard item carrying the text plus `org.nspasteboard.ConcealedType` and `TransientType`, current host only, auto-clear only while the change count is still ours) | Implemented; manual check pending. The item is built before the pasteboard is touched; the change count that expiry and error cleanup compare against is the one `prepareForNewContentsWithOptions` returns when we take ownership (checked: `writeObjects` does not bump it). The final compare → clear stays best effort: NSPasteboard has no atomic compare-and-clear. |
+
+### macOS with the Apple Developer account (PR #3, signed builds)
+
+Run on this Mac (macOS 27, arm64) on 2026-12-05/06, with team `M7HMFQSD57`.
+
+**Signed dev builds.** `npm run build:dev:signed` signs `MurmurVault Dev.app`
+with the Apple Development identity (passed by SHA-1, because the "Ł" in the
+name breaks codesign's name matching), embeds the dev provisioning profile,
+and uses `src-tauri/entitlements/dev.entitlements`:
+
+- hardened runtime
+- `com.apple.developer.associated-domains`: `webcredentials:staging.murmurvault.com`
+  (plus `?mode=developer`)
+- `keychain-access-groups`: `M7HMFQSD57.com.murmurvault.desktop.dev`
+
+The designated requirement is identity-based (bundle id + Apple Development
+leaf + Apple anchor), not a cdhash, so it is the same across rebuilds.
+`npm run build:release` does the same with the Developer ID identity, its
+profile and `release.entitlements` (`webcredentials:murmurvault.com`,
+`M7HMFQSD57.com.murmurvault.desktop`).
+
+| Probe | Result |
+|---|---|
+| Accessibility grant survives rebuilds | **Pass.** Granted once on signed build 2; builds 3 and 4 (new cdhash each, build 4 with new code) start with `permitted: true`. **Caveat:** a System Settings row left over from an ad-hoc build pins that build's cdhash, so turning it on does nothing for signed builds. `tccutil reset Accessibility com.murmurvault.desktop.dev` and a fresh grant fixed it. |
+| Auto-type into Terminal | **Pass.** 9 key pairs posted; the bytes read on the tty are exactly `ząb€Łódź!` (`7a c4 85 62 e2 82 ac c5 81 c3 b3 64 c5 ba 21`). |
+| Auto-type into TextEdit | **Pass.** 9 key pairs; the saved document is exactly `ząb€Łódź!`. |
+| Auto-type into Chrome (`<input>`) | **Pass** after a fix: the field holds exactly `ząb€Łódź!`. See the Chrome note below. |
+| Field change mid-run (Chrome, page script moves focus to the second field after 5 characters, 90-character text) | **Pass.** `ABORTED` / `FOCUS_CHANGED`, `events_posted: 5`; the first field holds exactly those 5 characters and **nothing** reached the second field from that run. |
+| Window change mid-run (Chrome → TextEdit after ~2 s, 270-character text) | **Pass.** `ABORTED` / `FOREGROUND_CHANGED`, `events_posted: 48`; the Chrome field holds exactly 48 characters, none went to TextEdit. |
+| Password field (Chrome `type=password`) | Refused with `SECURE_INPUT` (Chrome holds Secure Input for its own password field). As expected; the M2 rule for this case is open (see M1 list). |
+| Secure Input stuck in `loginwindow` | Seen once: `loginwindow` (up 33 days) held Secure Input and blocked every run with `SECURE_INPUT` until the screen was locked and unlocked. The UI should say so in words. |
+| Passkey PRF (`ASAuthorizationPlatformPublicKeyCredentialProvider`, rpId `staging.murmurvault.com`, iCloud Keychain) | **Pass, byte-identical to the browser.** Credential `trR_IAl4VV8Mwd-WyTViPLEIKWY`, fixed salt (SHA-256 prefix `3ae4ef16dbdc2b05`): native `prf_fingerprint` `9daa36ab2e22f092` = Safari's for the same credential and salt; 32-byte output; the derived MK KEK fingerprint is `8723c483b90530fa`. Needed the AASA file live on staging **and** on Apple's CDN (`app-site-association.cdn-apple.com`), which lagged the origin by a few hours. |
+| Secure Enclave quick unlock | **Pass.** P-256 key in the Secure Enclave (token `com.apple.setoken`), data-protection keychain, access group `M7HMFQSD57.com.murmurvault.desktop.dev`, `WhenUnlockedThisDeviceOnly` + `PrivateKeyUsage` + `BiometryCurrentSet`. ECDH with a fixed peer key, then HKDF-SHA256: the public-key (`23dd005435b60f68`), ECDH-secret (`c7d6997d1a3ab2f4`) and quick-unlock-key (`906097054c6b6054`) fingerprints were identical on 5 runs, across an app restart and two rebuilds. Each run asked for Touch ID (~1.9 s ECDH including the touch). |
+
+**Chrome needed two capture fixes.** On this Chrome (pid unchanged for days)
+the system-wide `AXFocusedApplication` returned `kAXErrorNoValue` while
+Chrome was frontmost, and Chrome rejects `AXManualAccessibility` as
+unsupported (that attribute is Electron's). Capture now:
+
+1. falls back to `NSWorkspace.frontmostApplication` when the system-wide
+   attribute has no value;
+2. sets `AXEnhancedUserInterface` (what VoiceOver sets) **only when no real
+   field was found**. Chrome answers with `kAXErrorNotImplemented` but builds
+   its tree; that press returns `ACCESSIBILITY_NOT_READY`, and the next press
+   types. Observed: before the fix every press returned `NO_FOREGROUND` or
+   `NO_FOCUSED_ELEMENT`; once the diagnostic had set the attribute, the next
+   press typed exactly. The new first-press `ACCESSIBILITY_NOT_READY` path
+   itself was not re-observed, because Chrome already had its tree on
+   (restarting the user's Chrome was out of scope).
+
+Not covered by these runs: phone/hybrid passkeys, Google Password
+Manager-only passkeys, capture exclusion screenshots (needs Screen
+Recording), the sensitive-clipboard expiry by hand, and Terminal's "Secure
+Keyboard Entry" (Chrome's password field covered the Secure Input path).
+Security keys: AuthenticationServices on macOS has no PRF input for the
+security-key provider, so PRF there is browser-only (hybrid or
+security key via the browser).
 
 ## Auto-type safety model (after the PR #2 review)
 
@@ -207,55 +264,51 @@ Chromium included once `AXManualAccessibility` has built its tree (see the
 capture rule above). The residual there is one key pair into another field
 of the same app.
 
-## Pending: you on this Mac (about 5 minutes, no Apple account needed)
+## macOS release pipeline and updater (PR #3)
 
-1. `npm run build:debug`, then open
-   `target/debug/bundle/macos/MurmurVault Dev.app`.
-2. Click **Request Accessibility**. In *System Settings → Privacy & Security →
-   Accessibility*, turn on **MurmurVault Dev**, then click **Refresh**:
-   "Accessibility / input" should say *granted*. (After every rebuild, remove
-   the entry and add it again: the ad-hoc signature changes with each build.)
-3. Make sure the input source is **Polish Pro**.
-4. Put the caret in each of these, press **⌃⌘A**, and record what appears:
-   - TextEdit (new document)
-   - a Chrome or Safari text field
-   - Terminal
-5. In Terminal, turn on *Terminal → Secure Keyboard Entry* and press ⌃⌘A
-   again. Expected: nothing is typed, and a `SECURE_INPUT` result appears.
-6. Focus a **password** field in Safari or Chrome and press ⌃⌘A. Browsers
-   turn Secure Input on for password fields, so the run is expected to be
-   refused with `SECURE_INPUT`. Record what happens: if it is, M2 needs a
-   rule for "Secure Input held by the target app itself", because
-   `CGEventPostToPid` may still deliver the keys.
-7. Field change: set a long test text (about 300 characters, **Use this
-   text**), start **Type in 4 s** into TextEdit, then click into another
-   document window mid-run. Expected: `ABORTED` / `FOREGROUND_CHANGED`.
-   Repeat with two fields of a Safari or Chrome page: click the second
-   field mid-run. Expected: `ABORTED` / `FOCUS_CHANGED`. Record how many
-   characters got through.
-8. Click **Copy test text as sensitive**, paste it once, and confirm the
-   clipboard is empty after 30 s. If you use a clipboard manager, check that
-   it ignored the entry. Copy something else within 30 s and confirm it is
-   *not* cleared.
-9. Click **Copy all as JSON** and paste the result back.
+`.github/workflows/release.yml` runs only on a `v*` tag or a manual
+dispatch, in the gated `release` environment (a required reviewer
+approves each run). PR workflows never reference it. One job on
+`macos-15`:
 
-## Pending: Apple Developer approval
+1. imports the Developer ID certificate into a throwaway keychain (Tauri's
+   own `APPLE_CERTIFICATE` import compares the certificate *name* with the
+   identity string, so it cannot sign by SHA-1, and the first run failed
+   on exactly that), and writes the provisioning profile and the App Store
+   Connect API key (`AuthKey.p8`, via `APPLE_API_KEY_PATH`) to the runner's
+   temp dir;
+2. `tauri build --target universal-apple-darwin` with the release config:
+   Developer ID signature by hash, hardened runtime, release entitlements,
+   the profile embedded as `Contents/embedded.provisionprofile`,
+   notarization through the API key, stapling, the updater `.tar.gz` and
+   its minisign `.sig`;
+3. verifies the app (codesign, entitlements, `stapler validate`, `spctl`,
+   `lipo`, and `check-probe-free.mjs`), signs, notarizes and staples the
+   DMG;
+4. writes `latest.json` and publishes a GitHub release. Versions with a
+   pre-release part are marked pre-release and also update the
+   `feed-prerelease` release's `latest.json`, because
+   `releases/latest/...` skips pre-releases; the build's updater endpoint is
+   set to match.
+5. deletes the keychain, the key and the profile, even on failure.
 
-- `ASAuthorizationPlatformPublicKeyCredentialProvider` + PRF from Rust
-  (objc2). This needs the associated domain `webcredentials:murmurvault.com`
-  and a Developer ID provisioning profile. Matrix to cover:
-  - iCloud Keychain
-  - phone via QR / hybrid
-  - security key
-  - Google Password Manager-only passkeys (record whether they show up)
-- Secure Enclave key wrap/unwrap (`biometryCurrentSet`, ThisDeviceOnly). This
-  needs a keychain access group, which needs a real team id.
-- A Developer ID-signed, notarized and stapled DMG, plus an updater round
-  trip: a CI release job in the gated `release` environment publishes
-  `latest.json` and the `.sig` to GitHub Releases, and v0.1.0 updates itself
-  to v0.1.1.
-- Auto-type with a stable signature. Once Developer ID signing exists, the
-  Accessibility grant should survive rebuilds.
+**v0.0.1-m0.1** (run 47639227757, about 45 minutes with a cold cache):
+published as a pre-release with `MurmurVault_0.0.1-m0.1_universal.dmg`,
+`MurmurVault.app.tar.gz`, its `.sig` and `latest.json`. Checked on this Mac
+after download:
+
+- DMG: `stapler validate` OK; `spctl` *accepted, source=Notarized Developer
+  ID*; signed by the Developer ID with a secure timestamp.
+- Installed from the DMG to `/Applications`: `spctl` *accepted*, stapled,
+  `x86_64 arm64`, version `0.0.1-m0.1` (build `2`), bundle id
+  `com.murmurvault.desktop`, release entitlements (`webcredentials:murmurvault.com`,
+  `M7HMFQSD57.com.murmurvault.desktop`), probe-free marker. It launches.
+- `feed-prerelease/latest.json` lists `darwin-aarch64` and `darwin-x86_64`
+  pointing at the v0.0.1-m0.1 tarball, with the minisign signature.
+
+**Updater round trip (in progress):** v0.0.1-m0.2 is tagged on the commit
+that adds this section; the installed v0.0.1-m0.1 then checks the
+pre-release feed and installs it in place.
 
 ## Pending: Windows run ([checklist](m0-windows-checklist.md))
 
@@ -306,15 +359,22 @@ These are suggestions; the Windows and Apple results may add more.
 
 1. **Secure Input attribution (Q12):** surface "Secure Input is on in
    another app" without naming the app. The reported pid is not reliable.
-2. **macOS development signing (P/M2):** ad-hoc builds lose the Accessibility
-   grant on every rebuild. Sign dev builds with the Developer ID (or an Apple
-   Development cert) once you have it, so auto-type testing isn't a
-   re-grant loop. Also note that `tauri dev` launched from a terminal
-   attributes the grant to the terminal app.
-3. **Quick unlock KDF (Q14):** the plan says HKDF(signature). The core crate
-   deliberately has no HKDF today: PRF uses libsodium `crypto_kdf`, as on the
-   web. Pick one in M1. Since this wrap key is desktop-only, HKDF-SHA256 is
-   fine, but it is a new primitive and needs its own test vectors.
+2. **macOS development signing (P/M2): done.** `npm run build:dev:signed`
+   signs with the Apple Development identity and the grant survives
+   rebuilds. Use it for any work that needs Accessibility or passkeys.
+   `tauri dev` launched from a terminal still attributes the grant to the
+   terminal app, and the first switch from ad-hoc to signed needs a
+   `tccutil reset`.
+3. **Quick unlock KDF (Q14): settled, HKDF-SHA256.** `core::quick_unlock`
+   derives the 32-byte wrap key with HKDF-SHA256 (RFC 5869): salt
+   `murmurvault/desktop/quick-unlock/v1`, info
+   `mv-qu:v1:{source}:{user_id}:{vault_id}` with source
+   `macos-se-ecdh-p256` or `windows-hello-rsa`, secret ≥ 32 bytes. It passes
+   RFC 5869 cases 1–3 and 24 vectors from an independent Python generator
+   (`crates/core/tests/fixtures/quick-unlock-vectors.json`). The macOS input
+   is the Secure Enclave ECDH secret (deterministic, unlike ECDSA); the
+   Windows input is the Hello signature, if the Windows run confirms it is
+   deterministic.
 4. **Memory hygiene (Q18):** the zeroize gaps inside RustCrypto/dalek (some
    internal hash state and stack temporaries) are accepted. M1 adds
    `mlock`/`VirtualLock` and disables core dumps as planned.
@@ -360,8 +420,18 @@ These are suggestions; the Windows and Apple results may add more.
   by treating a physical Tab like a held modifier.
 - **Clipboard clear on macOS:** it stays best effort; there is no atomic
   primitive.
-- **Secure Input:** decide on the rule for Secure Input held by the target
-  app itself (password fields) after the macOS run.
+- **Secure Input held by the target itself.** Chrome's own password field
+  refuses with `SECURE_INPUT`. Decide whether to allow typing when the
+  Secure Input holder is the captured pid (`CGEventPostToPid` targets it
+  anyway) or to require the person to use copy instead. The holder pid is
+  only a hint (see the table), so this needs a second signal.
+- **`AXEnhancedUserInterface` policy.** Capture sets it on an app only when
+  no real field was found, and leaves it on (as VoiceOver does). Decide
+  whether to reset it after typing, and test the known side effect (window
+  animations in some apps) on the apps people use.
+- **Plain hotkey UX for `ACCESSIBILITY_NOT_READY`.** The first press in a
+  Chromium app returns it by design; the UI must say "press again", or the
+  app can retry once by itself after a short wait.
 
 ## Where things are
 
