@@ -362,21 +362,39 @@ impl<R: Remote> Syncer<R> {
         let vaults = match vaults {
             Ok(list) => list,
             Err(e) => {
-                // Team vaults are off whatever the private list said: drop
-                // them now rather than keep showing them.
-                if team.is_none() {
-                    self.team_off(generation)?;
+                // The team answer stands on its own: apply it (removals,
+                // narrowed access, or team vaults off) rather than keep
+                // showing what it revoked, then report the private error.
+                match team {
+                    None => self.team_off(generation)?,
+                    Some(team) => {
+                        self.commit_lists(generation, ticket, &owner, None, Some(&team))?;
+                    }
                 }
                 return Err(self.failed(generation, e));
             }
         };
+        self.commit_lists(generation, ticket, &owner, Some(&vaults), team.as_deref())?;
+        Ok(true)
+    }
+
+    /// Write a list answer under the session at `generation`, record its
+    /// ticket for what it changed, then fire hooks.
+    fn commit_lists(
+        &self,
+        generation: u64,
+        ticket: u64,
+        owner: &str,
+        vaults: Option<&[ApiVault]>,
+        team: Option<&[ApiTeamVault]>,
+    ) -> Result<()> {
         let removed = self
             .session
             .with_generation(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
                 // Vaults with a newer committed change keep it: this list
                 // is older for them.
                 let skip = self.newer_than(ticket);
-                let write = self.cache.write_lists(&owner, &vaults, team.as_deref(), &skip)?;
+                let write = self.cache.write_lists(owner, vaults, team, &skip)?;
                 // Only after the commit: a failed write records nothing.
                 self.record(ticket, write.written);
                 Ok(write.removed)
@@ -384,7 +402,7 @@ impl<R: Remote> Syncer<R> {
             .ok_or(SyncError::SessionChanged)??;
         self.removed(&removed);
         self.changed(Change::Lists);
-        Ok(true)
+        Ok(())
     }
 
     /// The server has team vaults off: drop every team vault (a barrier
@@ -892,6 +910,23 @@ mod tests {
         assert!(lists.team_vaults.is_empty());
         assert!(!lists.team_available);
         assert_eq!(*removed.lock().unwrap(), vec![VaultRef::team(4)]);
+    }
+
+    #[tokio::test]
+    async fn a_team_revocation_lands_even_when_the_private_list_fails() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![
+            Ok(vec![vault(1, 0)]),
+            Err(ApiError::with_status(ErrorCode::Server, 500)),
+        ];
+        *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4), team_vault(5)]), Ok(vec![team_vault(5)])];
+        let (s, _) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        assert!(s.refresh_lists().await.is_err());
+        let lists = s.lists().unwrap();
+        assert_eq!(lists.vaults.len(), 1);
+        assert_eq!(lists.team_vaults.iter().map(|v| v.id).collect::<Vec<_>>(), vec![5]);
+        assert!(lists.team_available);
     }
 
     #[tokio::test]

@@ -62,9 +62,30 @@ pub struct Cache {
     purge_pending: std::sync::atomic::AtomicBool,
 }
 
+/// Whether a team membership's new resource may allow fewer rows (or
+/// other keys) than the old one: its access fields changed, or the number
+/// of entries the member can see went down (a selected grant removed).
+/// Then the cached rows are dropped; the next full sync brings back what
+/// the member may still hold.
+fn team_narrowed(old: &str, new: &str) -> bool {
+    let counts = |r: &str| -> (Option<u64>, Option<u64>) {
+        let v: Option<serde_json::Value> = serde_json::from_str(r).ok();
+        let total = v.as_ref().and_then(|v| v.get("secrets_total")?.as_u64());
+        let top = v
+            .as_ref()
+            .and_then(|v| v.get("state")?.get("topSecretsTotal")?.as_u64());
+        (total, top)
+    };
+    let fewer = |o: Option<u64>, n: Option<u64>| match (o, n) {
+        (Some(o), Some(n)) => n < o,
+        (o, n) => o != n,
+    };
+    let ((old_total, old_top), (new_total, new_top)) = (counts(old), counts(new));
+    team_access(old) != team_access(new) || fewer(old_total, new_total) || fewer(old_top, new_top)
+}
+
 /// The fields of a team membership that decide which rows the member may
-/// hold and with which keys. A change to any of them invalidates the cached
-/// rows (they come back with the next full sync).
+/// hold and with which keys.
 fn team_access(resource: &str) -> Option<serde_json::Value> {
     let v: serde_json::Value = serde_json::from_str(resource).ok()?;
     let team = v.get("state").and_then(|s| s.get("team"));
@@ -351,7 +372,7 @@ impl Cache {
             // what the new access allows.
             if kind == VaultKind::Team {
                 if let Some((_, old)) = existing.get(id) {
-                    if team_access(old) != team_access(&json) {
+                    if team_narrowed(old, &json) {
                         tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [*id as i64])?;
                         tx.execute(
                             &format!("UPDATE {vaults} SET cursor = NULL, synced_at = NULL WHERE id = ?1"),
@@ -380,7 +401,7 @@ impl Cache {
     pub fn write_lists(
         &self,
         owner: &str,
-        private: &[ApiVault],
+        private: Option<&[ApiVault]>,
         team: Option<&[ApiTeamVault]>,
         skip: &HashSet<VaultRef>,
     ) -> Result<ListWrite> {
@@ -400,8 +421,15 @@ impl Cache {
                 [owner],
             )?;
         }
-        let items: Vec<_> = private.iter().map(|v| (v.id, v.position, v)).collect();
-        let (mut removed, mut written) = Self::replace(&tx, VaultKind::Private, &items, skip)?;
+        // `None`: the private list didn't arrive; leave private vaults as
+        // they are and still apply the team answer.
+        let (mut removed, mut written) = match private {
+            Some(private) => {
+                let items: Vec<_> = private.iter().map(|v| (v.id, v.position, v)).collect();
+                Self::replace(&tx, VaultKind::Private, &items, skip)?
+            }
+            None => (Vec::new(), Vec::new()),
+        };
         let items: Vec<_> = team.unwrap_or_default().iter().map(|v| (v.id, v.position, v)).collect();
         // Team vaults switched off: every team vault goes, newer answers
         // or not (a sync can't outrank the feature being off).
@@ -804,14 +832,14 @@ pub(crate) mod tests {
         let c = Cache::open_in_memory().unwrap();
         let none = HashSet::new();
         let w = c
-            .write_lists("me", &[vault(1, 0), vault(2, 1)], Some(&[team_vault(4)]), &none)
+            .write_lists("me", Some(&[vault(1, 0), vault(2, 1)]), Some(&[team_vault(4)]), &none)
             .unwrap();
         assert!(w.removed.is_empty());
         assert_eq!(w.written.len(), 3);
         assert_eq!(c.team_available().unwrap(), Some(true));
         // Same answer again: nothing written.
         let w = c
-            .write_lists("me", &[vault(1, 0), vault(2, 1)], Some(&[team_vault(4)]), &none)
+            .write_lists("me", Some(&[vault(1, 0), vault(2, 1)]), Some(&[team_vault(4)]), &none)
             .unwrap();
         assert_eq!(w, ListWrite::default());
         // Vault 1 renamed, vault 2 gone (but skipped: a newer change holds
@@ -819,7 +847,7 @@ pub(crate) mod tests {
         let mut renamed = vault(1, 0);
         renamed.display_name = "Renamed".into();
         let skip = HashSet::from([VaultRef::private(2)]);
-        let w = c.write_lists("me", &[renamed], None, &skip).unwrap();
+        let w = c.write_lists("me", Some(&[renamed]), None, &skip).unwrap();
         assert_eq!(w.removed, vec![VaultRef::team(4)]);
         assert_eq!(w.written, vec![VaultRef::private(1), VaultRef::team(4)]);
         assert_eq!(c.vaults().unwrap().len(), 2);
@@ -836,7 +864,7 @@ pub(crate) mod tests {
     fn data_of_another_owner_is_never_mixed_in() {
         let c = Cache::open_in_memory().unwrap();
         let none = HashSet::new();
-        c.write_lists("a", &[vault(1, 0)], None, &none).unwrap();
+        c.write_lists("a", Some(&[vault(1, 0)]), None, &none).unwrap();
         c.apply_sync(&sync(vault(1, 0), vec![soft(1, "x")], vec![1], None), 1)
             .unwrap();
         assert!(!c.bind_owner("a").unwrap());
@@ -845,10 +873,10 @@ pub(crate) mod tests {
         assert!(c.bind_owner("b").unwrap());
         assert!(c.vaults().unwrap().is_empty());
         assert!(c.secrets(VaultRef::private(1)).unwrap().is_empty());
-        c.write_lists("a", &[vault(1, 0)], None, &none).unwrap();
+        c.write_lists("a", Some(&[vault(1, 0)]), None, &none).unwrap();
         c.apply_sync(&sync(vault(1, 0), vec![soft(1, "x")], vec![1], None), 1)
             .unwrap();
-        let w = c.write_lists("b", &[vault(2, 0)], None, &none).unwrap();
+        let w = c.write_lists("b", Some(&[vault(2, 0)]), None, &none).unwrap();
         assert!(
             w.removed.is_empty(),
             "a's vault was cleared, not reported as b's removal"
@@ -862,7 +890,7 @@ pub(crate) mod tests {
     fn a_team_access_change_drops_the_rows_it_held() {
         let c = Cache::open_in_memory().unwrap();
         let none = HashSet::new();
-        c.write_lists("me", &[], Some(&[team_vault(4)]), &none).unwrap();
+        c.write_lists("me", Some(&[]), Some(&[team_vault(4)]), &none).unwrap();
         let tsync = VaultSync {
             vault: team_vault(4),
             secrets: vec![soft(1, "a"), soft(2, "b")],
@@ -873,19 +901,39 @@ pub(crate) mod tests {
         // A rename keeps the rows ...
         let mut renamed = team_vault(4);
         renamed.display_name = "Renamed".into();
-        c.write_lists("me", &[], Some(&[renamed.clone()]), &none).unwrap();
+        renamed.secrets_total = 2;
+        c.write_lists("me", Some(&[]), Some(&[renamed.clone()]), &none).unwrap();
         assert_eq!(c.secrets(VaultRef::team(4)).unwrap().len(), 2);
+        // ... one grant fewer (same fields, lower count) drops them ...
+        let tsync = VaultSync {
+            vault: renamed.clone(),
+            secrets: vec![soft(1, "a"), soft(2, "b")],
+            live_ids: vec![1, 2],
+            cursor: Some("c".into()),
+        };
+        c.apply_team_sync(&tsync, 2).unwrap();
+        let mut fewer = renamed.clone();
+        fewer.secrets_total = 1;
+        c.write_lists("me", Some(&[]), Some(&[fewer]), &none).unwrap();
+        assert!(c.secrets(VaultRef::team(4)).unwrap().is_empty());
+        c.write_lists("me", Some(&[]), Some(&[renamed.clone()]), &none).unwrap();
+        c.apply_team_sync(&tsync, 3).unwrap();
+        assert_eq!(
+            c.secrets(VaultRef::team(4)).unwrap().len(),
+            2,
+            "more entries: rows kept"
+        );
         // ... a narrowed scope drops them (and the cursor) at once.
         let mut narrowed = renamed;
         narrowed.scope = "selected".into();
-        c.write_lists("me", &[], Some(&[narrowed]), &none).unwrap();
+        c.write_lists("me", Some(&[]), Some(&[narrowed]), &none).unwrap();
         assert!(c.secrets(VaultRef::team(4)).unwrap().is_empty());
         assert!(c.sync_info(VaultRef::team(4)).unwrap().unwrap().cursor.is_none());
         // Team vaults off: every team vault goes, skip set or not.
         let skip = HashSet::from([VaultRef::team(4)]);
-        let w = c.write_lists("me", &[], None, &skip).unwrap();
+        let w = c.write_lists("me", Some(&[]), None, &skip).unwrap();
         assert_eq!(w.removed, vec![VaultRef::team(4)]);
-        c.write_lists("me", &[], Some(&[team_vault(5)]), &none).unwrap();
+        c.write_lists("me", Some(&[]), Some(&[team_vault(5)]), &none).unwrap();
         assert_eq!(c.drop_team().unwrap(), vec![VaultRef::team(5)]);
         assert_eq!(c.team_available().unwrap(), Some(false));
     }
