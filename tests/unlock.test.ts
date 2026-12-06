@@ -286,6 +286,34 @@ describe("VaultShell", () => {
     expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
   });
 
+  it("a list read answered after a lock never shows, even after a re-unlock", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    const answers: Array<(v: unknown) => void> = [];
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_items" ? new Promise((resolve) => answers.push(resolve)) : before(cmd, args),
+    );
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    // The first list read is out; the vault locks and is unlocked again
+    // before it answers.
+    const stale = answers.shift()!;
+    lockedEvent();
+    stale({ items: [{ ...item, name: "Stale" }], skipped: 0 });
+    await flushPromises();
+    listeners.get("keyring-changed")?.({ payload: { what: "unlocked", vault: { kind: "private", id: 1 } } });
+    await flushPromises();
+    expect(w.text()).not.toContain("Stale");
+    // The read asked after the re-unlock is the one that shows.
+    for (const answer of answers.splice(0)) answer({ items: [item], skipped: 0 });
+    await flushPromises();
+    expect(w.findAll("[data-test=item-row]")).toHaveLength(1);
+    expect(w.text()).not.toContain("Stale");
+  });
+
   it("a search answered after a lock never shows the locked vault", async () => {
     backend();
     const w = mount(VaultShell, { props: { status, probe: false } });

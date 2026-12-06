@@ -75,7 +75,9 @@ export function useVaultShell() {
     }
     try {
       const answer = await vaultItems(r);
-      if (!alive || !fresh()) return;
+      // Still the vault on screen and still unlocked as far as this view
+      // knows: a lock (or another selection) may have overtaken the answer.
+      if (!alive || !fresh() || !selected.value || !sameVault(selected.value, r) || !isUnlocked(r)) return;
       items.value = [...answer.items].sort((a, b) => a.name.localeCompare(b.name));
       itemsOf.value = { kind: r.kind, id: r.id };
       skipped.value = answer.skipped;
@@ -119,7 +121,8 @@ export function useVaultShell() {
     unlocked.value = unlocked.value.filter((u) => !sameVault(u, r));
     nextLists();
     researchWithout(r);
-    if (itemsOf.value && sameVault(itemsOf.value, r)) {
+    // A list read still out for it (nothing shown yet) is stale too.
+    if ((itemsOf.value && sameVault(itemsOf.value, r)) || (selected.value && sameVault(selected.value, r))) {
       nextItems();
       clearItems();
     }
