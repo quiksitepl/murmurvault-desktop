@@ -20,6 +20,9 @@
     "allow-sign-out",
     "allow-session-refresh",
     "allow-set-locale",
-    "allow-open-web"
+    "allow-open-web",
+    "allow-vaults-list",
+    "allow-vaults-refresh",
+    "allow-vault-sync"
   ]
 }

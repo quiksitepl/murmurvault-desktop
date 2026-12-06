@@ -1,0 +1,307 @@
+//! Vault lists and delta sync (`murmurvault-vault`) behind commands. The
+//! webview gets list summaries only: names, order, counts, team role and
+//! permissions. Key material and ciphertext stay in Rust.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use murmurvault_client::types::{ApiTeamVault, ApiVault, TeamCan, VaultKind, VaultRef};
+use murmurvault_client::Session;
+use murmurvault_vault::sync::Change;
+use murmurvault_vault::{ApiRemote, Cache, SyncError, Syncer};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+
+use crate::account::{Account, CommandError};
+
+/// Event after the cache changed: `{what: "lists"}` or
+/// `{what: "vault", vault: {kind, id}}`.
+pub const VAULTS_EVENT: &str = "vaults-changed";
+
+/// Focus refreshes the lists at most this often.
+const FOCUS_REFRESH_SECS: i64 = 60;
+
+pub struct Vaults {
+    pub syncer: Arc<Syncer<ApiRemote>>,
+    session: Arc<Session>,
+    last_focus_refresh: AtomicI64,
+}
+
+impl From<SyncError> for CommandError {
+    fn from(e: SyncError) -> Self {
+        Self {
+            code: e.code(),
+            status: e.status(),
+            message: match &e {
+                SyncError::Api(api) => api.server_message().map(str::to_string),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// The cache directory: owner-only on Unix, so the SQLite file and its
+/// `-wal` / `-shm` companions are never readable by other local users
+/// whatever the umask. (Windows: the per-user Local AppData ACL.)
+fn private_dir(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// The cache file for this server, owner-only. A file that won't open
+/// (corrupt, schema from a broken build) is deleted and recreated: it only
+/// ever holds what the server can send again. If even that fails, an
+/// in-memory cache keeps the app usable online.
+fn open_cache(path: &Path) -> Cache {
+    if let Ok(cache) = Cache::open(path) {
+        return cache;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+    Cache::open(path)
+        .or_else(|_| Cache::open_in_memory())
+        .expect("in-memory SQLite")
+}
+
+/// After [`crate::account::init`]: open the cache, register its wipe, and
+/// refresh the lists in the background when signed in.
+pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
+    let session: Arc<Session> = app.state::<Account>().session.clone();
+    let slot = session.api().env().slot();
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| CommandError::from(murmurvault_client::ErrorCode::Wipe))?
+        .join("cache");
+    private_dir(&dir);
+    let cache = Arc::new(open_cache(&dir.join(format!("vaults@{slot}.sqlite"))));
+
+    let wipe = cache.clone();
+    session.add_wiper("cache", move || wipe.clear().map_err(|_| ()));
+    let status = session.status();
+    if status.state == murmurvault_client::session::State::SignedOut && !status.wipe_pending {
+        // Signed out with rows left (the token vanished from the keychain,
+        // or a build without the wiper): never show them to the next account.
+        let _ = cache.clear();
+    }
+
+    let syncer = Arc::new(Syncer::new(session.clone(), cache, ApiRemote(session.clone())));
+    let handle = app.clone();
+    syncer.set_on_change(move |change: Change| {
+        let _ = handle.emit(VAULTS_EVENT, change);
+    });
+    app.manage(Vaults {
+        syncer: syncer.clone(),
+        session: session.clone(),
+        last_focus_refresh: AtomicI64::new(0),
+    });
+    if session.is_signed_in() {
+        refresh_in_background(app);
+    }
+    Ok(())
+}
+
+/// Refresh the lists without waiting (launch, sign-in, focus). Failures
+/// are already applied to the session (401, 423, 426); the UI keeps the
+/// cached lists.
+pub fn refresh_in_background<R: Runtime>(app: &AppHandle<R>) {
+    let Some(vaults) = app.try_state::<Vaults>() else {
+        return;
+    };
+    let syncer = vaults.syncer.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = syncer.refresh_lists().await;
+    });
+}
+
+/// Window focus: refresh the lists, at most once a minute.
+pub fn on_focus<R: Runtime>(app: &AppHandle<R>) {
+    let Some(vaults) = app.try_state::<Vaults>() else {
+        return;
+    };
+    if !vaults.session.is_signed_in() {
+        return;
+    }
+    let now = unix_now();
+    let last = vaults.last_focus_refresh.load(Ordering::Relaxed);
+    if now - last < FOCUS_REFRESH_SECS {
+        return;
+    }
+    vaults.last_focus_refresh.store(now, Ordering::Relaxed);
+    refresh_in_background(app);
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSummary {
+    pub owner_name: String,
+    pub role: String,
+    pub permission: String,
+    /// `pending` memberships can't be opened yet.
+    pub status: String,
+    pub rekey_required: bool,
+    pub can: Option<TeamCan>,
+}
+
+/// One sidebar row.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSummary {
+    pub kind: VaultKind,
+    pub id: u64,
+    pub name: String,
+    pub position: i64,
+    pub secrets_total: u64,
+    pub top_enabled: bool,
+    pub auto_lock_minutes: u32,
+    /// Unix seconds of the last delta sync applied on this device.
+    pub synced_at: Option<i64>,
+    pub team: Option<TeamSummary>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultLists {
+    pub vaults: Vec<VaultSummary>,
+    pub team_vaults: Vec<VaultSummary>,
+    pub team_available: bool,
+}
+
+fn private_summary(v: &ApiVault, synced_at: Option<i64>) -> VaultSummary {
+    VaultSummary {
+        kind: VaultKind::Private,
+        id: v.id,
+        name: v.display_name.clone(),
+        position: v.position,
+        secrets_total: v.secrets_total,
+        top_enabled: v.state.top_enabled,
+        auto_lock_minutes: v.state.auto_lock_minutes,
+        synced_at,
+        team: None,
+    }
+}
+
+fn team_summary(v: &ApiTeamVault, synced_at: Option<i64>) -> VaultSummary {
+    let details = v.state.team.as_ref();
+    VaultSummary {
+        kind: VaultKind::Team,
+        id: v.id,
+        name: v.display_name.clone(),
+        position: v.position,
+        secrets_total: v.secrets_total,
+        top_enabled: v.state.top_enabled,
+        auto_lock_minutes: v.state.auto_lock_minutes,
+        synced_at,
+        team: Some(TeamSummary {
+            owner_name: v.owner_name.clone(),
+            role: v.role.clone(),
+            permission: v.permission.clone(),
+            status: v.status.clone(),
+            rekey_required: details.is_some_and(|d| d.rekey_required),
+            can: details.map(|d| d.can),
+        }),
+    }
+}
+
+fn lists(vaults: &Vaults) -> Result<VaultLists, CommandError> {
+    let syncer = &vaults.syncer;
+    let lists = syncer.lists()?;
+    let synced = |r: VaultRef| syncer.cache().sync_info(r).ok().flatten().and_then(|i| i.synced_at);
+    Ok(VaultLists {
+        vaults: lists
+            .vaults
+            .iter()
+            .map(|v| private_summary(v, synced(VaultRef::private(v.id))))
+            .collect(),
+        team_vaults: lists
+            .team_vaults
+            .iter()
+            .map(|v| team_summary(v, synced(VaultRef::team(v.id))))
+            .collect(),
+        team_available: lists.team_available,
+    })
+}
+
+/// The lists as cached (instant, offline-safe).
+#[tauri::command]
+pub fn vaults_list(vaults: State<'_, Vaults>) -> Result<VaultLists, CommandError> {
+    lists(&vaults)
+}
+
+/// Refresh the lists from the server, then return them.
+#[tauri::command]
+pub async fn vaults_refresh(vaults: State<'_, Vaults>) -> Result<VaultLists, CommandError> {
+    vaults.syncer.refresh_lists().await?;
+    lists(&vaults)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    /// False when the vault is no longer listed.
+    pub synced: bool,
+    pub synced_at: Option<i64>,
+}
+
+/// Delta-sync one vault into the cache.
+#[tauri::command]
+pub async fn vault_sync(vaults: State<'_, Vaults>, vault: VaultRef) -> Result<SyncResult, CommandError> {
+    let synced = vaults.syncer.sync(vault).await?;
+    let synced_at = vaults
+        .syncer
+        .cache()
+        .sync_info(vault)
+        .ok()
+        .flatten()
+        .and_then(|i| i.synced_at);
+    Ok(SyncResult { synced, synced_at })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summaries_carry_no_key_material() {
+        let v: ApiTeamVault = serde_json::from_str(
+            r#"{
+              "id": 3, "name": "Shared", "display_name": "Shared", "owner_name": "Owner", "role": "member",
+              "scope": "vault", "permission": "edit", "status": "active", "position": 0, "secrets_total": 1,
+              "state": {
+                "id": 3, "kind": "team", "name": "Shared", "position": 0, "topEnabled": true, "topSecretsTotal": 0,
+                "autoLockMinutes": 10, "topWindowSeconds": 180, "topWindowExpiresAt": null,
+                "mkWrappedByPassphrase": "WRAPPED_MK", "verifier": "VERIFIER",
+                "kdf": {"salt": "SALT", "params": {"algo": "argon2id13", "ops": 3, "mem": 268435456, "alg": 2}},
+                "wrappers": [],
+                "team": {"keyVersion": 2, "rekeyRequired": false, "ownerName": "Owner",
+                  "member": {"id": 5, "role": "member", "scope": "vault", "permission": "edit", "status": "active",
+                    "identitySeedWrapped": "SEED", "boxPublicKey": "b", "signPublicKey": "g", "topPublicKey": null,
+                    "topPublicKeySignature": null, "vaultKeySealed": "SEALED", "vaultTopKeySealed": null},
+                  "can": {"create": true, "edit": true, "delete": false, "manageAccess": false}}
+              }
+            }"#,
+        )
+        .unwrap();
+        let json = serde_json::to_string(&team_summary(&v, Some(5))).unwrap();
+        for secret in ["WRAPPED_MK", "VERIFIER", "SALT", "SEED", "SEALED"] {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
+        assert!(json.contains(r#""kind":"team""#));
+        assert!(json.contains(r#""manageAccess":false"#));
+    }
+}

@@ -166,7 +166,7 @@ impl ApiError {
         }
     }
 
-    pub(crate) fn with_status(code: ErrorCode, status: u16) -> Self {
+    pub fn with_status(code: ErrorCode, status: u16) -> Self {
         Self {
             status,
             ..Self::new(code)

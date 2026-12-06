@@ -36,6 +36,9 @@ fn main() {
         "session_refresh",
         "set_locale",
         "open_web",
+        "vaults_list",
+        "vaults_refresh",
+        "vault_sync",
     ])))
     .expect("Tauri build configuration failed");
 }
