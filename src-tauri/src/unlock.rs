@@ -173,7 +173,9 @@ enum Install {
 ///
 /// `E_LOCK_WATCH` while the OS lock triggers aren't registered (Windows,
 /// moments after sign-in): a key mustn't be resident that a screen lock
-/// couldn't remove.
+/// couldn't remove. Also while the OS session is locked, asleep or switched
+/// away: an unlock asked before the lock but run after it never installs
+/// a key on a locked screen ([`crate::lock_triggers::ready`]).
 #[tauri::command]
 pub async fn vault_unlock_passphrase(
     vaults: State<'_, Vaults>,
