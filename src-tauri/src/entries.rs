@@ -8,7 +8,7 @@
 //! clipboard with the OS's sensitive markers, then clears it after
 //! `CLIPBOARD_CLEAR_SECS` if the clipboard still holds it.
 
-use murmurvault_client::types::{ApiSecret, VaultRef};
+use murmurvault_client::types::VaultRef;
 use murmurvault_core::record::{SecretString, SoftRecord};
 use murmurvault_vault::index::Tier;
 use murmurvault_vault::UnlockError;
@@ -16,7 +16,6 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::account::CommandError;
-use crate::unlock::state_of;
 use crate::vaults::Vaults;
 
 /// Auto-clear after a copy (plan Q16 default; a setting later).
@@ -47,18 +46,6 @@ fn error(code: &'static str) -> CommandError {
     }
 }
 
-/// The cached row `id` of `vault`.
-fn row(vaults: &Vaults, vault: VaultRef, id: u64) -> Result<ApiSecret, CommandError> {
-    vaults
-        .syncer
-        .cache()
-        .secrets(vault)
-        .map_err(|_| error("E_CACHE"))?
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| error("E_NOT_FOUND"))
-}
-
 /// Decrypt soft row `id` with the vault's resident key. `E_LOCKED` when the
 /// vault is locked; `E_TOP_SECRET` for a top row (values need a reveal on
 /// the web for now).
@@ -66,8 +53,19 @@ fn open(vaults: &Vaults, vault: VaultRef, id: u64) -> Result<SoftRecord, Command
     if !vaults.keyring.is_unlocked(vault) {
         return Err(UnlockError::Superseded.into());
     }
-    let state = state_of(vaults.syncer.cache(), vault).ok_or(UnlockError::BadState)?;
-    let row = row(vaults, vault, id)?;
+    // State and row from one read, so the row is opened with the keys of
+    // its own revision.
+    let snap = vaults
+        .syncer
+        .cache()
+        .snapshot(vault)
+        .map_err(|_| error("E_CACHE"))?
+        .ok_or(UnlockError::BadState)?;
+    let (state, rows) = (snap.state, snap.rows);
+    let row = rows
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| error("E_NOT_FOUND"))?;
     if row.tier != "soft" {
         return Err(error("E_TOP_SECRET"));
     }
