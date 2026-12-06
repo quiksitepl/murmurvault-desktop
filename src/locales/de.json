@@ -4,7 +4,7 @@
   "Cancel": "Abbrechen",
   "Codes (one per line)": "Codes (einer pro Zeile)",
   "Copied.": "Kopiert.",
-  "Copied. The clipboard clears in :count s.": "Kopiert. Die Zwischenablage wird in :count s geleert.",
+  "Copied. Cleared from the clipboard in :count s unless you copy something else.": "Kopiert. Wird in :count s aus der Zwischenablage entfernt, sofern du nichts anderes kopierst.",
   "Copy": "Kopieren",
   "Could not copy to the clipboard. Try again.": "Kopieren in die Zwischenablage fehlgeschlagen. Versuch es erneut.",
   "Could not decrypt this data with the vault key.": "Diese Daten konnten mit dem Tresorschlüssel nicht entschlüsselt werden.",

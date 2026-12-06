@@ -36,6 +36,8 @@ pub struct Item {
     pub url_host: Option<SecretString>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Opaque revision of the encrypted row ([`row_revision`]).
+    pub revision: String,
     /// Folded name and username for search, computed once (and wiped with
     /// the item): searching never leaves folded copies on the heap.
     folded: SecretString,
@@ -164,8 +166,21 @@ impl<'a> Opener<'a> {
             url_host,
             created_at: row.created_at.clone(),
             updated_at: row.updated_at.clone(),
+            revision: row_revision(row),
         })
     }
+}
+
+/// An opaque revision of an encrypted row: changes whenever anything in it
+/// does (ciphertext, keys, timestamps). `updatedAt` alone has one-second
+/// resolution, so two edits within a second would share it.
+pub fn row_revision(row: &ApiSecret) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(row).unwrap_or_default();
+    Sha256::digest(&bytes)[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Decrypt `rows` (newest first, as the cache returns them).
@@ -358,5 +373,18 @@ mod tests {
         // A selected member without its own sealed key can't open entries.
         let opener = Opener::new(&member_key, r, &state_for("selected")).unwrap();
         assert_eq!(build(&opener, &rows_for(false)).skipped, 2);
+    }
+
+    #[test]
+    fn a_row_revision_moves_with_the_ciphertext_not_just_the_timestamp() {
+        let row: ApiSecret = serde_json::from_value(serde_json::json!({
+            "id": 1, "uid": "u1", "tier": "soft", "payload": {"ct": "a", "nonce": "n"},
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let mut edited = row.clone();
+        edited.payload = serde_json::from_value(serde_json::json!({"ct": "b", "nonce": "n"})).unwrap();
+        assert_eq!(row_revision(&row), row_revision(&row.clone()));
+        assert_ne!(row_revision(&row), row_revision(&edited), "same second, new ciphertext");
     }
 }

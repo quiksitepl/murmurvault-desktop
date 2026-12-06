@@ -11,13 +11,22 @@ import { setLocale } from "../src/lib/i18n";
 import type { Item } from "../src/lib/unlock";
 
 const vault = { kind: "private" as const, id: 1 };
-const item: Item = { id: 7, uid: "u7", tier: "soft", type: "login", name: "GitHub", createdAt: null, updatedAt: null };
+const item: Item = {
+  id: 7,
+  uid: "u7",
+  tier: "soft",
+  type: "login",
+  name: "GitHub",
+  createdAt: null,
+  updatedAt: null,
+  revision: "r1",
+};
 const login: Entry = {
   id: 7,
   tier: "soft",
   type: "login",
   name: "GitHub",
-  updatedAt: null,
+  revision: "r1",
   fields: [
     { key: "username", secret: false, empty: false, value: "ada" },
     { key: "password", secret: true, empty: false, value: null },
@@ -56,7 +65,7 @@ describe("EntryDetail", () => {
     backend();
     const w = mountDetail();
     await flushPromises();
-    expect(calls("vault_entry")).toEqual([{ vault, id: 7, revision: null }]);
+    expect(calls("vault_entry")).toEqual([{ vault, id: 7, revision: "r1" }]);
     expect(w.get("[data-test=field-username] [data-test=value]").text()).toBe("ada");
     expect(w.find("[data-test=field-password] [data-test=masked]").exists()).toBe(true);
     expect(w.text()).not.toContain("hunter2");
@@ -65,7 +74,7 @@ describe("EntryDetail", () => {
 
     await w.get("[data-test=reveal-password]").trigger("click");
     await flushPromises();
-    expect(calls("vault_entry_reveal")).toEqual([{ vault, id: 7, revision: null, field: "password" }]);
+    expect(calls("vault_entry_reveal")).toEqual([{ vault, id: 7, revision: "r1", field: "password" }]);
     expect(w.get("[data-test=field-password] [data-test=value]").text()).toBe("hunter2");
 
     await w.get("[data-test=reveal-password]").trigger("click");
@@ -78,9 +87,11 @@ describe("EntryDetail", () => {
     await flushPromises();
     await w.get("[data-test=copy-password]").trigger("click");
     await flushPromises();
-    expect(calls("vault_entry_copy")).toEqual([{ vault, id: 7, revision: null, field: "password" }]);
+    expect(calls("vault_entry_copy")).toEqual([{ vault, id: 7, revision: "r1", field: "password" }]);
     expect(calls("vault_entry_reveal")).toEqual([]);
-    expect(w.get("[data-test=notice]").text()).toBe("Copied. The clipboard clears in 30 s.");
+    expect(w.get("[data-test=notice]").text()).toBe(
+      "Copied. Cleared from the clipboard in 30 s unless you copy something else.",
+    );
   });
 
   it("shows copy failures by meaning", async () => {
@@ -105,10 +116,10 @@ describe("EntryDetail", () => {
 
   it("asks for the revision on screen and never copies another one", async () => {
     backend();
-    const shown = { ...item, updatedAt: "2026-01-02T00:00:00Z" };
+    const shown = { ...item, revision: "r2" };
     const w = mountDetail(shown);
     await flushPromises();
-    expect(calls("vault_entry")).toEqual([{ vault, id: 7, revision: "2026-01-02T00:00:00Z" }]);
+    expect(calls("vault_entry")).toEqual([{ vault, id: 7, revision: "r2" }]);
     // Edited on the web and synced: Rust refuses the old revision.
     invoke.mockImplementation(async () => {
       throw { code: "E_CHANGED", status: 0, message: null };
@@ -127,5 +138,20 @@ describe("EntryDetail", () => {
     const copy = new Event("copy", { bubbles: true, cancelable: true });
     value.dispatchEvent(copy);
     expect(copy.defaultPrevented).toBe(true);
+  });
+
+  it("a late reveal never undoes Hide", async () => {
+    backend();
+    const w = mountDetail();
+    await flushPromises();
+    let answer: (v: string) => void = () => {};
+    invoke.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    await w.get("[data-test=reveal-password]").trigger("click");
+    // Hide (or a second click) while the reveal is out cancels it.
+    await w.get("[data-test=reveal-password]").trigger("click");
+    answer("hunter2");
+    await flushPromises();
+    expect(w.text()).not.toContain("hunter2");
+    expect(calls("vault_entry_reveal")).toHaveLength(1);
   });
 });

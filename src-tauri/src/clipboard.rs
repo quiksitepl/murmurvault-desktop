@@ -86,8 +86,10 @@ mod imp {
     }
 
     /// Clear if nobody wrote since our own write (plan Q16).
-    pub fn clear(mark: &Mark) {
+    /// Always done: the pasteboard needs no opening.
+    pub fn clear(mark: &Mark) -> bool {
         clear_if_still_ours(&NSPasteboard::generalPasteboard(), *mark);
+        true
     }
 }
 
@@ -175,14 +177,16 @@ mod imp {
 
     /// Clear if nobody copied anything since (plan Q16). Another app may hold
     /// the clipboard open for a moment: retry for about two seconds, checking
-    /// ownership afresh on each attempt.
-    pub fn clear(mark: &Mark) {
+    /// ownership afresh on each attempt. False when it never got the
+    /// clipboard (the caller keeps the record and tries again later).
+    pub fn clear(mark: &Mark) -> bool {
         for _ in 0..20 {
             if clear_if_unchanged(mark.0, mark.1).is_some() {
-                return;
+                return true;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        false
     }
 
     pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
@@ -244,7 +248,9 @@ mod imp {
         Err("E_UNSUPPORTED".into())
     }
 
-    pub fn clear(_: &Mark) {}
+    pub fn clear(_: &Mark) -> bool {
+        true
+    }
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -265,7 +271,15 @@ struct Pending {
 }
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+/// Held for the length of an OS clear, so quit waits for one in progress.
+/// Never taken while `PENDING` is held.
+static CLEARING: Mutex<()> = Mutex::new(());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Attempts after the timer (or a lock) before giving up on a clipboard
+/// another app keeps open; each takes up to ~2 s on Windows.
+const ATTEMPTS: u32 = 30;
+const RETRY_EVERY: Duration = Duration::from_secs(2);
 
 fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
     PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -287,13 +301,11 @@ pub fn copy_from<R: Runtime>(
         *pending() = None;
     } else {
         *pending() = Some(Pending { id, vault, mark });
-        let spawned = std::thread::Builder::new()
-            .name("clipboard-clear".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_secs(clear_after_secs));
-                expire(|p| p.id == id);
-            });
-        if spawned.is_err() {
+        let delay = Duration::from_secs(clear_after_secs);
+        if !in_background(move || {
+            std::thread::sleep(delay);
+            expire_patiently(|p| p.id == id);
+        }) {
             // No timer: do not leave the secret behind.
             expire(|p| p.id == id);
             return Err("E_SPAWN".into());
@@ -305,28 +317,54 @@ pub fn copy_from<R: Runtime>(
     Ok(info)
 }
 
-/// Clear the pending write if `which` selects it (and the clipboard still
-/// holds it).
-fn expire(which: impl FnOnce(&Pending) -> bool) {
-    let taken = {
-        let mut slot = pending();
-        if slot.as_ref().is_some_and(which) {
-            slot.take()
-        } else {
-            None
-        }
+fn in_background(f: impl FnOnce() + Send + 'static) -> bool {
+    std::thread::Builder::new()
+        .name("clipboard-clear".into())
+        .spawn(f)
+        .is_ok()
+}
+
+/// Clear the pending write if `which` selects it and the clipboard still
+/// holds it. The record stays until the OS clear is done (cleared, or the
+/// clipboard holds something else), so a clipboard another app keeps open
+/// is tried again by the next caller. True when nothing selected is left.
+fn expire(which: impl Fn(&Pending) -> bool) -> bool {
+    let _clearing = CLEARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((id, mark)) = pending().as_ref().filter(|p| which(p)).map(|p| (p.id, p.mark)) else {
+        return true;
     };
-    if let Some(p) = taken {
-        imp::clear(&p.mark);
+    if !imp::clear(&mark) {
+        return false;
+    }
+    let mut slot = pending();
+    if slot.as_ref().is_some_and(|p| p.id == id) {
+        *slot = None;
+    }
+    true
+}
+
+/// [`expire`], retried for about a minute while the clipboard is held open.
+fn expire_patiently(which: impl Fn(&Pending) -> bool) {
+    for _ in 0..ATTEMPTS {
+        if expire(&which) {
+            return;
+        }
+        std::thread::sleep(RETRY_EVERY);
     }
 }
 
-/// A vault locked: clear a value copied from it.
+/// A vault locked: clear a value copied from it. In the background, so the
+/// lock is announced (and the UI hides the vault) without waiting for the
+/// clipboard.
 pub fn clear_from(vault: VaultRef) {
-    expire(|p| p.vault == Some(vault));
+    let which = move |p: &Pending| p.vault == Some(vault);
+    if !in_background(move || expire_patiently(which)) {
+        expire(which);
+    }
 }
 
-/// Orderly exit: clear whatever sensitive write is still pending.
+/// Orderly exit: clear whatever sensitive write is still pending, after any
+/// clear already in progress.
 pub fn clear_pending() {
     expire(|_| true);
 }

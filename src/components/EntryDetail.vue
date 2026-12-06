@@ -50,7 +50,7 @@ const multiline = (key: string) => ["value", "notes", "codes", "body"].includes(
 
 const load = async () => {
   try {
-    const answer = await vaultEntry(props.vault, props.item.id, props.item.updatedAt);
+    const answer = await vaultEntry(props.vault, props.item.id, props.item.revision);
     if (alive) entry.value = answer;
   } catch (e) {
     // A newer revision is on its way: the list refresh replaces this view.
@@ -59,18 +59,27 @@ const load = async () => {
 };
 void load();
 
+/** One reveal per field in flight; Hide cancels it (a late answer can't undo Hide). */
+const revealing = new Map<string, number>();
+let asks = 0;
+
 const toggle = async (key: string) => {
   error.value = null;
-  if (key in revealed.value) {
+  if (key in revealed.value || revealing.has(key)) {
+    revealing.delete(key);
     const { [key]: _, ...rest } = revealed.value;
     revealed.value = rest;
     return;
   }
+  const mine = ++asks;
+  revealing.set(key, mine);
   try {
-    const value = await vaultEntryReveal(props.vault, props.item.id, props.item.updatedAt, key);
-    if (alive) revealed.value = { ...revealed.value, [key]: value };
+    const value = await vaultEntryReveal(props.vault, props.item.id, props.item.revision, key);
+    if (alive && revealing.get(key) === mine) revealed.value = { ...revealed.value, [key]: value };
   } catch (e) {
-    if (alive && !changed(e)) error.value = errorMessage(e);
+    if (alive && revealing.get(key) === mine && !changed(e)) error.value = errorMessage(e);
+  } finally {
+    if (revealing.get(key) === mine) revealing.delete(key);
   }
 };
 
@@ -78,10 +87,12 @@ const copy = async (key: string) => {
   error.value = null;
   clearTimeout(noticeTimer);
   try {
-    const { clearAfterSecs } = await vaultEntryCopy(props.vault, props.item.id, props.item.updatedAt, key);
+    const { clearAfterSecs } = await vaultEntryCopy(props.vault, props.item.id, props.item.revision, key);
     if (!alive) return;
     notice.value =
-      clearAfterSecs > 0 ? t("Copied. The clipboard clears in :count s.", { count: clearAfterSecs }) : t("Copied.");
+      clearAfterSecs > 0
+        ? t("Copied. Cleared from the clipboard in :count s unless you copy something else.", { count: clearAfterSecs })
+        : t("Copied.");
     noticeTimer = setTimeout(() => (notice.value = null), 4000);
   } catch (e) {
     if (!alive) return;

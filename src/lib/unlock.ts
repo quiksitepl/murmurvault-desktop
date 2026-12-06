@@ -27,6 +27,8 @@ export type Item = {
   name: string;
   createdAt: string | null;
   updatedAt: string | null;
+  /** Opaque; changes with every change to the encrypted row. */
+  revision: string;
 };
 
 export type VaultItems = { items: Item[]; skipped: number };

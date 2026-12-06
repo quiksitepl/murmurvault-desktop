@@ -77,6 +77,7 @@ const item = {
   name: "GitHub",
   createdAt: null,
   updatedAt: null,
+  revision: "r1",
 };
 
 /** A fake backend: one vault, unlocked by the passphrase "right". */

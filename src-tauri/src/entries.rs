@@ -9,8 +9,9 @@
 //! `CLIPBOARD_CLEAR_SECS` (or when the vault locks) if the clipboard still
 //! holds it.
 //!
-//! Every read names the entry revision (`updatedAt`) the view shows; a row
-//! that changed since (synced edit) answers `E_CHANGED`, so a copy never
+//! Every read names the entry revision the view shows (an opaque digest of
+//! the encrypted row, `index::row_revision`); a row that changed since
+//! (synced edit) answers `E_CHANGED`, so a copy never
 //! takes a value other than the one on screen. The decrypt and what follows
 //! (the clipboard write) run under the signed-in session and the keyring
 //! lock: a lock or sign-out lands before or after, never in between.
@@ -62,7 +63,7 @@ fn with_record<T>(
     vaults: &Vaults,
     vault: VaultRef,
     id: u64,
-    revision: Option<&str>,
+    revision: &str,
     f: impl FnOnce(SoftRecord) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let locked = || CommandError::from(UnlockError::Superseded);
@@ -77,7 +78,7 @@ fn with_record<T>(
             .iter()
             .find(|s| s.id == id)
             .ok_or_else(|| error("E_NOT_FOUND"))?;
-        if row.updated_at.as_deref() != revision {
+        if murmurvault_vault::index::row_revision(row) != revision {
             return Err(error("E_CHANGED"));
         }
         if row.tier != "soft" {
@@ -135,7 +136,7 @@ pub struct EntryView {
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,
-    pub updated_at: Option<String>,
+    pub revision: String,
     /// Soft entries only; a top entry's fields stay sealed.
     pub fields: Vec<FieldView>,
 }
@@ -147,7 +148,7 @@ pub fn vault_entry(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
     id: u64,
-    revision: Option<String>,
+    revision: String,
 ) -> Result<EntryView, CommandError> {
     let item = crate::unlock::decrypted_read(&vaults, |keyring| {
         keyring.with_index(vault, |idx| idx.items.iter().find(|i| i.id == id).cloned())
@@ -155,7 +156,7 @@ pub fn vault_entry(
     .flatten()
     .ok_or(UnlockError::Superseded)?
     .ok_or_else(|| error("E_NOT_FOUND"))?;
-    if item.updated_at != revision {
+    if item.revision != revision {
         return Err(error("E_CHANGED"));
     }
     if item.tier == Tier::Top {
@@ -164,11 +165,11 @@ pub fn vault_entry(
             tier: Tier::Top,
             kind: item.kind.clone(),
             name: item.name.expose().to_string(),
-            updated_at: revision,
+            revision,
             fields: Vec::new(),
         });
     }
-    let record = with_record(&vaults, vault, id, revision.as_deref(), Ok)?;
+    let record = with_record(&vaults, vault, id, &revision, Ok)?;
     let fields = fields_of(&record.kind)
         .iter()
         .map(|&(key, secret)| {
@@ -190,7 +191,7 @@ pub fn vault_entry(
         tier: Tier::Soft,
         kind: record.kind.clone(),
         name: record.name.expose().to_string(),
-        updated_at: revision,
+        revision,
         fields,
     })
 }
@@ -201,10 +202,10 @@ pub fn vault_entry_reveal(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
     id: u64,
-    revision: Option<String>,
+    revision: String,
     field: String,
 ) -> Result<String, CommandError> {
-    with_record(&vaults, vault, id, revision.as_deref(), |record| {
+    with_record(&vaults, vault, id, &revision, |record| {
         let (value, _) = self::field(&record, &field)?;
         Ok(value.map(|v| v.expose().to_string()).unwrap_or_default())
     })
@@ -225,13 +226,13 @@ pub fn vault_entry_copy<R: Runtime>(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
     id: u64,
-    revision: Option<String>,
+    revision: String,
     field: String,
 ) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
     // Written while the vault is still unlocked (keyring lock held): a lock
     // comes after and clears it (`clipboard::clear_from`).
-    with_record(&vaults, vault, id, revision.as_deref(), |record| {
+    with_record(&vaults, vault, id, &revision, |record| {
         let (value, _) = self::field(&record, &field)?;
         let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
         let text = SecretString::new(value.expose().to_string());

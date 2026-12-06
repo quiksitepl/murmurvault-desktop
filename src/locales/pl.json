@@ -4,7 +4,7 @@
   "Cancel": "Anuluj",
   "Codes (one per line)": "Kody (po jednym w wierszu)",
   "Copied.": "Skopiowano.",
-  "Copied. The clipboard clears in :count s.": "Skopiowano. Schowek wyczyści się za :count s.",
+  "Copied. Cleared from the clipboard in :count s unless you copy something else.": "Skopiowano. Zniknie ze schowka za :count s, chyba że skopiujesz coś innego.",
   "Copy": "Kopiuj",
   "Could not copy to the clipboard. Try again.": "Nie udało się skopiować do schowka. Spróbuj ponownie.",
   "Could not decrypt this data with the vault key.": "Nie udało się odszyfrować tych danych kluczem sejfu.",

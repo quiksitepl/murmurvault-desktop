@@ -274,6 +274,8 @@ pub struct ItemView {
     pub name: String,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Opaque; names this version of the entry in detail reads.
+    pub revision: String,
 }
 
 impl From<&murmurvault_vault::index::Item> for ItemView {
@@ -286,6 +288,7 @@ impl From<&murmurvault_vault::index::Item> for ItemView {
             name: i.name.expose().to_string(),
             created_at: i.created_at.clone(),
             updated_at: i.updated_at.clone(),
+            revision: i.revision.clone(),
         }
     }
 }
