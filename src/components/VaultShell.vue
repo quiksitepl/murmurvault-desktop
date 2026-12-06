@@ -1,0 +1,261 @@
+<script setup lang="ts">
+import { computed, ref, watch } from "vue";
+import { errorMessage } from "../lib/errors";
+import { locale, t } from "../lib/i18n";
+import { typeOf } from "../lib/secretTypes";
+import { openWeb, type SessionStatus, signOut } from "../lib/session";
+import { createToucher } from "../lib/shell";
+import { sameVault } from "../lib/unlock";
+import { useVaultShell } from "../lib/vaultShell";
+import type { VaultRef } from "../lib/vaults";
+import Button from "../ui/Button.vue";
+import Icon from "../ui/Icon.vue";
+import TextInput from "../ui/TextInput.vue";
+import AppSidebar from "./AppSidebar.vue";
+
+const props = defineProps<{ status: SessionStatus; probe: boolean }>();
+const emit = defineEmits<{ probe: [] }>();
+
+const shell = useVaultShell();
+const { lists, unlocked, selected, current, items, skipped, query, hits, shownItem, unlocking, syncing } = shell;
+const passphrase = ref("");
+const pageError = ref<string | null>(null);
+const touch = createToucher();
+
+const isOpen = computed(() => selected.value !== null && shell.isUnlocked(selected.value));
+const pending = computed(() => current.value?.team?.status === "pending");
+const rows = computed(() =>
+  query.value.trim()
+    ? hits.value.map((h) => ({ vault: h.vault, item: h.item, where: shell.vaultName(h.vault) }))
+    : items.value.map((item) => ({ vault: selected.value!, item, where: null as string | null })),
+);
+const error = computed(() => pageError.value ?? shell.error.value);
+
+// A new vault, a new form: never carry a typed passphrase across.
+watch(selected, () => {
+  passphrase.value = "";
+  pageError.value = null;
+});
+
+const submitUnlock = async () => {
+  const secret = passphrase.value;
+  passphrase.value = "";
+  if (secret) await shell.unlock(secret);
+};
+
+const guard = async (fn: () => Promise<unknown>) => {
+  pageError.value = null;
+  try {
+    await fn();
+  } catch (e) {
+    pageError.value = errorMessage(e);
+  }
+};
+
+const openVaultOnWeb = () => {
+  const v = current.value;
+  if (!v) return guard(() => openWeb({ page: "home" }));
+  return guard(() => openWeb(v.kind === "team" ? { page: "teamVault", id: v.id } : { page: "vault", id: v.id }));
+};
+
+const dateFormat = computed(() => new Intl.DateTimeFormat(locale.value, { dateStyle: "medium", timeStyle: "short" }));
+const formatDate = (iso: string | null) => {
+  if (!iso) return null;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? null : dateFormat.value.format(d);
+};
+
+const isShown = (vault: VaultRef, id: number) =>
+  shownItem.value !== null && shownItem.value.item.id === id && sameVault(shownItem.value.vault, vault);
+
+// Any input in the window while a vault is open keeps it unlocked.
+const onActivity = () => touch(isOpen.value ? selected.value : null);
+</script>
+
+<template>
+  <div
+    class="grid h-full grid-cols-[15rem_20rem_1fr] overflow-hidden"
+    @pointerdown.capture="onActivity"
+    @keydown.capture="onActivity"
+  >
+    <AppSidebar
+      :lists="lists"
+      :selected="selected"
+      :unlocked="unlocked"
+      :me="status.me"
+      :probe="probe"
+      @select="shell.select"
+      @lock-all="shell.lockAll"
+      @sign-out="guard(signOut)"
+      @manage-on-web="guard(() => openWeb({ page: 'home' }))"
+      @create-vault="guard(() => openWeb({ page: 'vaultsCreate' }))"
+      @probe="emit('probe')"
+    />
+
+    <!-- List column -->
+    <section class="flex min-h-0 flex-col border-r border-border">
+      <div
+        v-if="props.status.frozenUntil !== null"
+        class="m-3 mb-0 rounded-md bg-warning-surface p-3 text-xs text-warning"
+        data-test="frozen"
+      >
+        {{ t("This account is scheduled for deletion. Cancel the deletion on the web to use it again.") }}
+        <button type="button" class="ml-1 underline" @click="guard(() => openWeb({ page: 'accountDeletion' }))">
+          {{ t("On the web") }}
+        </button>
+      </div>
+      <div v-if="props.status.upgradeRequired" class="m-3 mb-0 rounded-md bg-warning-surface p-3 text-xs text-warning">
+        {{ t("This version of the app is no longer supported. Update the app.") }}
+      </div>
+
+      <header v-if="current" class="flex items-center gap-2 px-4 pt-4 pb-2">
+        <div class="min-w-0 flex-1">
+          <h1 class="truncate text-base font-semibold" data-test="vault-title">{{ current.name }}</h1>
+          <p v-if="current.team" class="truncate text-xs text-muted-foreground">
+            {{ t("Team vault") }} · {{ current.team.ownerName }}
+          </p>
+        </div>
+        <Button
+          v-if="!pending"
+          variant="ghost"
+          size="icon"
+          :title="t('Sync')"
+          :aria-label="t('Sync')"
+          :disabled="syncing"
+          @click="shell.sync"
+        >
+          <Icon name="refresh" :class="syncing ? 'animate-spin' : ''" />
+        </Button>
+        <Button
+          v-if="isOpen"
+          variant="ghost"
+          size="icon"
+          data-test="lock"
+          :title="t('Lock')"
+          :aria-label="t('Lock')"
+          @click="shell.lock"
+        >
+          <Icon name="lock" />
+        </Button>
+      </header>
+
+      <!-- No vault at all -->
+      <div v-if="lists && !current" class="m-auto max-w-56 space-y-3 p-4 text-center" data-test="no-vaults">
+        <p class="text-muted-foreground">
+          {{
+            t(
+              "Vaults are created on the web, where you choose a passphrase and link passkeys. Come back here when it is ready.",
+            )
+          }}
+        </p>
+        <Button @click="guard(() => openWeb({ page: 'vaultsCreate' }))">
+          <Icon name="external" />
+          {{ t("Create a vault on the web") }}
+        </Button>
+      </div>
+
+      <!-- Invitation not accepted yet -->
+      <div v-else-if="pending" class="space-y-3 p-4" data-test="pending">
+        <p class="text-muted-foreground">
+          {{
+            t(
+              ":owner still has to confirm your access. Entries appear here once they do; until then there is nothing to unlock.",
+              { owner: current?.team?.ownerName ?? "" },
+            )
+          }}
+        </p>
+        <Button variant="outline" size="sm" @click="openVaultOnWeb">
+          <Icon name="external" />
+          {{ t("On the web") }}
+        </Button>
+      </div>
+
+      <!-- Locked -->
+      <form v-else-if="current && !isOpen" class="space-y-3 p-4" data-test="unlock-form" @submit.prevent="submitUnlock">
+        <p class="text-muted-foreground">{{ t("Enter the vault passphrase to unlock it.") }}</p>
+        <TextInput
+          v-model="passphrase"
+          type="password"
+          data-test="unlock-passphrase"
+          :placeholder="t('Vault passphrase')"
+          :autofocus="true"
+        />
+        <Button type="submit" class="w-full" data-test="unlock-submit" :disabled="unlocking || !passphrase">
+          <Icon name="lock-open" />
+          {{ unlocking ? t("Unlocking…") : t("Unlock") }}
+        </Button>
+      </form>
+
+      <!-- Unlocked: search + list -->
+      <template v-else-if="isOpen">
+        <div class="relative px-3 pb-2">
+          <Icon name="search" class="pointer-events-none absolute top-2.5 left-6 text-muted-foreground" />
+          <TextInput
+            :model-value="query"
+            type="search"
+            class="pl-9"
+            data-test="search"
+            :placeholder="t('Search unlocked vaults')"
+            @update:model-value="shell.setQuery"
+          />
+        </div>
+        <ul class="min-h-0 flex-1 overflow-y-auto px-2 pb-2" data-test="items">
+          <li v-for="r in rows" :key="`${r.vault.kind}:${r.vault.id}:${r.item.id}`">
+            <button
+              type="button"
+              data-test="item-row"
+              class="flex w-full items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-accent"
+              :class="isShown(r.vault, r.item.id) ? 'bg-accent' : ''"
+              @click="shell.openItem(r.vault, r.item.id)"
+            >
+              <Icon :name="typeOf(r.item.type).icon" class="text-muted-foreground" />
+              <span class="min-w-0 flex-1">
+                <span class="block truncate">{{ r.item.name }}</span>
+                <span class="block truncate text-xs text-muted-foreground">
+                  {{ typeOf(r.item.type).label() }}<template v-if="r.where"> · {{ r.where }}</template>
+                </span>
+              </span>
+              <span v-if="r.item.tier === 'top'" class="rounded bg-info-surface px-1.5 text-xs text-info">top</span>
+            </button>
+          </li>
+          <li v-if="rows.length === 0" class="p-4 text-center text-muted-foreground" data-test="empty">
+            {{ query.trim() ? t("Nothing matches.") : t("This vault is empty.") }}
+          </li>
+        </ul>
+        <p v-if="skipped > 0 && !query.trim()" class="px-4 pb-3 text-xs text-warning">
+          {{
+            t(":count entry could not be read on this computer.|:count entries could not be read on this computer.", {
+              count: skipped,
+            })
+          }}
+        </p>
+      </template>
+
+      <p v-if="error" class="mx-4 mb-4 text-destructive" role="alert" data-test="error">{{ error }}</p>
+    </section>
+
+    <!-- Detail column -->
+    <section class="min-w-0 overflow-y-auto p-6" data-test="detail">
+      <template v-if="shownItem">
+        <div class="flex items-center gap-3">
+          <Icon :name="typeOf(shownItem.item.type).icon" :size="20" class="text-muted-foreground" />
+          <h2 class="min-w-0 flex-1 truncate text-lg font-semibold selectable">{{ shownItem.item.name }}</h2>
+          <span v-if="shownItem.item.tier === 'top'" class="rounded bg-info-surface px-1.5 text-xs text-info">top</span>
+        </div>
+        <dl class="mt-4 grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2 text-sm">
+          <dt class="text-muted-foreground">{{ t("Type") }}</dt>
+          <dd>{{ typeOf(shownItem.item.type).label() }}</dd>
+          <dt class="text-muted-foreground">{{ t("Vault") }}</dt>
+          <dd>{{ shell.vaultName(shownItem.vault) }}</dd>
+          <template v-if="formatDate(shownItem.item.updatedAt)">
+            <dt class="text-muted-foreground">{{ t("Updated") }}</dt>
+            <dd>{{ formatDate(shownItem.item.updatedAt) }}</dd>
+          </template>
+        </dl>
+      </template>
+      <p v-else class="mt-24 text-center text-muted-foreground">
+        {{ isOpen ? t("Select an entry to see its details.") : "" }}
+      </p>
+    </section>
+  </div>
+</template>

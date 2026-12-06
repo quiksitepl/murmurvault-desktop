@@ -1,0 +1,45 @@
+import { t } from "./i18n";
+import { isCommandError } from "./session";
+
+/**
+ * Text per error code, the mobile app's wording (murmurvault-mobile
+ * `src/errors/errorMessage.ts` + feature messages) so the dictionaries are
+ * shared. Literal keys: the dictionary test finds them.
+ */
+const MESSAGES: Record<string, () => string> = {
+  E_NETWORK: () => t("Could not reach murmurvault. Check your connection and try again."),
+  E_TLS: () => t("Could not reach murmurvault. Check your connection and try again."),
+  E_TIMEOUT: () => t("murmurvault took too long to answer. Try again."),
+  E_SERVER: () => t("murmurvault had a problem. Try again in a moment."),
+  E_BAD_RESPONSE: () => t("murmurvault sent an answer the app does not understand. Update the app and try again."),
+  E_UNAUTHENTICATED: () => t("This device was signed out. Sign in again."),
+  E_SIGNED_OUT: () => t("This device was signed out. Sign in again."),
+  E_FORBIDDEN: () => t("You are not allowed to do that."),
+  E_NOT_FOUND: () => t("That no longer exists."),
+  E_RATE_LIMITED: () => t("Too many attempts. Wait a minute and try again."),
+  E_ACCOUNT_PENDING_DELETION: () =>
+    t("This account is scheduled for deletion. Cancel the deletion on the web to use it again."),
+  E_UPGRADE_REQUIRED: () => t("This version of the app is no longer supported. Update the app."),
+  E_AUTH_DENIED: () => t("Sign-in was cancelled in the browser."),
+  E_AUTH_INVALID_GRANT: () => t("This sign-in link is invalid or has expired. Start signing in again from the app."),
+  E_AUTH_BROWSER: () => t("Could not open the browser to sign in."),
+  E_AUTH_TIMEOUT: () => t("Signing in took too long. Start again."),
+  E_AUTH_LISTENER: () => t("Could not start signing in on this computer. Try again."),
+  E_TOKEN_STORE: () => t("Could not use this computer’s credential store. Try again."),
+  E_WIPE: () => t("Could not delete the previous account’s data from this computer. Try again."),
+  E_PASSPHRASE_INCORRECT: () => t("Incorrect passphrase or corrupted vault."),
+  E_VERIFIER_MISMATCH: () => t("That key does not open this vault."),
+  E_LOCKED: () => t("Vault is locked."),
+  E_CRYPTO: () => t("Could not decrypt this data with the vault key."),
+  E_TEAM_PENDING: () => t("Your access to this team vault is not confirmed yet."),
+  E_VAULT_STATE: () => t("This vault needs attention on the web before it can be opened here."),
+};
+
+/** Human text for any thrown value; null for a cancelled sign-in. */
+export const errorMessage = (e: unknown): string | null => {
+  const code = isCommandError(e) ? e.code : null;
+  if (code === "E_AUTH_CANCELLED") return null;
+  const local = code ? MESSAGES[code] : undefined;
+  if (local) return local();
+  return t("Something went wrong. Try again.");
+};

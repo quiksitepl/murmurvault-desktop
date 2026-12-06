@@ -5,7 +5,7 @@ const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
-import App from "../src/App.vue";
+import App from "../src/components/ProbePanel.vue";
 import { parseCredentialIds, reportBlob, validateChord, webauthnPrfProbe } from "../src/lib/probe";
 
 const status = {

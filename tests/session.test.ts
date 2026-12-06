@@ -11,7 +11,9 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-import SessionCard from "../src/components/SessionCard.vue";
+import App from "../src/App.vue";
+import SignInView from "../src/components/SignInView.vue";
+import { locale, setLocale as setUiLocale } from "../src/lib/i18n";
 import { isCommandError, openWeb, setLocale, signIn, type SessionStatus } from "../src/lib/session";
 
 const signedOut: SessionStatus = {
@@ -36,7 +38,26 @@ const signedIn: SessionStatus = {
 beforeEach(() => {
   invoke.mockReset();
   listeners.clear();
+  setUiLocale("en");
 });
+
+/** A backend that answers the shell's startup reads. */
+const backend = (status: SessionStatus, extra: Record<string, (args: Record<string, unknown>) => unknown> = {}) =>
+  invoke.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+    if (extra[cmd]) return extra[cmd](args);
+    switch (cmd) {
+      case "session_status":
+        return status;
+      case "probe_status":
+        return { probe_build: false };
+      case "vaults_list":
+        return { vaults: [], teamVaults: [], teamAvailable: false };
+      case "vaults_unlocked":
+        return [];
+      default:
+        return null;
+    }
+  });
 
 describe("session wrappers", () => {
   it("send the argument names the commands expect", async () => {
@@ -55,44 +76,81 @@ describe("session wrappers", () => {
   });
 });
 
-describe("SessionCard", () => {
-  it("signs in, follows change events and shows errors as codes", async () => {
-    invoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "session_status") return signedOut;
-      if (cmd === "sign_in") throw { code: "E_AUTH_DENIED", status: 0, message: null };
-      return undefined;
-    });
-    const w = mount(SessionCard);
-    await flushPromises();
-    expect(w.get("[data-test=session-state]").text()).toBe("signed out");
-
+describe("SignInView", () => {
+  it("signs in with localized browser pages and shows errors by meaning", async () => {
+    setUiLocale("pl");
+    invoke.mockResolvedValueOnce(signedIn);
+    const w = mount(SignInView, { props: { status: signedOut, probe: false } });
     await w.get("[data-test=sign-in]").trigger("click");
     await flushPromises();
-    expect(w.get("[data-test=session-error]").text()).toBe("E_AUTH_DENIED");
+    const [cmd, args] = invoke.mock.calls[0]!;
+    expect(cmd).toBe("sign_in");
+    expect((args as { pages: { lang: string; successTitle: string } }).pages).toMatchObject({
+      lang: "pl",
+      successTitle: "Wróć do MurmurVault",
+    });
+    expect(w.emitted("status")?.[0]).toEqual([signedIn]);
+
+    invoke.mockRejectedValueOnce({ code: "E_AUTH_DENIED", status: 0, message: null });
+    await w.get("[data-test=sign-in]").trigger("click");
+    await flushPromises();
+    expect(w.get("[data-test=sign-in-error]").text()).toBe("Logowanie zostało anulowane w przeglądarce.");
+
+    // Cancelling the attempt is not an error.
+    invoke.mockRejectedValueOnce({ code: "E_AUTH_CANCELLED", status: 0, message: null });
+    await w.get("[data-test=sign-in]").trigger("click");
+    await flushPromises();
+    expect(w.find("[data-test=sign-in-error]").exists()).toBe(false);
+  });
+
+  it("explains why the last session ended", async () => {
+    const w = mount(SignInView, {
+      props: { status: { ...signedOut, signedOutReason: "remoteRevokeFailed", wipePending: true }, probe: false },
+    });
+    expect(w.get("[data-test=reason]").text()).toContain("Settings → Authentication");
+    expect(w.find("[data-test=wipe-pending]").exists()).toBe(true);
+  });
+
+  it("offers cancel while waiting for the browser", async () => {
+    invoke.mockResolvedValue(null);
+    const w = mount(SignInView, { props: { status: { ...signedOut, signingIn: true }, probe: false } });
+    expect(w.find("[data-test=sign-in]").exists()).toBe(false);
+    await w.get("[data-test=waiting] button").trigger("click");
+    expect(invoke).toHaveBeenCalledWith("sign_in_cancel");
+  });
+});
+
+describe("App", () => {
+  it("shows sign-in, then the vaults once signed in, and back on sign-out", async () => {
+    backend(signedOut);
+    const w = mount(App);
+    await flushPromises();
+    expect(w.find("[data-test=sign-in]").exists()).toBe(true);
 
     listeners.get("session-changed")?.({ payload: signedIn });
     await flushPromises();
-    expect(w.get("[data-test=session-state]").text()).toBe("signed in");
-    expect(w.text()).toContain("ada@example.com");
+    expect(w.find("[data-test=sign-in]").exists()).toBe(false);
     expect(w.find("[data-test=sign-out]").exists()).toBe(true);
+
+    // An older status arriving late changes nothing.
+    listeners.get("session-changed")?.({ payload: signedOut });
+    await flushPromises();
+    expect(w.find("[data-test=sign-out]").exists()).toBe(true);
+
+    listeners.get("session-changed")?.({ payload: { ...signedOut, revision: 3 } });
+    await flushPromises();
+    expect(w.find("[data-test=sign-in]").exists()).toBe(true);
   });
 
-  it("ignores a status older than the one shown", async () => {
-    invoke.mockResolvedValue(signedOut);
-    const w = mount(SessionCard);
+  it("follows the account's language, tells Rust and relabels the tray", async () => {
+    backend(signedIn);
+    mount(App);
     await flushPromises();
-    listeners.get("session-changed")?.({ payload: { ...signedIn, revision: 5 } });
-    await flushPromises();
-    // A late event from before the sign-in must not put the old state back.
-    listeners.get("session-changed")?.({ payload: { ...signedOut, revision: 4 } });
-    await flushPromises();
-    expect(w.get("[data-test=session-state]").text()).toBe("signed in");
-  });
-
-  it("shows why the last session ended", async () => {
-    invoke.mockResolvedValue({ ...signedOut, signedOutReason: "revoked" });
-    const w = mount(SessionCard);
-    await flushPromises();
-    expect(w.get("[data-test=signed-out-reason]").text()).toBe("revoked");
+    expect(locale.value).toBe("pl");
+    expect(document.documentElement.lang).toBe("pl");
+    expect(invoke).toHaveBeenCalledWith("set_locale", { locale: "pl" });
+    expect(invoke).toHaveBeenCalledWith("tray_labels", {
+      labels: { open: "Otwórz MurmurVault", lockAll: "Zablokuj wszystkie sejfy", quit: "Zakończ MurmurVault" },
+    });
   });
 });

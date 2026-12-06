@@ -12,6 +12,7 @@ mod native;
 mod platform;
 mod probe_log;
 mod selftest;
+mod shell;
 mod unlock;
 mod updates;
 mod vaults;
@@ -118,6 +119,7 @@ pub fn run() {
         unlock::vaults_unlocked,
         unlock::vault_items,
         unlock::vault_search,
+        shell::tray_labels,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -144,13 +146,14 @@ pub fn run() {
         unlock::vaults_unlocked,
         unlock::vault_items,
         unlock::vault_search,
+        shell::tray_labels,
     ]);
 
     builder
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Focused(true) = event {
-                vaults::on_focus(window.app_handle());
-            }
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Focused(true) => vaults::on_focus(window.app_handle()),
+            tauri::WindowEvent::CloseRequested { api, .. } => shell::on_close_requested(window, api),
+            _ => {}
         })
         .setup(|app| {
             // One process per user: the device token, cache and wipe marker
@@ -172,6 +175,7 @@ pub fn run() {
             account::boot(app.handle());
             vaults::after_boot(app.handle());
             lock_triggers::start(app.handle());
+            shell::init(app.handle()).map_err(|e| format!("tray init failed: {e}"))?;
             hotkeys::register_defaults(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());
@@ -273,9 +277,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building MurmurVault")
         .run(|app, event| {
-            // Quit locks every vault before the process goes (plan Q17).
-            if let tauri::RunEvent::Exit = event {
-                unlock::lock_all(app, murmurvault_vault::LockReason::Quit);
+            match event {
+                // Quit locks every vault before the process goes (plan Q17).
+                tauri::RunEvent::Exit => unlock::lock_all(app, murmurvault_vault::LockReason::Quit),
+                // Dock icon clicked while the window is hidden to the tray.
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => shell::show_main(app),
+                _ => {}
             }
         });
 }

@@ -30,6 +30,7 @@
     "allow-vault-touch",
     "allow-vaults-unlocked",
     "allow-vault-items",
-    "allow-vault-search"
+    "allow-vault-search",
+    "allow-tray-labels"
   ]
 }
