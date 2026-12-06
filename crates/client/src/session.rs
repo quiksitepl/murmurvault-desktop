@@ -276,8 +276,8 @@ fn durable_replace(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    sync_dir(path);
-    Ok(())
+    // Not durable until the directory entry is: an error here counts.
+    sync_dir_checked(path)
 }
 
 /// Remove `path` (gone already is fine) and sync its directory entry.
@@ -294,14 +294,18 @@ fn durable_remove(path: &std::path::Path) -> std::io::Result<()> {
 /// survives power loss. Unix: fsync on the directory. Windows: a directory
 /// handle (backup semantics) flushed with FlushFileBuffers, best effort.
 fn sync_dir(path: &std::path::Path) {
+    let _ = sync_dir_checked(path);
+}
+
+/// [`sync_dir`], with the Unix fsync's error. Windows stays best effort
+/// (not every volume flushes a directory handle) and reports success.
+fn sync_dir_checked(path: &std::path::Path) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
-        return;
+        return Ok(());
     };
     #[cfg(unix)]
     {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        std::fs::File::open(dir)?.sync_all()
     }
     #[cfg(windows)]
     {
@@ -314,9 +318,13 @@ fn sync_dir(path: &std::path::Path) {
         {
             let _ = d.sync_all();
         }
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = dir;
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 struct Inner {
@@ -594,9 +602,12 @@ impl Session {
                     }
                     inner.freezes += 1;
                     // Kept for the next launch (see `WipeMarker`). If it
-                    // can't be written, this process still holds the freeze.
+                    // can't be, this process still holds the freeze and the
+                    // next launch must not restore the session offline.
                     if let Some(bearer) = &inner.bearer {
-                        let _ = self.marker.set_frozen(bearer, &until);
+                        if self.marker.set_frozen(bearer, &until).is_err() {
+                            self.forfeit_restore();
+                        }
                     }
                     let before = inner.status.clone();
                     inner.status.frozen_until = Some(until);
@@ -616,13 +627,28 @@ impl Session {
     fn note_upgrade_required(&self) {
         let changed = {
             let mut inner = self.lock();
-            // If it can't be written, this process still holds the flag.
-            let _ = self.marker.set_upgrade_required(self.api.env().app_version());
+            // If it can't be written, this process still holds the flag
+            // and the next launch must not restore the session offline.
+            if self.marker.set_upgrade_required(self.api.env().app_version()).is_err() {
+                self.forfeit_restore();
+            }
             let before = inner.status.clone();
             inner.status.upgrade_required = true;
             (inner.status != before).then(|| inner.publish())
         };
         self.emit(changed);
+    }
+
+    /// A restriction couldn't be kept on disk: the next launch must not
+    /// restore this session (offline it would open the vaults the
+    /// restriction shut). The token record goes, so a launch wipes the
+    /// stored token instead of restoring it; if the record can't be
+    /// removed, the stored token itself. This run keeps its session, with
+    /// the restriction in memory. Caller holds the session lock.
+    fn forfeit_restore(&self) {
+        if self.marker.clear_record().is_err() {
+            let _ = self.store.delete();
+        }
     }
 
     pub async fn refresh_me(&self) -> Result<Me> {
@@ -1494,6 +1520,29 @@ mod tests {
         let version = server.client().env().app_version().to_string();
         assert!(files.upgrade_required(&version).unwrap());
         assert!(!files.upgrade_required("99.0.0").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_freeze_that_cannot_be_saved_forfeits_the_next_restore() {
+        let frozen = json!({"error": "account_pending_deletion", "deletion_scheduled_at": "2027-01-02T00:00:00Z"});
+        let server = MockServer::start(vec![(201, "", token_json()), (423, "", frozen.to_string())]).await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = installed(&server, &dir, &store);
+        s.boot();
+        // The freeze file can't be written (a directory stands in its way).
+        std::fs::create_dir(dir.join("frozen")).unwrap();
+        std::fs::write(dir.join("frozen").join("x"), b"").unwrap();
+        s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        // This run holds the freeze in memory.
+        assert!(s.status().frozen_until.is_some());
+        assert_eq!(s.with_access(s.generation(), || ()), None);
+        assert!(!dir.join("token-record").exists(), "the record went instead");
+        // An offline restart can't restore the session at all.
+        let relaunched = installed(&server, &dir, &store);
+        assert_eq!(relaunched.boot().state, State::SignedOut);
+        assert!(store.load().unwrap().is_none(), "the orphaned token is wiped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

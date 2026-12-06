@@ -625,12 +625,12 @@ impl Cache {
         let Some(path) = &self.path else { return };
         self.quarantined.store(true, Ordering::Release);
         let marker = Self::quarantine_path_of(path);
-        if owner_only(&marker).and_then(|f| f.sync_all()).is_ok() {
+        let marked = owner_only(&marker).and_then(|f| f.sync_all()).is_ok();
+        if marked {
             sync_dir(&marker);
-            return;
         }
         #[cfg(unix)]
-        {
+        if !marked {
             for suffix in ["", "-wal", "-shm"] {
                 let mut p = path.as_os_str().to_owned();
                 p.push(suffix);
