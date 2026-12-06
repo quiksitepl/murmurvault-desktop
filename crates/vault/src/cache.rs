@@ -78,6 +78,11 @@ pub struct Cache {
     /// Where `denied` is kept between runs (next to the cache file); `None`
     /// in memory.
     denied_path: Option<std::path::PathBuf>,
+    /// The cache file itself; `None` in memory.
+    path: Option<std::path::PathBuf>,
+    /// A quarantine marker may be on disk (see [`Cache::quarantine`]): the
+    /// next denial file that is saved lifts it.
+    quarantined: std::sync::atomic::AtomicBool,
 }
 
 /// Vaults whose cached state or rows may still hold what the server took
@@ -90,7 +95,8 @@ pub struct Cache {
 /// back rows from before. Kept in a small file next to the cache (written
 /// outside the SQLite transaction that failed), so a restart, even offline,
 /// still hides them; a file that can't be read hides every vault until a
-/// list write commits.
+/// list write commits. A denial that can't be saved either quarantines the
+/// cache ([`Cache::quarantine`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 struct Denied {
     tainted: HashSet<VaultRef>,
@@ -126,53 +132,56 @@ impl Denied {
         }
     }
 
-    fn load(path: &Path) -> Self {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| Self {
-                // Unreadable: nothing is known to be safe.
-                private_all: true,
-                team_all: true,
-                ..Self::default()
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(_) => Self {
-                private_all: true,
-                team_all: true,
-                ..Self::default()
-            },
+    /// Every vault of both kinds: nothing is known to be safe.
+    fn everything() -> Self {
+        Self {
+            private_all: true,
+            team_all: true,
+            ..Self::default()
         }
     }
 
-    /// Best effort: a disk that refuses even this leaves the denial for
-    /// this run only.
-    fn save(&self, path: &Path) {
-        if *self == Self::default() {
-            let _ = std::fs::remove_file(path);
-            return;
+    /// The denials kept at `path`. With a quarantine marker present (or
+    /// one that can't be checked), every vault besides.
+    fn load(path: &Path, quarantine: &Path) -> Self {
+        let mut d = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| Self::everything()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Self::everything(),
+        };
+        if quarantine.try_exists().unwrap_or(true) {
+            d.deny_kind(VaultKind::Private);
+            d.deny_kind(VaultKind::Team);
         }
-        let Ok(json) = serde_json::to_vec(self) else { return };
+        d
+    }
+
+    /// Keep the denials at `path` (none: no file), replaced in one step and
+    /// the directory entry synced. Err when that didn't happen.
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        if *self == Self::default() {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            sync_dir(path);
+            return Ok(());
+        }
+        let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp);
-        let written = {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(&tmp).and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(&json)?;
-                f.sync_all()
-            })
-        };
-        if written.is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        } else {
+        let written = owner_only(&tmp).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&json)?;
+            f.sync_all()
+        });
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
             let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
+        sync_dir(path);
+        Ok(())
     }
 
     fn all(&self, kind: VaultKind) -> &bool {
@@ -188,6 +197,47 @@ impl Denied {
             VaultKind::Team => &mut self.team_all,
         }
     }
+}
+
+/// Create (or truncate) `path` for writing, owner-only on Unix.
+fn owner_only(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Flush the directory holding `path`, so a created, renamed or removed
+/// entry survives power loss. Unix: fsync on the directory. Windows: a
+/// directory handle (backup semantics) flushed, best effort.
+fn sync_dir(path: &Path) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        if let Ok(d) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+        {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = dir;
 }
 
 /// Which unlocked vaults a commit may affect.
@@ -320,7 +370,7 @@ impl Cache {
             }
         }
         let conn = Connection::open(path).map_err(|_| CacheError::Open)?;
-        Self::init(conn, Some(Self::denied_path_of(path)))
+        Self::init(conn, Some(path))
     }
 
     /// The denial file next to the cache at `path` (`<file>-denied`, beside
@@ -331,12 +381,26 @@ impl Cache {
         p.into()
     }
 
+    /// The quarantine marker next to the cache at `path` (see
+    /// [`Cache::quarantine`]).
+    pub fn quarantine_path_of(path: &Path) -> std::path::PathBuf {
+        let mut p = path.as_os_str().to_owned();
+        p.push("-quarantine");
+        p.into()
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory().map_err(|_| CacheError::Open)?, None)
     }
 
-    fn init(conn: Connection, denied_path: Option<std::path::PathBuf>) -> Result<Self> {
-        let denied = Mutex::new(denied_path.as_deref().map(Denied::load).unwrap_or_default());
+    fn init(conn: Connection, path: Option<&Path>) -> Result<Self> {
+        let denied_path = path.map(Self::denied_path_of);
+        let quarantined = path.is_some_and(|p| Self::quarantine_path_of(p).try_exists().unwrap_or(true));
+        let denied = Mutex::new(
+            path.map(|p| Denied::load(&Self::denied_path_of(p), &Self::quarantine_path_of(p)))
+                .unwrap_or_default(),
+        );
+        let path = path.map(Path::to_path_buf);
         conn.execute_batch(
             "PRAGMA secure_delete = ON;
              PRAGMA journal_mode = WAL;
@@ -399,6 +463,8 @@ impl Cache {
                     keyring: std::sync::OnceLock::new(),
                     denied,
                     denied_path,
+                    path,
+                    quarantined: std::sync::atomic::AtomicBool::new(quarantined),
                 };
                 cache.clear()?;
                 cache.lock()?.execute(
@@ -415,6 +481,8 @@ impl Cache {
             keyring: std::sync::OnceLock::new(),
             denied,
             denied_path,
+            path,
+            quarantined: std::sync::atomic::AtomicBool::new(quarantined),
         })
     }
 
@@ -509,16 +577,67 @@ impl Cache {
     }
 
     /// Change the denials and keep the file in step. Under the connection.
-    fn settle<T>(&self, f: impl FnOnce(&mut Denied) -> T) -> T {
+    /// Err when the file couldn't be saved: a denial that grew then holds
+    /// for this run only, and the caller quarantines. One that shrank stays
+    /// wider on disk, which only hides more.
+    fn settle<T>(&self, f: impl FnOnce(&mut Denied) -> T) -> (T, std::io::Result<()>) {
+        use std::sync::atomic::Ordering;
         let mut d = self.denied();
         let before = d.clone();
         let out = f(&mut d);
-        if *d != before {
+        let quarantined = self.quarantined.load(Ordering::Acquire);
+        let mut saved = Ok(());
+        if *d != before || quarantined {
             if let Some(path) = &self.denied_path {
-                d.save(path);
+                saved = d.save(path);
             }
         }
-        out
+        // The file now holds every denial of this run: the marker's
+        // stand-in is no longer needed.
+        if saved.is_ok() && quarantined {
+            if let Some(path) = &self.path {
+                let marker = Self::quarantine_path_of(path);
+                if matches!(std::fs::remove_file(&marker), Ok(())) || !marker.try_exists().unwrap_or(true) {
+                    sync_dir(&marker);
+                    self.quarantined.store(false, Ordering::Release);
+                }
+            }
+        }
+        (out, saved)
+    }
+
+    /// [`Cache::settle`] for a committed write that lifts denials. A file
+    /// that can't be saved stays wider than memory, which only hides more.
+    fn lift(&self, f: impl FnOnce(&mut Denied)) {
+        let ((), _) = self.settle(f);
+    }
+
+    /// A denial couldn't be saved (a full disk may refuse both the SQLite
+    /// write and the denial file): the next start must not read this cache
+    /// offline. An empty marker beside it (no data to write) hides every
+    /// vault until committed list writes settle each kind, as an unreadable
+    /// denial file does. If even that can't be created, on Unix the cache
+    /// files are unlinked (this run keeps its open handle), so the next
+    /// start begins empty. Where neither works (Windows keeps open files
+    /// in place), the denial holds for this run only.
+    fn quarantine(&self) {
+        use std::sync::atomic::Ordering;
+        let Some(path) = &self.path else { return };
+        self.quarantined.store(true, Ordering::Release);
+        let marker = Self::quarantine_path_of(path);
+        if owner_only(&marker).and_then(|f| f.sync_all()).is_ok() {
+            sync_dir(&marker);
+            return;
+        }
+        #[cfg(unix)]
+        {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = path.as_os_str().to_owned();
+                p.push(suffix);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+            }
+            sync_dir(path);
+        }
     }
 
     fn is_denied(&self, r: VaultRef) -> bool {
@@ -606,7 +725,10 @@ impl Cache {
     /// not, so none outlives the denial even if a sync settles it first.
     fn deny(&self, f: impl FnOnce(&Connection, &mut Denied) -> Denial) -> Denial {
         let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let out = self.settle(|d| f(&conn, d));
+        let (out, saved) = self.settle(|d| f(&conn, d));
+        if saved.is_err() {
+            self.quarantine();
+        }
         let Some(keyring) = self.keyring.get() else { return out };
         let mut changes = Vec::new();
         for r in &out.vaults {
@@ -936,7 +1058,7 @@ impl Cache {
             }
         }
         tx.commit()?;
-        self.settle(|d| {
+        self.lift(|d| {
             for r in settled.iter().chain(&removed) {
                 d.tainted.remove(r);
             }
@@ -965,7 +1087,7 @@ impl Cache {
             [],
         )?;
         tx.commit()?;
-        self.settle(|d| {
+        self.lift(|d| {
             d.settle_kind(VaultKind::Team);
             d.tainted.retain(|r| r.kind != VaultKind::Team);
         });
@@ -1026,7 +1148,7 @@ impl Cache {
         tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [r.id as i64])?;
         let n = tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [r.id as i64])?;
         tx.commit()?;
-        self.settle(|d| {
+        self.lift(|d| {
             d.tainted.remove(&r);
             d.exempt.remove(&r);
         });
@@ -1112,7 +1234,7 @@ impl Cache {
         tx.commit()?;
         // A committed sync replaces the vault's state and rows (live ids
         // drop whatever it no longer offers): it settles a denial.
-        self.settle(|d| d.settle_vault(r));
+        self.lift(|d| d.settle_vault(r));
         self.purge(&conn, deleted);
         self.publish(conn, Touched::Vault(r), &[]);
         Ok(true)
@@ -1187,7 +1309,7 @@ impl Cache {
         }
         tx.execute("DELETE FROM meta WHERE key = 'team_available'", [])?;
         tx.commit()?;
-        self.settle(|d| *d = Denied::default());
+        self.lift(|d| *d = Denied::default());
         // Fold the WAL back so deleted pages don't linger in the -wal file.
         // A busy checkpoint (a reader holding an old snapshot) leaves them
         // there, so the wipe counts as failed and is retried.
@@ -1772,6 +1894,78 @@ pub(crate) mod tests {
             assert!(c.snapshot(VaultRef::team(5)).unwrap().is_some());
             assert!(!denied.exists());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cache with team vaults 4 and 5 listed, in a fresh directory.
+    fn cache_with_two_team_vaults(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("cache.sqlite");
+        let c = Cache::open(&p).unwrap();
+        c.bind_owner("o").unwrap();
+        c.write_lists(
+            "o",
+            None,
+            TeamList::Rows(&[team_vault(4), team_vault(5)]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        (dir, p)
+    }
+
+    #[test]
+    fn a_denial_that_cannot_be_saved_quarantines_the_cache() {
+        let (dir, p) = cache_with_two_team_vaults("quarantine");
+        let denied = Cache::denied_path_of(&p);
+        let marker = Cache::quarantine_path_of(&p);
+        let r = VaultRef::team(4);
+        {
+            let c = Cache::open(&p).unwrap();
+            // The denial file can't be written.
+            std::fs::create_dir(&denied).unwrap();
+            c.deny_vault(r);
+            assert!(c.snapshot(r).unwrap().is_none(), "denied for this run");
+            assert!(marker.exists());
+        }
+        std::fs::remove_dir(&denied).unwrap();
+        {
+            // Offline restart: nothing is readable until the lists commit.
+            let c = Cache::open(&p).unwrap();
+            assert!(c.snapshot(VaultRef::team(5)).unwrap().is_none());
+            assert!(c.vaults().unwrap().is_empty() && c.team_vaults().unwrap().is_empty());
+            c.write_lists("o", Some(&[]), TeamList::Rows(&[team_vault(5)]), &HashSet::new())
+                .unwrap();
+            assert!(c.snapshot(VaultRef::team(5)).unwrap().is_some());
+            assert!(c.snapshot(r).unwrap().is_none());
+            assert!(!marker.exists(), "lifted once the denials are saved");
+        }
+        assert!(Cache::open(&p).unwrap().snapshot(VaultRef::team(5)).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_denial_with_no_room_for_a_marker_leaves_no_cache_behind() {
+        let (dir, p) = cache_with_two_team_vaults("quarantine-unlink");
+        let r = VaultRef::team(4);
+        {
+            let c = Cache::open(&p).unwrap();
+            // Neither the denial file nor the marker can be written.
+            std::fs::create_dir(Cache::denied_path_of(&p)).unwrap();
+            std::fs::create_dir(Cache::quarantine_path_of(&p)).unwrap();
+            c.deny_vault(r);
+            assert!(c.snapshot(r).unwrap().is_none());
+            assert!(!p.exists(), "cache unlinked");
+            // This run keeps working on its open handle.
+            assert!(c.snapshot(VaultRef::team(5)).unwrap().is_some());
+        }
+        std::fs::remove_dir(Cache::denied_path_of(&p)).unwrap();
+        std::fs::remove_dir(Cache::quarantine_path_of(&p)).unwrap();
+        let c = Cache::open(&p).unwrap();
+        assert!(c.snapshot(r).unwrap().is_none());
+        assert!(c.team_vaults().unwrap().is_empty(), "the next start begins empty");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
