@@ -121,6 +121,29 @@ describe("VaultShell lists", () => {
     expect(w.get("[data-test=vault-title]").text()).toBe("Shared");
   });
 
+  it("syncs a vault selected while another vault's sync is still out", async () => {
+    const held: Array<() => void> = [];
+    backend(
+      () => lists(),
+      () => new Promise((resolve) => held.push(() => resolve({ synced: true }))),
+    );
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    const syncs = () => invoke.mock.calls.filter(([cmd]) => cmd === "vault_sync").map(([, a]) => a);
+    expect(syncs()).toEqual([{ vault: { kind: "private", id: 1 } }]);
+
+    await w.get("[data-test=sidebar-vault-team-1]").trigger("click");
+    await flushPromises();
+    expect(syncs()).toEqual([{ vault: { kind: "private", id: 1 } }, { vault: { kind: "team", id: 1 } }]);
+
+    // Back to the first vault while its sync is still out: not asked twice.
+    await w.get("[data-test=sidebar-vault-private-1]").trigger("click");
+    await flushPromises();
+    expect(syncs()).toHaveLength(2);
+    held.forEach((done) => done());
+    await flushPromises();
+  });
+
   it("shows a failed sync by its meaning", async () => {
     backend(
       () => lists({ teamVaults: [] }),

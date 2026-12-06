@@ -41,7 +41,8 @@ export function useVaultShell() {
   const hits = ref<SearchHit[]>([]);
   const selectedItem = ref<{ vault: VaultRef; id: number } | null>(null);
   const unlocking = ref(false);
-  const syncing = ref(false);
+  /** Vaults with a sync out, one entry each: selecting another vault never skips its own sync. */
+  const syncingVaults = ref<VaultRef[]>([]);
   const error = ref<string | null>(null);
   let alive = true;
   const unlisteners: Array<() => void> = [];
@@ -54,6 +55,9 @@ export function useVaultShell() {
   );
   const current = computed(() => (selected.value ? allVaults.value.find((v) => sameVault(v, selected.value!)) : null));
   const isUnlocked = (r: VaultRef) => unlocked.value.some((u) => sameVault(u, r));
+  const isSyncing = (r: VaultRef) => syncingVaults.value.some((v) => sameVault(v, r));
+  /** The selected vault has a sync out (the refresh button spins for it only). */
+  const syncing = computed(() => (selected.value ? isSyncing(selected.value) : false));
   const vaultName = (r: VaultRef) => allVaults.value.find((v) => sameVault(v, r))?.name ?? "";
 
   const show = (e: unknown) => {
@@ -156,14 +160,15 @@ export function useVaultShell() {
   const sync = async () => {
     const r = selected.value;
     // A pending invitation has nothing to sync until it's accepted on the web.
-    if (!r || syncing.value || current.value?.team?.status === "pending") return;
-    syncing.value = true;
+    if (!r || isSyncing(r) || current.value?.team?.status === "pending") return;
+    const mine = { kind: r.kind, id: r.id };
+    syncingVaults.value = [...syncingVaults.value, mine];
     try {
-      await vaultSync(r);
+      await vaultSync(mine);
     } catch (e) {
-      if (alive && selected.value && sameVault(selected.value, r)) show(e);
+      if (alive && selected.value && sameVault(selected.value, mine)) show(e);
     } finally {
-      if (alive) syncing.value = false;
+      if (alive) syncingVaults.value = syncingVaults.value.filter((v) => !sameVault(v, mine));
     }
   };
 
