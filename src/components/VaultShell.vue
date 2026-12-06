@@ -17,7 +17,8 @@ const props = defineProps<{ status: SessionStatus; probe: boolean }>();
 const emit = defineEmits<{ probe: [] }>();
 
 const shell = useVaultShell();
-const { lists, unlocked, selected, current, items, skipped, query, hits, shownItem, unlocking, syncing } = shell;
+const { lists, unlocked, selected, current, items, itemsOf, skipped, query, hits, shownItem, unlocking, syncing } =
+  shell;
 const passphrase = ref("");
 const pageError = ref<string | null>(null);
 const touch = createToucher();
@@ -27,7 +28,9 @@ const pending = computed(() => current.value?.team?.status === "pending");
 const rows = computed(() =>
   query.value.trim()
     ? hits.value.map((h) => ({ vault: h.vault, item: h.item, where: shell.vaultName(h.vault) }))
-    : items.value.map((item) => ({ vault: selected.value!, item, where: null as string | null })),
+    : itemsOf.value
+      ? items.value.map((item) => ({ vault: itemsOf.value!, item, where: null as string | null }))
+      : [],
 );
 const error = computed(() => pageError.value ?? shell.error.value);
 

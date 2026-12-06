@@ -34,6 +34,8 @@ export function useVaultShell() {
   const unlocked = ref<VaultRef[]>([]);
   const selected = ref<VaultRef | null>(null);
   const items = ref<Item[]>([]);
+  /** The vault `items` belong to (rows are labelled with it, never with a newer selection). */
+  const itemsOf = ref<VaultRef | null>(null);
   const skipped = ref(0);
   const query = ref("");
   const hits = ref<SearchHit[]>([]);
@@ -58,23 +60,28 @@ export function useVaultShell() {
     if (alive) error.value = errorMessage(e);
   };
 
+  const clearItems = () => {
+    items.value = [];
+    itemsOf.value = null;
+    skipped.value = 0;
+  };
+
   const loadItems = async () => {
     const fresh = nextItems();
     const r = selected.value;
     if (!r || !isUnlocked(r)) {
-      items.value = [];
-      skipped.value = 0;
+      clearItems();
       return;
     }
     try {
       const answer = await vaultItems(r);
       if (!alive || !fresh()) return;
       items.value = [...answer.items].sort((a, b) => a.name.localeCompare(b.name));
+      itemsOf.value = { kind: r.kind, id: r.id };
       skipped.value = answer.skipped;
     } catch (e) {
       if (!alive || !fresh()) return;
-      items.value = [];
-      skipped.value = 0;
+      clearItems();
       // Locked meanwhile: the keyring event updates the view.
       if (!(typeof e === "object" && e && (e as { code?: string }).code === "E_LOCKED")) show(e);
     }
@@ -89,6 +96,25 @@ export function useVaultShell() {
     }
     const found = await vaultSearch(q, 200).catch(() => [] as SearchHit[]);
     if (alive && fresh()) hits.value = found;
+  };
+
+  /**
+   * A vault locked: everything decrypted from it leaves the screen now, and
+   * answers asked before the lock are dropped. The reload that follows
+   * fills in the rest.
+   */
+  const forget = (r: VaultRef) => {
+    unlocked.value = unlocked.value.filter((u) => !sameVault(u, r));
+    nextLists();
+    if (hits.value.some((h) => sameVault(h.vault, r))) {
+      nextSearch();
+      hits.value = hits.value.filter((h) => !sameVault(h.vault, r));
+    }
+    if (itemsOf.value && sameVault(itemsOf.value, r)) {
+      nextItems();
+      clearItems();
+    }
+    if (selectedItem.value && sameVault(selectedItem.value.vault, r)) selectedItem.value = null;
   };
 
   /** Keep a valid selection: the previous one if it still exists, else the first vault. */
@@ -134,6 +160,9 @@ export function useVaultShell() {
     selected.value = { kind: r.kind, id: r.id };
     selectedItem.value = null;
     error.value = null;
+    // The previous vault's rows never show under the new one while it loads.
+    nextItems();
+    clearItems();
     void loadItems();
     void sync();
   };
@@ -170,7 +199,7 @@ export function useVaultShell() {
   const shownItem = computed<{ vault: VaultRef; item: Item } | null>(() => {
     const s = selectedItem.value;
     if (!s || !isUnlocked(s.vault)) return null;
-    const fromList = selected.value && sameVault(selected.value, s.vault) ? items.value : [];
+    const fromList = itemsOf.value && sameVault(itemsOf.value, s.vault) ? items.value : [];
     const fromHits = hits.value.filter((h) => sameVault(h.vault, s.vault)).map((h) => h.item);
     const item = [...fromList, ...fromHits].find((i) => i.id === s.id);
     return item ? { vault: s.vault, item } : null;
@@ -182,11 +211,27 @@ export function useVaultShell() {
       if (alive) unlisteners.push(off);
       else off();
     };
-    await listen(onKeyringChanged(() => void reload()));
+    await listen(
+      onKeyringChanged((change) => {
+        if (change.what === "locked") forget(change.vault);
+        void reload();
+      }),
+    );
     await listen(
       onVaultsChanged((change) => {
-        if (change.what === "lists") void reload();
-        else if (selected.value && sameVault(change.vault, selected.value)) void loadItems();
+        if (change.what === "lists") {
+          void reload();
+          return;
+        }
+        // Rows of the synced vault may be gone or changed: drop what is shown
+        // from it until the fresh answers arrive.
+        const r = change.vault;
+        if (hits.value.some((h) => sameVault(h.vault, r))) {
+          nextSearch();
+          hits.value = hits.value.filter((h) => !sameVault(h.vault, r));
+          void runSearch();
+        }
+        if (selected.value && sameVault(r, selected.value)) void loadItems();
       }),
     );
     await reload();
@@ -204,6 +249,7 @@ export function useVaultShell() {
     selected,
     current,
     items,
+    itemsOf,
     skipped,
     query,
     hits,
