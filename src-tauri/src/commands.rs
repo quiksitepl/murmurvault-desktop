@@ -125,7 +125,9 @@ mod probe {
         result(platform::set_capture_exclusion(&window, enabled))
     }
 
-    #[tauri::command]
+    // Async: writing the clipboard may wait for its previous owner and for
+    // a clear in progress, which may wait for the main thread.
+    #[tauri::command(async)]
     pub fn copy_sensitive<R: Runtime>(app: AppHandle<R>, text: String, clear_after_secs: u64) -> Value {
         let window = app.get_webview_window("main");
         result(crate::clipboard::copy_from(

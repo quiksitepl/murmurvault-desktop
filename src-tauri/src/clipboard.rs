@@ -78,7 +78,10 @@ mod imp {
     pub type Mark = isize;
 
     pub fn write<R: Runtime>(_window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
-        let change_count = pasteboard_write(text.expose())?;
+        // Off the main thread there's no pool draining AppKit's autoreleased
+        // objects: one per call, so a long-lived thread never accumulates
+        // them.
+        let change_count = objc2::rc::autoreleasepool(|_| pasteboard_write(text.expose()))?;
         drop(text);
         Ok((
             change_count,
@@ -94,7 +97,8 @@ mod imp {
     /// Clear if nobody wrote since our own write (plan Q16).
     /// Always done: the pasteboard needs no opening.
     pub fn clear(mark: &Mark) -> bool {
-        clear_if_still_ours(&NSPasteboard::generalPasteboard(), *mark);
+        // Drained per call (see `write`): the worker thread lives for the run.
+        objc2::rc::autoreleasepool(|_| clear_if_still_ours(&NSPasteboard::generalPasteboard(), *mark));
         true
     }
 
@@ -106,11 +110,8 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::OnceLock;
-
     use murmurvault_core::record::SecretString;
     use serde_json::{json, Value};
-    use sha2::{Digest, Sha256};
     use tauri::{Runtime, WebviewWindow};
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -176,51 +177,34 @@ mod imp {
         unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) }
     }
 
-    /// Key for the text digests below, random per process: a digest kept in
-    /// memory tells nothing about the value without it.
-    fn digest_key() -> &'static [u8; 32] {
-        static KEY: OnceLock<[u8; 32]> = OnceLock::new();
-        KEY.get_or_init(|| {
-            let mut key = [0u8; 32];
-            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
-            key
-        })
-    }
+    /// Our private format, written with every copy: a random id of that
+    /// copy, its data handed over at once (never delayed-rendered).
+    const COPY_MARKER: &str = "MurmurVault.ClipboardCopy";
 
-    /// Keyed digest of UTF-16 text (without its terminator).
-    fn digest(units: &[u16]) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"murmurvault-desktop/clipboard-text\0");
-        h.update(digest_key());
-        // SAFETY: the same memory viewed as bytes (little-endian on Windows).
-        h.update(unsafe { std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2) });
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&h.finalize());
-        out
-    }
-
-    /// Whether the open clipboard's text has `expected` as its digest,
-    /// read in place (never copied). `None` when there is text but it
-    /// couldn't be read: unknown.
+    /// Whether the open clipboard still carries the marker of our copy
+    /// `nonce`. Only our own format is read, never another app's, so no
+    /// delayed rendering is ever asked for. `None` when the marker is there
+    /// but couldn't be read: unknown.
     ///
     /// # Safety
     /// The clipboard must be open by this thread.
-    unsafe fn text_matches(expected: &[u8; 32]) -> Option<bool> {
+    unsafe fn marker_matches(nonce: &[u8; 16]) -> Option<bool> {
+        let format = register(COPY_MARKER);
         // SAFETY: the caller holds the clipboard open; the block is locked
         // for the read and only read within its size.
         unsafe {
-            if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            if format == 0 || IsClipboardFormatAvailable(format).is_err() {
                 return Some(false);
             }
-            let handle = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
-            let size = GlobalSize(handle);
-            let ptr = GlobalLock(handle) as *const u16;
+            let handle = HGLOBAL(GetClipboardData(format).ok()?.0);
+            if GlobalSize(handle) < nonce.len() {
+                return Some(false);
+            }
+            let ptr = GlobalLock(handle) as *const u8;
             if ptr.is_null() {
                 return None;
             }
-            let units = std::slice::from_raw_parts(ptr, size / 2);
-            let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-            let same = digest(&units[..len]) == *expected;
+            let same = std::slice::from_raw_parts(ptr, nonce.len()) == nonce;
             let _ = GlobalUnlock(handle);
             Some(same)
         }
@@ -233,13 +217,13 @@ mod imp {
     /// Same sequence number (and our window still the owner, when the copy
     /// had one): nothing changed. Otherwise the sequence alone proves
     /// nothing (another app may add a format without emptying the
-    /// clipboard): the current text is compared, by keyed digest, with the
-    /// value we wrote. A different text, or none, means ours is gone; the
-    /// same text is cleared whoever put it there.
+    /// clipboard): our copy's marker is checked. Every new copy empties the
+    /// clipboard first, which drops the marker; while it is there, so is
+    /// our value.
     ///
     /// `Busy` when the clipboard couldn't be opened (another app holds it
-    /// open) and `Failed` when emptying it, or reading the text, failed: the
-    /// caller retries both.
+    /// open) and `Failed` when emptying it, or reading the marker, failed:
+    /// the caller retries both.
     fn clear_if_still_there(mark: &Mark) -> Outcome {
         // SAFETY: plain clipboard calls; closed on every path that opened it.
         unsafe {
@@ -253,7 +237,7 @@ mod imp {
             let still_there = if unchanged {
                 Some(true)
             } else {
-                text_matches(&mark.digest)
+                marker_matches(&mark.nonce)
             };
             let outcome = match still_there {
                 Some(false) => Outcome::Replaced,
@@ -275,12 +259,12 @@ mod imp {
     }
 
     /// Our write: the sequence number after it, our window if any, and the
-    /// keyed digest of the text.
+    /// random id its marker carries.
     #[derive(Clone, Copy, Default)]
     pub struct Mark {
         sequence: u32,
         owner: Option<isize>,
-        digest: [u8; 32],
+        nonce: [u8; 16],
     }
 
     /// Clear if the clipboard still holds our value (plan Q16): one attempt,
@@ -314,8 +298,7 @@ mod imp {
     }
 
     pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
-        // CF_UNICODETEXT ends at the first NUL: readers would paste a prefix,
-        // and the clear's digest of what they see would never match ours.
+        // CF_UNICODETEXT ends at the first NUL: readers would paste a prefix.
         if text.expose().contains('\0') {
             return Err("E_CLIPBOARD_NUL".into());
         }
@@ -326,7 +309,8 @@ mod imp {
         let mut wide: Zeroizing<Vec<u16>> = Zeroizing::new(Vec::with_capacity(text.expose().len() + 1));
         wide.extend(text.expose().encode_utf16());
         wide.push(0);
-        let text_digest = digest(&wide[..wide.len() - 1]);
+        let mut nonce = [0u8; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
         // SAFETY: plain Win32 clipboard sequence, closed on every path below.
         unsafe { OpenClipboard(hwnd) }.map_err(|e| format!("E_OPEN_CLIPBOARD {e}"))?;
         let outcome = (|| {
@@ -339,6 +323,7 @@ mod imp {
             set_format(register("ExcludeClipboardContentFromMonitorProcessing"), &[0])?;
             set_format(register("CanIncludeInClipboardHistory"), &0u32.to_le_bytes())?;
             set_format(register("CanUploadToCloudClipboard"), &0u32.to_le_bytes())?;
+            set_format(register(COPY_MARKER), &nonce)?;
             // SAFETY: wide is a valid u16 buffer; viewed as bytes for the copy.
             let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
             set_format(CF_UNICODETEXT, bytes)
@@ -362,11 +347,7 @@ mod imp {
         let sequence = unsafe { GetClipboardSequenceNumber() };
         let owner = hwnd.map(|h| h.0 as isize);
         Ok((
-            Mark {
-                sequence,
-                owner,
-                digest: text_digest,
-            },
+            Mark { sequence, owner, nonce },
             json!({
                 "formats": ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0", "CF_UNICODETEXT"],
                 "sequence": sequence,
@@ -425,8 +406,9 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 /// for, and quit when the write is gone.
 static CHANGED: Condvar = Condvar::new();
 /// Held for the length of an OS clear and of a copy (the write and its
-/// record), so neither interleaves with the other. Never taken while
-/// `PENDING` is held.
+/// record, see [`Written`]), so neither interleaves with the other. Taken
+/// before the session, cache and keyring locks (a copy records its write
+/// under them) and before `PENDING`, never while holding any of them.
 static CLEARING: Mutex<()> = Mutex::new(());
 /// Whether the clearing worker runs. Nothing is copied without it.
 static WORKER: Mutex<bool> = Mutex::new(false);
@@ -464,48 +446,84 @@ fn try_clearing() -> Option<MutexGuard<'static, ()>> {
     }
 }
 
-/// Write `text` as sensitive and clear it after `clear_after_secs` (0: no
-/// timer) if the clipboard still holds it. A value from `vault` (copied
-/// under the given unlock) is also cleared when that unlock ends. Replaces
-/// any earlier pending write: that one is no longer on the clipboard.
+/// A sensitive write on the clipboard, not yet recorded. It holds
+/// `CLEARING`, so no clear (of the previous write, which could check before
+/// this write and empty after it) runs until it is kept or discarded.
+/// Created and finished on one thread, off the main thread: a write waits
+/// for the previous clipboard owner (`WM_DESTROYCLIPBOARD` on Windows) and
+/// for a clear in progress, which may itself wait for the main thread.
+pub struct Written {
+    mark: imp::Mark,
+    info: Value,
+    _clearing: MutexGuard<'static, ()>,
+}
+
+/// Write `text` as sensitive. Keep the result ([`Written::keep`]) to have
+/// it cleared later, or discard it ([`Written::discard`]) if it must not
+/// stay. Never written without a worker to clear it.
+pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<Written, String> {
+    if !worker_running() {
+        return Err("E_SPAWN".into());
+    }
+    let clearing = clearing();
+    let (mark, info) = imp::write(window, text)?;
+    Ok(Written {
+        mark,
+        info,
+        _clearing: clearing,
+    })
+}
+
+impl Written {
+    /// Record the write: cleared after `clear_after_secs` (0: no timer) if
+    /// the clipboard still holds it, and, for a value from `vault` (copied
+    /// under the given unlock), when that unlock ends. Replaces any earlier
+    /// pending write: that one is no longer on the clipboard.
+    pub fn keep(self, clear_after_secs: u64, vault: Option<(VaultRef, u64)>) -> Value {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        *pending() = (clear_after_secs != 0).then(|| Pending {
+            id,
+            vault,
+            mark: self.mark,
+            due: Instant::now().checked_add(Duration::from_secs(clear_after_secs)),
+            tries: 0,
+        });
+        CHANGED.notify_all();
+        let mut info = self.info;
+        if let Value::Object(map) = &mut info {
+            map.insert("clear_after_secs".into(), clear_after_secs.into());
+        }
+        info
+    }
+
+    /// The write must not stay (its vault locked while it was written):
+    /// cleared now, or, if the clipboard can't be cleared right now, by the
+    /// worker as soon as it can.
+    pub fn discard(self) {
+        if imp::clear(&self.mark) {
+            return;
+        }
+        *pending() = Some(Pending {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            vault: None,
+            mark: self.mark,
+            due: Some(Instant::now()),
+            tries: 0,
+        });
+        CHANGED.notify_all();
+    }
+}
+
+/// [`write`] and [`Written::keep`] in one step, for a value not tied to a
+/// vault's unlock (probe builds' copy command).
+#[cfg(feature = "probe")]
 pub fn copy_from<R: Runtime>(
     window: Option<&WebviewWindow<R>>,
     text: SecretString,
     clear_after_secs: u64,
     vault: Option<(VaultRef, u64)>,
 ) -> Result<Value, String> {
-    // No worker, no clear: never write the secret.
-    if !worker_running() {
-        return Err("E_SPAWN".into());
-    }
-    // A clear of the previous write running now could check before this
-    // write and empty after it (macOS has no compare-and-clear; on Windows a
-    // copy of the same value matches the old digest). No clear starts until
-    // this write is recorded, and a copy doesn't start while one runs.
-    // macOS waits for it (a pasteboard clear never waits on anything).
-    // Windows doesn't: a copy runs on the main thread, and a clear in
-    // progress may be waiting for it (`WM_DESTROYCLIPBOARD`), so the copy is
-    // refused as busy.
-    #[cfg(target_os = "macos")]
-    let _clearing = clearing();
-    #[cfg(not(target_os = "macos"))]
-    let Some(_clearing) = try_clearing() else {
-        return Err("E_CLIPBOARD_BUSY".into());
-    };
-    let (mark, mut info) = imp::write(window, text)?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    *pending() = (clear_after_secs != 0).then(|| Pending {
-        id,
-        vault,
-        mark,
-        due: Instant::now().checked_add(Duration::from_secs(clear_after_secs)),
-        tries: 0,
-    });
-    CHANGED.notify_all();
-    if let Value::Object(map) = &mut info {
-        map.insert("clear_after_secs".into(), clear_after_secs.into());
-    }
-    Ok(info)
+    Ok(write(window, text)?.keep(clear_after_secs, vault))
 }
 
 /// Start the clearing worker once; false if it can't run.

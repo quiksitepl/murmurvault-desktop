@@ -220,7 +220,15 @@ pub struct Copied {
 
 /// Copy one field to the clipboard as sensitive, without the value
 /// passing through the webview. `E_NOTHING_TO_COPY` for an empty field.
-#[tauri::command]
+///
+/// Off the main thread (`async`), and the clipboard is written with no
+/// session, cache or keyring lock held: writing waits for the previous
+/// owner (`WM_DESTROYCLIPBOARD` on Windows) and for a clear in progress. The
+/// value is read under the locks, written, then the row is read again under
+/// them: still unlocked under the same unlock and at the same revision, the
+/// write is recorded there, tied to this unlock, so the lock that ends it
+/// clears it (`clipboard::clear_from`). Otherwise it is cleared at once.
+#[tauri::command(async)]
 pub fn vault_entry_copy<R: Runtime>(
     app: AppHandle<R>,
     vaults: State<'_, Vaults>,
@@ -230,16 +238,27 @@ pub fn vault_entry_copy<R: Runtime>(
     field: String,
 ) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
-    // Written while the vault is still unlocked (keyring lock held), tied to
-    // this unlock: its lock comes after and clears it (`clipboard::clear_from`).
-    with_record(&vaults, vault, id, &revision, |record, unlock| {
+    let (text, unlock) = with_record(&vaults, vault, id, &revision, |record, unlock| {
         let (value, _) = self::field(&record, &field)?;
         let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
-        let text = SecretString::new(value.expose().to_string());
-        drop(record);
-        crate::clipboard::copy_from(window.as_ref(), text, CLIPBOARD_CLEAR_SECS, Some((vault, unlock)))
-            .map_err(|_| error("E_CLIPBOARD"))
+        Ok((SecretString::new(value.expose().to_string()), unlock))
     })?;
+    let written = crate::clipboard::write(window.as_ref(), text).map_err(|_| error("E_CLIPBOARD"))?;
+    let mut written = Some(written);
+    let kept = with_record(&vaults, vault, id, &revision, |_, now| {
+        if now != unlock {
+            // Locked and unlocked again meanwhile: not this unlock's copy.
+            return Err(CommandError::from(UnlockError::Superseded));
+        }
+        if let Some(w) = written.take() {
+            w.keep(CLIPBOARD_CLEAR_SECS, Some((vault, unlock)));
+        }
+        Ok(())
+    });
+    if let Some(w) = written.take() {
+        w.discard();
+    }
+    kept?;
     Ok(Copied {
         clear_after_secs: CLIPBOARD_CLEAR_SECS,
     })
