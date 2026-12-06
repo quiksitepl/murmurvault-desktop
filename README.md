@@ -36,11 +36,22 @@ sign-in and no vault UI yet. See [`docs/m0-report.md`](docs/m0-report.md).
 npm ci
 npm run dev            # dev app (com.murmurvault.desktop.dev, "MurmurVault Dev"), hot reload
 npm run build:debug    # unsigned debug bundle: .app + .dmg on macOS, NSIS on Windows
-npm run build:release  # release build + updater artifacts (needs TAURI_SIGNING_PRIVATE_KEY; CI only later)
+npm run build:dev:signed  # macOS: debug bundle signed with the Apple Development identity + dev profile
+npm run build:release  # release build + updater artifacts (needs TAURI_SIGNING_PRIVATE_KEY; CI does this)
 ```
 
-On macOS the debug bundle is ad-hoc signed. Its Accessibility grant is tied
-to that exact binary, so you have to grant it again after each rebuild.
+On macOS `build:debug` is ad-hoc signed, so its Accessibility grant is tied to
+that exact binary and is lost on every rebuild. `build:dev:signed` signs with
+the Apple Development certificate and the `.dev` provisioning profile
+(`scripts/prepare-signing.sh` copies it from
+`~/Library/MobileDevice/Provisioning Profiles`), so the grant survives
+rebuilds and passkeys / the Secure Enclave keychain group work. Switching from
+an ad-hoc build to a signed one once needs
+`tccutil reset Accessibility com.murmurvault.desktop.dev` and a new grant.
+
+Releases: push a `v*` tag (or run the *Release (macOS)* workflow by hand).
+The job runs in the gated `release` environment and publishes a notarized,
+stapled universal DMG plus the updater feed to GitHub Releases.
 
 `npm run dev` and `build:debug` use `src-tauri/tauri.dev.conf.json`, which
 turns on the `probe` cargo feature and the `probe` capability. Those builds

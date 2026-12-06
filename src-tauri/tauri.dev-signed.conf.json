@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "macOS": {
+      "signingIdentity": "81329B2687A5BC6DF082764030EACFF6BE121DDE",
+      "hardenedRuntime": true,
+      "entitlements": "entitlements/dev.entitlements",
+      "files": {
+        "embedded.provisionprofile": "signing/dev.provisionprofile"
+      }
+    }
+  }
+}

@@ -9,6 +9,7 @@ mod hotkeys;
 mod platform;
 mod probe_log;
 mod selftest;
+mod updates;
 
 use std::sync::Mutex;
 
@@ -48,6 +49,8 @@ pub fn run() {
         commands::request_accessibility,
         commands::validate_chord,
         commands::crypto_selftest,
+        updates::check_update,
+        updates::install_update,
         commands::set_autotype_text,
         commands::autotype_after_delay,
         commands::set_capture_exclusion,
@@ -55,6 +58,8 @@ pub fn run() {
         commands::webauthn_info,
         commands::webauthn_prf_probe,
         commands::hello_sign_probe,
+        commands::secure_enclave_probe,
+        commands::secure_enclave_delete,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -62,6 +67,8 @@ pub fn run() {
         commands::request_accessibility,
         commands::validate_chord,
         commands::crypto_selftest,
+        updates::check_update,
+        updates::install_update,
     ]);
 
     builder
@@ -70,14 +77,97 @@ pub fn run() {
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());
             probe_log::append("crypto_selftest", &commands::crypto_selftest());
+            // Probe builds: MURMURVAULT_PROBE_SE=<key name> runs the Secure
+            // Enclave probe at startup (Touch ID prompt) and logs the result.
+            #[cfg(feature = "probe")]
+            if let Ok(key_name) = std::env::var("MURMURVAULT_PROBE_SE") {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new().name("se-probe".into()).spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let result = platform::secure_enclave_probe(&handle, &key_name);
+                    probe_log::append("secure_enclave", &result);
+                });
+            }
+            // Probe builds: MURMURVAULT_PROBE_PRF="<rpId> <salt b64url> [cred ids,…]"
+            // runs one passkey PRF assertion at startup and logs it.
+            #[cfg(feature = "probe")]
+            if let Ok(spec) = std::env::var("MURMURVAULT_PROBE_PRF") {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new().name("prf-probe".into()).spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let mut parts = spec.split_whitespace();
+                    let (rp, salt) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                    let ids: Vec<String> = parts
+                        .next()
+                        .map(|c| c.split(',').map(str::to_string).collect())
+                        .unwrap_or_default();
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let result = platform::webauthn_prf_probe(&window, rp, salt, &ids);
+                        probe_log::append("webauthn_prf", &result);
+                    }
+                });
+            }
+            // Probe builds (macOS): MURMURVAULT_PROBE_AXDIAG_MS=<ms>[,<ms>…] logs
+            // the AX error code of each capture read at each time after start.
+            #[cfg(all(feature = "probe", target_os = "macos"))]
+            if let Ok(spec) = std::env::var("MURMURVAULT_PROBE_AXDIAG_MS") {
+                let times: Vec<u64> = spec.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                let _ = std::thread::Builder::new().name("ax-diag".into()).spawn(move || {
+                    let start = std::time::Instant::now();
+                    for ms in times {
+                        let at = std::time::Duration::from_millis(ms);
+                        std::thread::sleep(at.saturating_sub(start.elapsed()));
+                        let mut steps: serde_json::Map<String, serde_json::Value> =
+                            murmurvault_input::autotype::diagnose()
+                                .into_iter()
+                                .map(|(k, v)| (k.to_string(), v.into()))
+                                .collect();
+                        steps.insert("at_ms".into(), ms.into());
+                        probe_log::append("ax_diag", &serde_json::Value::Object(steps));
+                    }
+                });
+            }
             // Probe builds: MURMURVAULT_PROBE_AUTOTYPE_MS=<ms> types the test
             // string into whatever is focused after the delay (scripted runs).
+            // MURMURVAULT_PROBE_AUTOTYPE_REPEAT=<n> repeats the test string n
+            // times (1..=100), for runs long enough to interrupt.
             #[cfg(feature = "probe")]
             if let Some(ms) = std::env::var("MURMURVAULT_PROBE_AUTOTYPE_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
             {
+                if let Some(n) = std::env::var("MURMURVAULT_PROBE_AUTOTYPE_REPEAT")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|n| (1..=100).contains(n))
+                {
+                    let state = app.state::<AppState>();
+                    let lock = state.autotype_text.lock();
+                    if let Ok(mut text) = lock {
+                        let repeated = text.expose().repeat(n);
+                        *text = SecretString::new(repeated);
+                    }
+                }
                 let _ = hotkeys::schedule_autotype(app.handle().clone(), Some(std::time::Duration::from_millis(ms)));
+                // MURMURVAULT_PROBE_AUTOTYPE_AGAIN_MS=<ms>: a second "press" that
+                // long after the first (e.g. after ACCESSIBILITY_NOT_READY).
+                if let Some(again) = std::env::var("MURMURVAULT_PROBE_AUTOTYPE_AGAIN_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    let handle = app.handle().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("autotype-again".into())
+                        .spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(again));
+                            if let Err(code) = hotkeys::schedule_autotype(handle, Some(std::time::Duration::ZERO)) {
+                                probe_log::append(
+                                    "autotype-result",
+                                    &serde_json::json!({ "ok": false, "error": { "code": code } }),
+                                );
+                            }
+                        });
+                }
             }
             Ok(())
         })

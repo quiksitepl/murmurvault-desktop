@@ -20,11 +20,15 @@ fn main() {
         "autotype_after_delay",
         "validate_chord",
         "crypto_selftest",
+        "check_update",
+        "install_update",
         "set_capture_exclusion",
         "copy_sensitive",
         "webauthn_info",
         "webauthn_prf_probe",
         "hello_sign_probe",
+        "secure_enclave_probe",
+        "secure_enclave_delete",
     ])))
     .expect("Tauri build configuration failed");
 }

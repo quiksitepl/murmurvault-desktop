@@ -364,6 +364,12 @@ pub fn request_permission() -> bool {
 
 /// Captures the focused app, window and element, and runs the checks that
 /// do not change while focus stays put (trust, Secure Input, UIPI).
+/// macOS probe diagnostics for capture failures (AX error codes per read).
+#[cfg(target_os = "macos")]
+pub fn diagnose() -> Vec<(&'static str, String)> {
+    imp::diagnose()
+}
+
 pub fn capture_target() -> Result<Target, AutoTypeError> {
     let inner = imp::capture()?;
     let info = TargetInfo { pid: inner.focus.pid };

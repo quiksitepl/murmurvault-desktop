@@ -63,7 +63,10 @@ describe("debug screen", () => {
     expect(w.get("[data-test=hotkey-palette]").text()).toContain("FAILED");
     expect(w.get("[data-test=hotkey-palette]").text()).toContain("taken");
     expect(w.get("[data-test=results]").text()).toContain("7 records");
-    expect(w.text()).not.toContain("WebAuthn PRF");
+    expect(w.text()).toContain("passkey PRF");
+    expect(w.text()).toContain("Secure Enclave");
+    expect(w.text()).not.toContain("Windows Hello");
+    expect(w.text()).toContain("Check for update");
   });
 
   it("hides the probe sections in a build without the probe feature", async () => {

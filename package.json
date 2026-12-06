@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "build:debug": "tauri build --debug --config src-tauri/tauri.dev.conf.json",
-    "build:release": "tauri build --config src-tauri/tauri.release.conf.json",
+    "build:dev:signed": "sh scripts/prepare-signing.sh dev && tauri build --debug --config src-tauri/tauri.dev.conf.json --config src-tauri/tauri.dev-signed.conf.json",
+    "build:release": "sh scripts/prepare-signing.sh release && tauri build --config src-tauri/tauri.release.conf.json",
     "ui:dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "ui:build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",

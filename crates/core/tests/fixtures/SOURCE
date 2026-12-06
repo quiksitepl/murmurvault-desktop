@@ -1,3 +1,4 @@
 source: patimio66/murmurvault@aa6e86cadb58e04e09689e5a8d85d193fc6e879a tests/fixtures/crypto-vectors.json (last changed in 90a138d44bf448f37aaa2445585c998e575458c0; same bytes as mobile's vendored copy)
 source: patimio66/murmurvault@aa6e86cadb58e04e09689e5a8d85d193fc6e879a tests/fixtures/team-crypto-vectors.json (last changed in d54bca50c15944fb4b574385f207ff828c99d8ae, PR #57)
 Never hand-edit. To update: copy both files from the web repo, regenerate the .sha256 files with `shasum -a 256 <file> > <file>.sha256`, and update this file.
+source: desktop-only, generated in this repo by gen_quick_unlock_vectors.py (Python stdlib hmac/hashlib, independent of the Rust code) for quick-unlock-vectors.json. Not from the web repo.

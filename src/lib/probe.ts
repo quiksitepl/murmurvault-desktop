@@ -49,6 +49,11 @@ export const webauthnPrfProbe = (rpId: string, prfSalt: string, credentialIds: s
 export const helloSignProbe = (keyName: string, challenge: string) =>
   invoke<ProbeResult>("hello_sign_probe", { keyName, challenge });
 
+export const secureEnclaveProbe = (keyName: string) => invoke<ProbeResult>("secure_enclave_probe", { keyName });
+export const secureEnclaveDelete = (keyName: string) => invoke<ProbeResult>("secure_enclave_delete", { keyName });
+export const checkUpdate = () => invoke<Record<string, unknown>>("check_update");
+export const installUpdate = () => invoke<Record<string, unknown>>("install_update");
+
 export type LogEntry = { at: string; kind: string; payload: unknown };
 
 /** Subscribes to hotkey + auto-type events from Rust. */

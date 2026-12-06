@@ -113,46 +113,87 @@ fn pid_of(element: AXUIElementRef) -> Option<i32> {
     (unsafe { AXUIElementGetPid(element, &mut pid) } == K_AX_ERROR_SUCCESS && pid > 0).then_some(pid)
 }
 
+/// The focused application's AX element and pid.
+///
+/// The system-wide `AXFocusedApplication` is the first choice. Chrome has
+/// been seen frontmost with that attribute returning `kAXErrorNoValue`
+/// (-25212) on every read, so when it has no value the frontmost app from
+/// `NSWorkspace` is used instead. Both name the app that receives keyboard
+/// focus; the window and element checks that follow are the same either way.
+fn focused_app() -> Option<(AxRef, i32)> {
+    // SAFETY: Create rule.
+    let system = unsafe { AxRef::from_create(AXUIElementCreateSystemWide()) }?;
+    if let Some(app) = copy_attribute(system.as_ptr(), "AXFocusedApplication") {
+        let pid = pid_of(app.as_ptr())?;
+        return Some((app, pid));
+    }
+    let pid = frontmost_pid()?;
+    // SAFETY: Create rule.
+    let app = unsafe { AxRef::from_create(AXUIElementCreateApplication(pid)) }?;
+    Some((app, pid))
+}
+
+fn frontmost_pid() -> Option<i32> {
+    let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    Some(app.processIdentifier()).filter(|pid| *pid > 0)
+}
+
 /// Focused app, its focused window and its focused element. Any missing part
 /// is `None`: the caller treats that as "unknown", never as a match.
 fn read_focus() -> Option<Focus<AxRef, AxRef>> {
-    // SAFETY: Create rule.
-    let system = unsafe { AxRef::from_create(AXUIElementCreateSystemWide()) }?;
-    let app = copy_attribute(system.as_ptr(), "AXFocusedApplication")?;
-    let pid = pid_of(app.as_ptr())?;
+    let (app, pid) = focused_app()?;
     let window = copy_attribute(app.as_ptr(), "AXFocusedWindow")?;
     let element = copy_attribute(app.as_ptr(), "AXFocusedUIElement")?;
     // The element must belong to the same process as the app.
     (pid_of(element.as_ptr())? == pid).then_some(Focus { pid, window, element })
 }
 
-/// Chromium/Electron build their accessibility tree only for assistive
-/// clients; this documented attribute asks for it, so the focused element is
-/// a real field instead of the window. Other apps reject the attribute.
+const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+
+fn ax_bool(element: AXUIElementRef, name: &str) -> Option<bool> {
+    copy_attribute(element, name)
+        .and_then(|v| v.0.downcast::<CFBoolean>())
+        .map(bool::from)
+}
+
+fn ax_set_true(element: AXUIElementRef, name: &str) -> i32 {
+    let attr = CFString::new(name);
+    // SAFETY: live element, valid CFBoolean; an unsupported attribute only
+    // returns an error code.
+    unsafe {
+        AXUIElementSetAttributeValue(
+            element,
+            attr.as_concrete_TypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        )
+    }
+}
+
+/// Asks the app to build its accessibility tree, so the focused element is a
+/// real field instead of the window or a web area. Returns true when this
+/// call may just have built it; `confirm_capture` then refuses the capture
+/// (`AccessibilityNotReady`) and the next hotkey press, with the tree
+/// already on, captures normally.
 ///
-/// Returns true when this call may just have built the tree: the set was
-/// accepted and the attribute was not already on. `confirm_capture` then
-/// refuses the capture (`AccessibilityNotReady`) and the next hotkey press,
-/// with the tree already on, captures normally.
-fn enable_manual_accessibility(pid: i32) -> bool {
+/// * Electron honours `AXManualAccessibility` (Chrome rejects it as
+///   unsupported). Built when the set succeeds and it was not already on.
+/// * Chrome builds its tree only for `AXEnhancedUserInterface`, the
+///   attribute VoiceOver sets. It is set only when no real field was found
+///   (`field_missing`), because some apps change window animation under it.
+///   Chrome answers the set with `kAXErrorNotImplemented` yet builds the
+///   tree, so anything but "unsupported" counts, unless it was already on.
+fn request_tree(pid: i32, field_missing: bool) -> bool {
     // SAFETY: Create rule.
     let Some(app) = (unsafe { AxRef::from_create(AXUIElementCreateApplication(pid)) }) else {
         return false;
     };
-    let attr = CFString::from_static_string("AXManualAccessibility");
-    let already_on = copy_attribute(app.as_ptr(), "AXManualAccessibility")
-        .and_then(|v| v.0.downcast::<CFBoolean>())
-        .is_some_and(bool::from);
-    // SAFETY: live element, valid CFBoolean; unsupported attributes return
-    // an error code, nothing else.
-    let set = unsafe {
-        AXUIElementSetAttributeValue(
-            app.as_ptr(),
-            attr.as_concrete_TypeRef(),
-            CFBoolean::true_value().as_CFTypeRef(),
-        )
+    let manual_was_on = ax_bool(app.as_ptr(), "AXManualAccessibility") == Some(true);
+    let manual = ax_set_true(app.as_ptr(), "AXManualAccessibility") == K_AX_ERROR_SUCCESS && !manual_was_on;
+    let enhanced = field_missing && {
+        let was_on = ax_bool(app.as_ptr(), "AXEnhancedUserInterface") == Some(true);
+        ax_set_true(app.as_ptr(), "AXEnhancedUserInterface") != K_AX_ERROR_ATTRIBUTE_UNSUPPORTED && !was_on
     };
-    set == K_AX_ERROR_SUCCESS && !already_on
+    manual || enhanced
 }
 
 fn trusted() -> bool {
@@ -217,6 +258,73 @@ fn is_placeholder(element: &AxRef, window: &AxRef) -> bool {
     }
 }
 
+/// Probe diagnostics: the AX error code (0 = success) of each capture read,
+/// in order, plus the focused element's role. No titles or values.
+pub fn diagnose() -> Vec<(&'static str, String)> {
+    fn step(element: AXUIElementRef, name: &str) -> (Option<AxRef>, String) {
+        let attr = CFString::new(name);
+        let mut value: CFTypeRef = ptr::null();
+        // SAFETY: element is a live AXUIElement; value receives a +1 reference.
+        let err = unsafe { AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value) };
+        // SAFETY: Copy rule.
+        let owned = if err == K_AX_ERROR_SUCCESS {
+            unsafe { AxRef::from_create(value) }
+        } else {
+            None
+        };
+        (owned, err.to_string())
+    }
+    let mut out = Vec::new();
+    // SAFETY: Create rule.
+    let Some(system) = (unsafe { AxRef::from_create(AXUIElementCreateSystemWide()) }) else {
+        out.push(("system_wide", "null".into()));
+        return out;
+    };
+    let (app, e) = step(system.as_ptr(), "AXFocusedApplication");
+    out.push(("focused_application", e));
+    out.push((
+        "frontmost_pid",
+        frontmost_pid().map_or("none".into(), |p| p.to_string()),
+    ));
+    let app = app.or_else(|| focused_app().map(|(a, _)| a));
+    let Some(app) = app else { return out };
+    out.push(("pid", pid_of(app.as_ptr()).map_or("none".into(), |p| p.to_string())));
+    let (window, e) = step(app.as_ptr(), "AXFocusedWindow");
+    out.push(("focused_window", e));
+    let (_, e) = step(app.as_ptr(), "AXMainWindow");
+    out.push(("main_window", e));
+    let (_, e) = step(app.as_ptr(), "AXWindows");
+    out.push(("windows", e));
+    let (element, e) = step(app.as_ptr(), "AXFocusedUIElement");
+    out.push(("focused_element", e));
+    let (manual, e) = step(app.as_ptr(), "AXManualAccessibility");
+    out.push((
+        "manual_accessibility_read",
+        match manual.and_then(|v| v.0.downcast::<CFBoolean>()) {
+            Some(b) => bool::from(b).to_string(),
+            None => e,
+        },
+    ));
+    let (enhanced, e) = step(app.as_ptr(), "AXEnhancedUserInterface");
+    out.push((
+        "enhanced_ui_read",
+        match enhanced.and_then(|v| v.0.downcast::<CFBoolean>()) {
+            Some(b) => bool::from(b).to_string(),
+            None => e,
+        },
+    ));
+    if let Some(element) = element {
+        let role = copy_attribute(element.as_ptr(), "AXRole")
+            .and_then(|r| r.0.downcast::<CFString>())
+            .map_or("unreadable".into(), |r| r.to_string());
+        out.push(("element_role", role));
+        if let Some(w) = window {
+            out.push(("element_is_window", (element == w).to_string()));
+        }
+    }
+    out
+}
+
 pub struct Captured {
     pub focus: Focus<AxRef, AxRef>,
 }
@@ -232,10 +340,7 @@ pub fn capture() -> Result<Captured, AutoTypeError> {
     }
     // Snapshot first: the app, window and (if it already exposes one) the
     // field the person was in when the hotkey fired.
-    // SAFETY: Create rule.
-    let system = unsafe { AxRef::from_create(AXUIElementCreateSystemWide()) }.ok_or(AutoTypeError::NoForeground)?;
-    let app = copy_attribute(system.as_ptr(), "AXFocusedApplication").ok_or(AutoTypeError::NoForeground)?;
-    let pid = pid_of(app.as_ptr()).ok_or(AutoTypeError::NoForeground)?;
+    let (app, pid) = focused_app().ok_or(AutoTypeError::NoForeground)?;
     let window = copy_attribute(app.as_ptr(), "AXFocusedWindow").ok_or(AutoTypeError::NoForeground)?;
     let element = copy_attribute(app.as_ptr(), "AXFocusedUIElement")
         .filter(|e| pid_of(e.as_ptr()) == Some(pid))
@@ -243,7 +348,7 @@ pub fn capture() -> Result<Captured, AutoTypeError> {
     let before = PreFocus { pid, window, element };
     // Then ask for the tree, read twice more, and keep the capture only if
     // it still describes that snapshot (see `confirm_capture`).
-    let tree_built = enable_manual_accessibility(pid);
+    let tree_built = request_tree(pid, before.element.is_none());
     let after = read_focus();
     let again = read_focus();
     let focus = confirm_capture(before, tree_built, after, again)?;
