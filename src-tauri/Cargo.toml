@@ -30,6 +30,7 @@ tauri-build = { version = "2.8.0", features = [] }
 murmurvault-core = { path = "../crates/core" }
 murmurvault-input = { path = "../crates/input" }
 murmurvault-client = { path = "../crates/client" }
+murmurvault-vault = { path = "../crates/vault" }
 url = "2.5.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

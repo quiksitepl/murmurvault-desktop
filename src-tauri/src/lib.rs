@@ -12,6 +12,7 @@ mod platform;
 mod probe_log;
 mod selftest;
 mod updates;
+mod vaults;
 
 use std::sync::Mutex;
 
@@ -89,6 +90,9 @@ pub fn run() {
         account::session_refresh,
         account::set_locale,
         account::open_web,
+        vaults::vaults_list,
+        vaults::vaults_refresh,
+        vaults::vault_sync,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -105,9 +109,17 @@ pub fn run() {
         account::session_refresh,
         account::set_locale,
         account::open_web,
+        vaults::vaults_list,
+        vaults::vaults_refresh,
+        vaults::vault_sync,
     ]);
 
     builder
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(true) = event {
+                vaults::on_focus(window.app_handle());
+            }
+        })
         .setup(|app| {
             // One process per user: the device token, cache and wipe marker
             // are shared slots, so a second process would race the first.
@@ -120,7 +132,13 @@ pub fn run() {
                     std::process::exit(0);
                 }
             }
+            // Session first, then every store that registers a wiper, and
+            // only then boot: a wipe left pending by the last run must reach
+            // the cache too.
             account::init(app.handle()).map_err(|e| format!("session init failed: {}", e.code))?;
+            vaults::init(app.handle()).map_err(|e| format!("vault cache init failed: {}", e.code))?;
+            account::boot(app.handle());
+            vaults::after_boot(app.handle());
             hotkeys::register_defaults(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());

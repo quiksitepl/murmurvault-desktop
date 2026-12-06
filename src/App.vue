@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import SessionCard from "./components/SessionCard.vue";
+import VaultsCard from "./components/VaultsCard.vue";
 import {
   autotypeAfterDelay,
   copySensitive,
@@ -95,6 +96,7 @@ const copyReport = async () => {
     </header>
 
     <SessionCard />
+    <VaultsCard />
 
     <section class="card">
       <h2>Environment</h2>
