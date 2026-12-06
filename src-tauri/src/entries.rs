@@ -97,7 +97,7 @@ fn with_record<T>(
     murmurvault_vault::keyring::deferring(|| {
         vaults
             .session
-            .with_generation(generation, || {
+            .with_access(generation, || {
                 vaults
                     .syncer
                     .cache()
