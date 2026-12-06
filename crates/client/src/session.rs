@@ -781,8 +781,14 @@ impl Session {
         // Generation and token read together, signed out included: a
         // sign-in that commits after this point is a newer session and is
         // left alone.
-        let (generation, bearer) = {
-            let inner = self.lock();
+        // One locked step: the check, the token snapshot, the revoke flag
+        // and the local wipe. Nothing (a 401, a sign-in) can land between
+        // the flag and the wipe, so the flag always names the session this
+        // sign-out ended. Local first: the token, cache and keys are gone
+        // before the network is touched, so quitting (or a hung request)
+        // mid-revoke can't leave this device signed in.
+        let (generation, bearer, status) = {
+            let mut inner = self.lock();
             if inner.status.state == State::SignedOut {
                 // Already signed out: idempotent. Keep the generation (and
                 // the reason), so a revoke still out from the first
@@ -792,21 +798,15 @@ impl Session {
                 self.wipe_signed_out();
                 return self.status();
             }
-            // Recorded under the lock, in the same step that picks the
-            // token: the flag always names the newest unconfirmed revoke.
-            if let Some(bearer) = &inner.bearer {
+            let generation = inner.generation;
+            let bearer = inner.bearer.clone();
+            if let Some(bearer) = &bearer {
                 let _ = self.marker.set_revoke_pending(bearer);
             }
-            (inner.generation, inner.bearer.clone())
+            let status = self.end_locked(&mut inner, None);
+            (generation, bearer, status)
         };
-        // Local first: the token, cache and keys are gone before the
-        // network is touched, so quitting (or a hung request) mid-revoke
-        // can't leave this device signed in. The revoke uses the snapshot.
-        if !self.end_session(Some(generation), None) {
-            // The session moved on (a 401 already ended it, or another
-            // sign-out did and revokes its own token).
-            return self.status();
-        }
+        self.emit(Some(status));
         if let Some(bearer) = bearer {
             match self.api.send_empty(&bearer, http::Method::DELETE, "auth/token").await {
                 // 401: already dead, which is what we wanted.
@@ -814,6 +814,10 @@ impl Session {
                     self.note_signed_out(generation + 1, SignedOutReason::RemoteRevokeFailed);
                 }
                 _ => {
+                    // Under the lock, like every write of the flag: a newer
+                    // sign-out can't replace it between the read and the
+                    // delete.
+                    let _inner = self.lock();
                     let _ = self.marker.clear_revoke_pending_for(&bearer);
                 }
             }
@@ -863,24 +867,29 @@ impl Session {
             if expected.is_some_and(|g| g != inner.generation) {
                 return false;
             }
-            inner.bearer = None;
-            let ok = self.wipe_local().is_ok();
-            if ok {
-                // The stored token is gone: nothing left to read back.
-                inner.store_unreadable = false;
-            }
-            inner.generation += 1;
-            let s = &mut inner.status;
-            s.state = State::SignedOut;
-            s.me = None;
-            s.frozen_until = None;
-            s.signing_in = false;
-            s.signed_out_reason = reason;
-            s.wipe_pending = !ok;
-            inner.publish()
+            self.end_locked(&mut inner, reason)
         };
         self.emit(Some(status));
         true
+    }
+
+    /// The body of [`Self::end_session`], for a caller holding the lock.
+    fn end_locked(&self, inner: &mut Inner, reason: Option<SignedOutReason>) -> Status {
+        inner.bearer = None;
+        let ok = self.wipe_local().is_ok();
+        if ok {
+            // The stored token is gone: nothing left to read back.
+            inner.store_unreadable = false;
+        }
+        inner.generation += 1;
+        let s = &mut inner.status;
+        s.state = State::SignedOut;
+        s.me = None;
+        s.frozen_until = None;
+        s.signing_in = false;
+        s.signed_out_reason = reason;
+        s.wipe_pending = !ok;
+        inner.publish()
     }
 
     /// Marker → token → registered wipers → marker cleared only if
