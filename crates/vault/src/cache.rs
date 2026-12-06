@@ -57,6 +57,25 @@ pub struct SyncInfo {
 
 pub struct Cache {
     conn: Mutex<Connection>,
+    /// A checkpoint after deleting rows found the WAL busy: the deleted
+    /// bytes may still sit in the `-wal` file. Retried after every write.
+    purge_pending: std::sync::atomic::AtomicBool,
+}
+
+/// The fields of a team membership that decide which rows the member may
+/// hold and with which keys. A change to any of them invalidates the cached
+/// rows (they come back with the next full sync).
+fn team_access(resource: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(resource).ok()?;
+    let team = v.get("state").and_then(|s| s.get("team"));
+    Some(serde_json::json!([
+        v.get("role"),
+        v.get("scope"),
+        v.get("permission"),
+        v.get("status"),
+        team.and_then(|t| t.get("keyVersion")),
+        team.and_then(|t| t.get("member")),
+    ]))
 }
 
 fn tables(kind: VaultKind) -> (&'static str, &'static str) {
@@ -174,7 +193,10 @@ impl Cache {
             // Newer schema from a later build that was rolled back: it's a
             // cache, so drop it and start over rather than misread it.
             Some(_) => {
-                let cache = Self { conn: Mutex::new(conn) };
+                let cache = Self {
+                    conn: Mutex::new(conn),
+                    purge_pending: std::sync::atomic::AtomicBool::new(false),
+                };
                 cache.clear()?;
                 cache.lock()?.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema', ?1)",
@@ -183,11 +205,55 @@ impl Cache {
                 return Ok(cache);
             }
         }
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            purge_pending: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| CacheError::Query)
+    }
+
+    /// After a commit that deleted rows (revoked access, removed vault),
+    /// or when an earlier purge is pending: fold the WAL back so the
+    /// deleted bytes don't linger in the `-wal` file. A busy checkpoint
+    /// leaves the purge pending for the next write.
+    fn purge(&self, conn: &Connection, deleted: bool) {
+        use std::sync::atomic::Ordering;
+        if !deleted && !self.purge_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let done = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))
+            .is_ok_and(|busy| busy == 0);
+        let busy = !done;
+        self.purge_pending.store(busy, Ordering::Release);
+    }
+
+    /// Which account the cached data belongs to (see
+    /// [`Cache::bind_owner`]).
+    pub fn owner(&self) -> Result<Option<String>> {
+        Ok(self
+            .lock()?
+            .query_row("SELECT value FROM meta WHERE key = 'owner'", [], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Bind the cache to `owner` (a fingerprint of the session's device
+    /// token). Data held for anyone else (another account, a build that
+    /// never wiped) is cleared first. True when something was cleared.
+    pub fn bind_owner(&self, owner: &str) -> Result<bool> {
+        if self.owner()?.as_deref() == Some(owner) {
+            return Ok(false);
+        }
+        self.clear()?;
+        self.lock()?.execute(
+            "INSERT INTO meta (key, value) VALUES ('owner', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [owner],
+        )?;
+        Ok(true)
     }
 
     fn read_resources<T: DeserializeOwned>(&self, kind: VaultKind) -> Result<Vec<T>> {
@@ -279,6 +345,21 @@ impl Cache {
             if existing.get(id).is_some_and(|(p, r)| p == position && *r == json) {
                 continue;
             }
+            // A team membership whose access changed (scope, permission,
+            // keys…): its rows may no longer be the member's to hold.
+            // Drop them with the change; the next full sync brings back
+            // what the new access allows.
+            if kind == VaultKind::Team {
+                if let Some((_, old)) = existing.get(id) {
+                    if team_access(old) != team_access(&json) {
+                        tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [*id as i64])?;
+                        tx.execute(
+                            &format!("UPDATE {vaults} SET cursor = NULL, synced_at = NULL WHERE id = ?1"),
+                            [*id as i64],
+                        )?;
+                    }
+                }
+            }
             tx.execute(
                 &format!(
                     "INSERT INTO {vaults} (id, position, resource) VALUES (?1, ?2, ?3)
@@ -298,16 +379,35 @@ impl Cache {
     /// has team vaults off (every team vault goes).
     pub fn write_lists(
         &self,
+        owner: &str,
         private: &[ApiVault],
         team: Option<&[ApiTeamVault]>,
         skip: &HashSet<VaultRef>,
     ) -> Result<ListWrite> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        // Never mix accounts: rows held for another owner go first.
+        let held_by: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key = 'owner'", [], |r| r.get(0))
+            .optional()?;
+        if held_by.as_deref() != Some(owner) {
+            for t in ["secrets", "vaults", "team_secrets", "team_vaults"] {
+                tx.execute(&format!("DELETE FROM {t}"), [])?;
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('owner', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [owner],
+            )?;
+        }
         let items: Vec<_> = private.iter().map(|v| (v.id, v.position, v)).collect();
         let (mut removed, mut written) = Self::replace(&tx, VaultKind::Private, &items, skip)?;
         let items: Vec<_> = team.unwrap_or_default().iter().map(|v| (v.id, v.position, v)).collect();
-        let (team_removed, team_written) = Self::replace(&tx, VaultKind::Team, &items, skip)?;
+        // Team vaults switched off: every team vault goes, newer answers
+        // or not (a sync can't outrank the feature being off).
+        let none = HashSet::new();
+        let team_skip = if team.is_some() { skip } else { &none };
+        let (team_removed, team_written) = Self::replace(&tx, VaultKind::Team, &items, team_skip)?;
         removed.extend(team_removed);
         written.extend(team_written);
         tx.execute(
@@ -316,7 +416,24 @@ impl Cache {
             [if team.is_some() { "1" } else { "0" }],
         )?;
         tx.commit()?;
+        self.purge(&conn, true);
         Ok(ListWrite { removed, written })
+    }
+
+    /// Team vaults are off (team list 404): drop every team vault with its
+    /// rows. Returns the dropped refs.
+    pub fn drop_team(&self) -> Result<Vec<VaultRef>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let (removed, _) = Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new())?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('team_available', '0')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        tx.commit()?;
+        self.purge(&conn, !removed.is_empty());
+        Ok(removed)
     }
 
     /// One kind's list on its own (tests).
@@ -348,6 +465,7 @@ impl Cache {
         tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [r.id as i64])?;
         let n = tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [r.id as i64])?;
         tx.commit()?;
+        self.purge(&conn, true);
         Ok(n > 0)
     }
 
@@ -413,17 +531,20 @@ impl Cache {
                 .map(|i| i as u64)
                 .collect()
         };
+        let mut deleted = false;
         for id in held.into_iter().filter(|id| !live.contains(id)) {
             tx.execute(
                 &format!("DELETE FROM {secrets} WHERE vault_id = ?1 AND id = ?2"),
                 params![r.id as i64, id as i64],
             )?;
+            deleted = true;
         }
         tx.execute(
             &format!("UPDATE {vaults} SET cursor = ?2, synced_at = ?3 WHERE id = ?1"),
             params![r.id as i64, cursor, now],
         )?;
         tx.commit()?;
+        self.purge(&conn, deleted);
         Ok(true)
     }
 
@@ -683,14 +804,14 @@ pub(crate) mod tests {
         let c = Cache::open_in_memory().unwrap();
         let none = HashSet::new();
         let w = c
-            .write_lists(&[vault(1, 0), vault(2, 1)], Some(&[team_vault(4)]), &none)
+            .write_lists("me", &[vault(1, 0), vault(2, 1)], Some(&[team_vault(4)]), &none)
             .unwrap();
         assert!(w.removed.is_empty());
         assert_eq!(w.written.len(), 3);
         assert_eq!(c.team_available().unwrap(), Some(true));
         // Same answer again: nothing written.
         let w = c
-            .write_lists(&[vault(1, 0), vault(2, 1)], Some(&[team_vault(4)]), &none)
+            .write_lists("me", &[vault(1, 0), vault(2, 1)], Some(&[team_vault(4)]), &none)
             .unwrap();
         assert_eq!(w, ListWrite::default());
         // Vault 1 renamed, vault 2 gone (but skipped: a newer change holds
@@ -698,7 +819,7 @@ pub(crate) mod tests {
         let mut renamed = vault(1, 0);
         renamed.display_name = "Renamed".into();
         let skip = HashSet::from([VaultRef::private(2)]);
-        let w = c.write_lists(&[renamed], None, &skip).unwrap();
+        let w = c.write_lists("me", &[renamed], None, &skip).unwrap();
         assert_eq!(w.removed, vec![VaultRef::team(4)]);
         assert_eq!(w.written, vec![VaultRef::private(1), VaultRef::team(4)]);
         assert_eq!(c.vaults().unwrap().len(), 2);
@@ -709,6 +830,64 @@ pub(crate) mod tests {
         assert!(c.remove_vault(VaultRef::private(2)).unwrap());
         assert!(c.secrets(VaultRef::private(2)).unwrap().is_empty());
         assert!(!c.remove_vault(VaultRef::private(2)).unwrap());
+    }
+
+    #[test]
+    fn data_of_another_owner_is_never_mixed_in() {
+        let c = Cache::open_in_memory().unwrap();
+        let none = HashSet::new();
+        c.write_lists("a", &[vault(1, 0)], None, &none).unwrap();
+        c.apply_sync(&sync(vault(1, 0), vec![soft(1, "x")], vec![1], None), 1)
+            .unwrap();
+        assert!(!c.bind_owner("a").unwrap());
+        assert_eq!(c.vaults().unwrap().len(), 1);
+        // Another session: everything held for "a" goes first.
+        assert!(c.bind_owner("b").unwrap());
+        assert!(c.vaults().unwrap().is_empty());
+        assert!(c.secrets(VaultRef::private(1)).unwrap().is_empty());
+        c.write_lists("a", &[vault(1, 0)], None, &none).unwrap();
+        c.apply_sync(&sync(vault(1, 0), vec![soft(1, "x")], vec![1], None), 1)
+            .unwrap();
+        let w = c.write_lists("b", &[vault(2, 0)], None, &none).unwrap();
+        assert!(
+            w.removed.is_empty(),
+            "a's vault was cleared, not reported as b's removal"
+        );
+        assert_eq!(c.vaults().unwrap().iter().map(|v| v.id).collect::<Vec<_>>(), vec![2]);
+        assert!(c.secrets(VaultRef::private(1)).unwrap().is_empty());
+        assert_eq!(c.owner().unwrap().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_team_access_change_drops_the_rows_it_held() {
+        let c = Cache::open_in_memory().unwrap();
+        let none = HashSet::new();
+        c.write_lists("me", &[], Some(&[team_vault(4)]), &none).unwrap();
+        let tsync = VaultSync {
+            vault: team_vault(4),
+            secrets: vec![soft(1, "a"), soft(2, "b")],
+            live_ids: vec![1, 2],
+            cursor: Some("c".into()),
+        };
+        c.apply_team_sync(&tsync, 1).unwrap();
+        // A rename keeps the rows ...
+        let mut renamed = team_vault(4);
+        renamed.display_name = "Renamed".into();
+        c.write_lists("me", &[], Some(&[renamed.clone()]), &none).unwrap();
+        assert_eq!(c.secrets(VaultRef::team(4)).unwrap().len(), 2);
+        // ... a narrowed scope drops them (and the cursor) at once.
+        let mut narrowed = renamed;
+        narrowed.scope = "selected".into();
+        c.write_lists("me", &[], Some(&[narrowed]), &none).unwrap();
+        assert!(c.secrets(VaultRef::team(4)).unwrap().is_empty());
+        assert!(c.sync_info(VaultRef::team(4)).unwrap().unwrap().cursor.is_none());
+        // Team vaults off: every team vault goes, skip set or not.
+        let skip = HashSet::from([VaultRef::team(4)]);
+        let w = c.write_lists("me", &[], None, &skip).unwrap();
+        assert_eq!(w.removed, vec![VaultRef::team(4)]);
+        c.write_lists("me", &[], Some(&[team_vault(5)]), &none).unwrap();
+        assert_eq!(c.drop_team().unwrap(), vec![VaultRef::team(5)]);
+        assert_eq!(c.team_available().unwrap(), Some(false));
     }
 
     #[test]

@@ -180,6 +180,9 @@ pub fn after_boot<R: Runtime>(app: &AppHandle<R>) {
     };
     let status = vaults.session.status();
     if status.state == murmurvault_client::session::State::SignedIn {
+        // Cached data written for another session (another account, a
+        // build that never wiped) is cleared before anything reads it.
+        let _ = vaults.syncer.bind_to_session();
         refresh_in_background(app);
     } else if !status.wipe_pending {
         let _ = vaults.store.wipe();
@@ -299,20 +302,25 @@ fn team_summary(v: &ApiTeamVault, synced_at: Option<i64>) -> VaultSummary {
 /// rows of an account that just signed out (empty lists instead).
 fn lists(vaults: &Vaults) -> Result<VaultLists, CommandError> {
     let session = &vaults.session;
+    let empty = || VaultLists {
+        vaults: Vec::new(),
+        team_vaults: Vec::new(),
+        team_available: false,
+    };
+    // Who is signed in, read before the lock (credential() takes it too);
+    // the read itself then runs under it, for that same session only.
+    let Some((generation, bearer)) = session.credential() else {
+        return Ok(empty());
+    };
+    let owner = bearer.fingerprint();
     session
-        .with_generation(session.generation(), || read_lists(vaults))
-        .unwrap_or_else(|| {
-            Ok(VaultLists {
-                vaults: Vec::new(),
-                team_vaults: Vec::new(),
-                team_available: false,
-            })
-        })
+        .with_generation(generation, || read_lists(vaults, &owner))
+        .unwrap_or_else(|| Ok(empty()))
 }
 
-fn read_lists(vaults: &Vaults) -> Result<VaultLists, CommandError> {
+fn read_lists(vaults: &Vaults, owner: &str) -> Result<VaultLists, CommandError> {
     let syncer = &vaults.syncer;
-    let lists = syncer.lists()?;
+    let lists = syncer.lists_for(owner)?;
     let synced = |r: VaultRef| syncer.cache().sync_info(r).ok().flatten().and_then(|i| i.synced_at);
     Ok(VaultLists {
         vaults: lists
@@ -353,12 +361,12 @@ pub struct SyncResult {
 /// Delta-sync one vault into the cache.
 #[tauri::command]
 pub async fn vault_sync(vaults: State<'_, Vaults>, vault: VaultRef) -> Result<SyncResult, CommandError> {
+    let generation = vaults.session.generation();
     let synced = vaults.syncer.sync(vault).await?;
+    // Only for the session the sync ran for.
     let synced_at = vaults
-        .syncer
-        .cache()
-        .sync_info(vault)
-        .ok()
+        .session
+        .with_generation(generation, || vaults.syncer.cache().sync_info(vault).ok().flatten())
         .flatten()
         .and_then(|i| i.synced_at);
     Ok(SyncResult { synced, synced_at })

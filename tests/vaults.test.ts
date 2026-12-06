@@ -82,6 +82,26 @@ describe("VaultsCard", () => {
     expect(w.get("[data-test=vaults-error]").text()).toBe("E_NOT_FOUND (HTTP 404)");
   });
 
+  it("never lets an older list read replace a newer one", async () => {
+    invoke.mockResolvedValue(lists());
+    const w = mount(VaultsCard);
+    await flushPromises();
+    let first: (v: VaultLists) => void = () => {};
+    let second: (v: VaultLists) => void = () => {};
+    invoke
+      .mockImplementationOnce(() => new Promise((resolve) => (first = resolve)))
+      .mockImplementationOnce(() => new Promise((resolve) => (second = resolve)));
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
+    await flushPromises();
+    // The newer read (vault removed) answers first, the older one last.
+    second(lists({ vaults: [], teamVaults: [] }));
+    await flushPromises();
+    first(lists());
+    await flushPromises();
+    expect(w.findAll("[data-test=vault-row]")).toHaveLength(0);
+  });
+
   it("drops the previous account's lists on a session change, including late answers", async () => {
     invoke.mockResolvedValue(lists());
     const w = mount(VaultsCard);

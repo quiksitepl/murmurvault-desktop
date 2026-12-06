@@ -14,13 +14,22 @@ let epoch = 0;
 // Session events can arrive out of order: only a newer one counts.
 let sessionRevision = -1;
 
+// Every list read gets a number: an older read that answers late never
+// replaces a newer one (e.g. a vault dropped in between).
+let reads = 0;
+let shown = 0;
+
 const act = async (fn: () => Promise<unknown>) => {
   const mine = epoch;
   error.value = null;
   try {
     await fn();
+    const read = ++reads;
     const next = await vaultsList();
-    if (mine === epoch) lists.value = next;
+    if (mine === epoch && read > shown) {
+      shown = read;
+      lists.value = next;
+    }
   } catch (e) {
     if (mine === epoch) {
       error.value = isCommandError(e) ? `${e.code}${e.status ? ` (HTTP ${e.status})` : ""}` : String(e);

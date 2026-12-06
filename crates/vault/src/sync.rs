@@ -259,7 +259,44 @@ impl<R: Remote> Syncer<R> {
         }
     }
 
-    /// The cached lists (offline browse: the last lists seen online).
+    /// The cache owner name of the session at `generation`, if it is
+    /// still the current one. Takes the session lock: never call it inside
+    /// `with_generation`.
+    fn owner(&self, generation: u64) -> Option<String> {
+        match self.session.credential() {
+            Some((g, bearer)) if g == generation => Some(bearer.fingerprint()),
+            _ => None,
+        }
+    }
+
+    /// Bind the cache to the current session (launch): data held for
+    /// anyone else is cleared. No-op when signed out.
+    pub fn bind_to_session(&self) -> Result<()> {
+        let generation = self.session.generation();
+        let Some(owner) = self.owner(generation) else {
+            return Ok(());
+        };
+        let cleared = self
+            .session
+            .with_generation(generation, || self.cache.bind_owner(&owner))
+            .ok_or(SyncError::SessionChanged)??;
+        if cleared {
+            self.changed(Change::Lists);
+        }
+        Ok(())
+    }
+
+    /// The cached lists of the session `owner` names (offline browse: the
+    /// last lists seen online). Empty when the cache holds someone else's.
+    pub fn lists_for(&self, owner: &str) -> Result<Lists> {
+        if self.cache.owner()?.as_deref() != Some(owner) {
+            return Ok(Lists::default());
+        }
+        self.lists()
+    }
+
+    /// The cached lists, whoever they belong to (tests, and callers that
+    /// checked the owner).
     pub fn lists(&self) -> Result<Lists> {
         let team_vaults = self.cache.team_vaults()?;
         Ok(Lists {
@@ -314,13 +351,24 @@ impl<R: Remote> Syncer<R> {
     }
 
     async fn refresh_lists_now(&self, generation: u64) -> Result<bool> {
+        let owner = self.owner(generation).ok_or(SyncError::SessionChanged)?;
         let ticket = self.ticket();
         let (vaults, team) = tokio::join!(self.remote.vaults(generation), self.remote.team_vaults(generation));
-        let vaults = vaults.map_err(|e| self.failed(generation, e))?;
         let team = match team {
             Ok(list) => Some(list),
             Err(e) if e.status == 404 => None,
             Err(e) => return Err(self.failed(generation, e)),
+        };
+        let vaults = match vaults {
+            Ok(list) => list,
+            Err(e) => {
+                // Team vaults are off whatever the private list said: drop
+                // them now rather than keep showing them.
+                if team.is_none() {
+                    self.team_off(generation)?;
+                }
+                return Err(self.failed(generation, e));
+            }
         };
         let removed = self
             .session
@@ -328,7 +376,7 @@ impl<R: Remote> Syncer<R> {
                 // Vaults with a newer committed change keep it: this list
                 // is older for them.
                 let skip = self.newer_than(ticket);
-                let write = self.cache.write_lists(&vaults, team.as_deref(), &skip)?;
+                let write = self.cache.write_lists(&owner, &vaults, team.as_deref(), &skip)?;
                 // Only after the commit: a failed write records nothing.
                 self.record(ticket, write.written);
                 Ok(write.removed)
@@ -337,6 +385,22 @@ impl<R: Remote> Syncer<R> {
         self.removed(&removed);
         self.changed(Change::Lists);
         Ok(true)
+    }
+
+    /// The server has team vaults off: drop every team vault (a barrier
+    /// ticket at commit, like a 404).
+    fn team_off(&self, generation: u64) -> Result<()> {
+        let removed = self
+            .session
+            .with_generation(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
+                let removed = self.cache.drop_team()?;
+                self.record(self.ticket(), removed.iter().copied());
+                Ok(removed)
+            })
+            .ok_or(SyncError::SessionChanged)??;
+        self.removed(&removed);
+        self.changed(Change::Lists);
+        Ok(())
     }
 
     fn removed(&self, refs: &[VaultRef]) {
@@ -409,15 +473,28 @@ impl<R: Remote> Syncer<R> {
     /// One request + commit. `None` when a newer change to the vault was
     /// committed while the request was out (nothing written).
     async fn sync_once(&self, generation: u64, r: VaultRef) -> Result<Option<bool>> {
-        if !self.cache.has_vault(r)? {
+        // Read under the flight's session: never another account's cursor.
+        let held = self
+            .session
+            .with_generation(
+                generation,
+                || -> std::result::Result<Option<Option<String>>, CacheError> {
+                    if !self.cache.has_vault(r)? {
+                        return Ok(None);
+                    }
+                    Ok(Some(self.cache.sync_info(r)?.and_then(|i| i.cursor)))
+                },
+            )
+            .ok_or(SyncError::SessionChanged)??;
+        let Some(cursor) = held else {
             return Ok(Some(false));
-        }
+        };
         let ticket = self.ticket();
         let now = unix_now();
         let not_found = |e: &ApiError| e.status == 404;
         match r.kind {
             VaultKind::Private => {
-                let since = self.cache.sync_info(r)?.and_then(|i| i.cursor);
+                let since = cursor;
                 let sync = match self.remote.sync(generation, r.id, since).await {
                     Err(e) if not_found(&e) => {
                         self.forget(generation, r)?;
@@ -794,6 +871,41 @@ mod tests {
         *fake.sync_delay.lock().unwrap() = None;
         s.refresh_lists().await.unwrap();
         assert_eq!(s.lists().unwrap().vaults.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn team_off_drops_team_vaults_even_when_the_private_list_fails() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![
+            Ok(vec![vault(1, 0)]),
+            Err(ApiError::with_status(ErrorCode::Server, 500)),
+        ];
+        *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)]), Err(not_found())];
+        let (s, _) = syncer(&fake);
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        let seen = removed.clone();
+        s.add_on_removed(move |r| seen.lock().unwrap().push(r));
+        s.refresh_lists().await.unwrap();
+        assert!(matches!(s.refresh_lists().await, Err(SyncError::Api(e)) if e.status == 500));
+        let lists = s.lists().unwrap();
+        assert_eq!(lists.vaults.len(), 1, "the private list keeps its last answer");
+        assert!(lists.team_vaults.is_empty());
+        assert!(!lists.team_available);
+        assert_eq!(*removed.lock().unwrap(), vec![VaultRef::team(4)]);
+    }
+
+    #[tokio::test]
+    async fn lists_are_bound_to_the_session_that_wrote_them() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![vault(1, 0)])];
+        *fake.team.lock().unwrap() = vec![Err(not_found())];
+        let (s, session) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        let (_, bearer) = session.credential().unwrap();
+        assert_eq!(s.lists_for(&bearer.fingerprint()).unwrap().vaults.len(), 1);
+        assert!(s.lists_for("someone-else").unwrap().vaults.is_empty());
+        s.bind_to_session().unwrap();
+        assert_eq!(s.lists().unwrap().vaults.len(), 1, "same session: kept");
     }
 
     #[tokio::test]
