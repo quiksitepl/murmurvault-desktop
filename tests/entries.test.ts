@@ -140,18 +140,26 @@ describe("EntryDetail", () => {
     expect(copy.defaultPrevented).toBe(true);
   });
 
-  it("shows only the latest copy's outcome", async () => {
-    backend();
+  it("copies one at a time in click order, skips a superseded one and shows only the latest outcome", async () => {
+    backend({
+      ...login,
+      fields: [...login.fields.slice(0, 2), { key: "url", secret: false, empty: false, value: "https://x" }],
+    });
     const w = mountDetail();
     await flushPromises();
     const answers: Array<{ ok: (v: unknown) => void; fail: (e: unknown) => void }> = [];
     invoke.mockImplementation(() => new Promise((ok, fail) => answers.push({ ok, fail })));
     await w.get("[data-test=copy-password]").trigger("click");
     await w.get("[data-test=copy-username]").trigger("click");
-    // The second copy (now on the clipboard) succeeds, then the first fails late.
-    answers[1]!.ok({ clearAfterSecs: 30 });
+    await w.get("[data-test=copy-url]").trigger("click");
     await flushPromises();
+    // Only the first runs; the others wait for it.
+    expect(calls("vault_entry_copy").map((a) => a.field)).toEqual(["password"]);
     answers[0]!.fail({ code: "E_CLIPBOARD", status: 0, message: null });
+    await flushPromises();
+    // The username copy was superseded by the URL one before it could run.
+    expect(calls("vault_entry_copy").map((a) => a.field)).toEqual(["password", "url"]);
+    answers[1]!.ok({ clearAfterSecs: 30 });
     await flushPromises();
     expect(w.find("[data-test=entry-error]").exists()).toBe(false);
     expect(w.get("[data-test=notice]").text()).toContain("Copied.");

@@ -34,6 +34,22 @@ export const vaultEntry = (vault: VaultRef, id: number, revision: string) =>
 /** Explicit reveal of one secret field, for display only. */
 export const vaultEntryReveal = (vault: VaultRef, id: number, revision: string, field: string) =>
   invoke<string>("vault_entry_reveal", { vault, id, revision, field });
-/** Copy a field as sensitive: Rust decrypts and writes the clipboard; the value never comes here. */
-export const vaultEntryCopy = (vault: VaultRef, id: number, revision: string, field: string) =>
-  invoke<Copied>("vault_entry_copy", { vault, id, revision, field });
+/** The copy before the latest one in flight, settled or not. */
+let copyQueue: Promise<unknown> = Promise.resolve();
+let copyAsks = 0;
+
+/**
+ * Copy a field as sensitive: Rust decrypts and writes the clipboard; the value never comes here.
+ * Copies run one at a time, in click order, across every entry view: the clipboard ends up with
+ * the latest click's value. A copy still waiting when a newer one is asked for never runs
+ * (`E_SUPERSEDED`).
+ */
+export const vaultEntryCopy = (vault: VaultRef, id: number, revision: string, field: string): Promise<Copied> => {
+  const mine = ++copyAsks;
+  const run = copyQueue.then(() => {
+    if (mine !== copyAsks) throw { code: "E_SUPERSEDED", status: 0, message: null };
+    return invoke<Copied>("vault_entry_copy", { vault, id, revision, field });
+  });
+  copyQueue = run.catch(() => undefined);
+  return run;
+};
