@@ -86,11 +86,17 @@ pub fn start_timers<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
     let keyring = vaults.keyring.clone();
+    let sweeper = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(IDLE_TICK);
         loop {
             tick.tick().await;
             keyring.lock_idle();
+            // A screen lock whose notification never came (or a session
+            // switched away) still locks, within a tick.
+            if !keyring.unlocked().is_empty() && !crate::lock_triggers::ready() {
+                lock_all(&sweeper, LockReason::ScreenLocked);
+            }
         }
     });
     let handle = app.clone();
@@ -231,19 +237,23 @@ pub async fn vault_unlock_passphrase(
                     if cache.owner().ok().flatten().as_deref() != Some(owner.as_str()) {
                         return Err(locked());
                     }
-                    // Asked again as the key goes in: the screen may have
-                    // locked during the derive, its notice not yet here.
-                    if !crate::lock_triggers::ready() {
-                        return Err(lock_watch());
-                    }
                     cache
                         .with_snapshot(vault, |fresh| {
                             let fresh = fresh.ok_or_else(locked)?;
                             if passphrase_terms(&fresh.state) != passphrase_terms(&snap.state) {
                                 return Ok(Install::Again(Box::new(fresh)));
                             }
-                            let changes =
-                                keyring.adopt_quiet(ticket, &fresh.state, derived?, &fresh.rows, fresh.revision)?;
+                            // The OS is asked again as the key goes in (after
+                            // the index is built): the screen may have locked
+                            // meanwhile, its notice not yet here.
+                            let changes = keyring.adopt_quiet_if(
+                                ticket,
+                                &fresh.state,
+                                derived?,
+                                &fresh.rows,
+                                fresh.revision,
+                                crate::lock_triggers::ready,
+                            )?;
                             Ok(Install::Done(changes))
                         })
                         .map_err(|_| locked())?
