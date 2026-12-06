@@ -260,8 +260,7 @@ fn durable_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    sync_dir(path);
-    Ok(())
+    sync_dir_checked(path)
 }
 
 /// Replace `path` with `bytes` in one step: a crash leaves the old file or
@@ -286,19 +285,14 @@ fn durable_remove(path: &std::path::Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    sync_dir(path);
-    Ok(())
+    sync_dir_checked(path)
 }
 
-/// Flush the directory holding `path`, so a created or removed entry
-/// survives power loss. Unix: fsync on the directory. Windows: a directory
-/// handle (backup semantics) flushed with FlushFileBuffers, best effort.
-fn sync_dir(path: &std::path::Path) {
-    let _ = sync_dir_checked(path);
-}
-
-/// [`sync_dir`], with the Unix fsync's error. Windows stays best effort
-/// (not every volume flushes a directory handle) and reports success.
+/// Flush the directory holding `path`, so a created, renamed or removed
+/// entry survives power loss: until then the write doesn't count, so the
+/// Unix fsync's error is returned. Windows: a directory handle (backup
+/// semantics) flushed with FlushFileBuffers, best effort (not every volume
+/// flushes a directory handle), reported as success.
 fn sync_dir_checked(path: &std::path::Path) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
@@ -540,13 +534,8 @@ impl Session {
             // Restrictions the server set before this launch stand until it
             // lifts them, offline included: restored before anything can
             // unlock. A file that can't be read counts as a restriction.
-            let frozen_until = token
-                .as_ref()
-                .and_then(|t| self.marker.frozen(t).unwrap_or_else(|_| Some(String::new())));
-            let upgrade_required = self
-                .marker
-                .upgrade_required(self.api.env().app_version())
-                .unwrap_or(true);
+            let frozen_until = token.as_ref().and_then(|t| self.saved_freeze(t));
+            let upgrade_required = self.saved_upgrade_required();
             inner.bearer = token;
             inner.store_unreadable = unreadable;
             inner.generation += 1;
@@ -637,6 +626,21 @@ impl Session {
             (inner.status != before).then(|| inner.publish())
         };
         self.emit(changed);
+    }
+
+    /// The freeze saved for `token` (a file that can't be read counts as
+    /// one, date unknown). Every restore of a stored token reads it under
+    /// the session lock before `SignedIn` is published.
+    fn saved_freeze(&self, token: &Bearer) -> Option<String> {
+        self.marker.frozen(token).unwrap_or_else(|_| Some(String::new()))
+    }
+
+    /// Whether a 426 refused this very version (a file that can't be read
+    /// counts as refused).
+    fn saved_upgrade_required(&self) -> bool {
+        self.marker
+            .upgrade_required(self.api.env().app_version())
+            .unwrap_or(true)
     }
 
     /// A restriction couldn't be kept on disk: the next launch must not
@@ -760,8 +764,12 @@ impl Session {
             }
             match loaded {
                 Ok(Some(token)) if owned => {
-                    // The keychain is back and still holds the session.
+                    // The keychain is back and still holds the session. Its
+                    // restrictions come back with it, as at launch, before
+                    // anything can unlock.
                     inner.store_unreadable = false;
+                    inner.status.frozen_until = self.saved_freeze(&token);
+                    inner.status.upgrade_required |= self.saved_upgrade_required();
                     inner.bearer = Some(token);
                     inner.generation += 1;
                     inner.status.state = State::SignedIn;
@@ -1543,6 +1551,57 @@ mod tests {
         let relaunched = installed(&server, &dir, &store);
         assert_eq!(relaunched.boot().state, State::SignedOut);
         assert!(store.load().unwrap().is_none(), "the orphaned token is wiped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_store_that_comes_back_restores_the_freeze_with_the_token() {
+        let frozen = json!({"error": "account_pending_deletion", "deletion_scheduled_at": "2027-01-02T00:00:00Z"});
+        let server = MockServer::start(vec![
+            (201, "", token_json()),
+            (423, "", frozen.to_string()),
+            (503, "", "{}".into()),
+        ])
+        .await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = installed(&server, &dir, &store);
+        s.boot();
+        s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        assert!(s.status().frozen_until.is_some());
+
+        /// Unreadable at launch, readable afterwards.
+        struct Flaky(Arc<MemoryStore>, std::sync::atomic::AtomicBool);
+        impl TokenStore for Flaky {
+            fn load(&self) -> Result<Option<Zeroizing<String>>> {
+                if self.1.swap(false, Ordering::SeqCst) {
+                    return Err(ApiError::new(ErrorCode::TokenStore));
+                }
+                self.0.load()
+            }
+            fn save(&self, t: &str) -> Result<()> {
+                self.0.save(t)
+            }
+            fn delete(&self) -> Result<()> {
+                self.0.delete()
+            }
+        }
+        let files = WipeMarker::new(dir.join("wipe-pending"))
+            .with_token_record(dir.join("token-record"))
+            .with_revoke_flag(dir.join("revoke-pending"))
+            .with_restrictions(dir.join("frozen"), dir.join("upgrade-required"));
+        let flaky = Flaky(store.clone(), std::sync::atomic::AtomicBool::new(true));
+        let relaunched = Session::new(Arc::new(server.client()), Box::new(flaky), files);
+        assert_eq!(relaunched.boot().state, State::SignedOut);
+        // Signing in reads the store again and restores the session; the
+        // profile can't load (offline). The freeze is back with the token.
+        let st = relaunched
+            .sign_in(Pages::default(), "Mac", browser("code=c"))
+            .await
+            .unwrap();
+        assert_eq!(st.state, State::SignedIn);
+        assert_eq!(st.frozen_until.as_deref(), Some("2027-01-02T00:00:00Z"));
+        assert_eq!(relaunched.with_access(relaunched.generation(), || ()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
