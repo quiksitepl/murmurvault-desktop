@@ -152,9 +152,13 @@ export function useVaultShell() {
     try {
       const [l, u] = await Promise.all([vaultsList(), vaultsUnlocked()]);
       if (!alive || !fresh()) return;
+      // An invitation accepted on the web turns active with nothing synced
+      // yet: it gets its first sync, as a newly picked vault does.
+      const wasPending = current.value?.team?.status === "pending";
       lists.value = l;
       unlocked.value = u;
-      if (reselect()) void sync();
+      const accepted = wasPending && !!current.value && current.value.team?.status !== "pending";
+      if (reselect() || accepted) void sync();
     } catch (e) {
       show(e);
     }
