@@ -147,6 +147,31 @@ describe("VaultShell lists", () => {
     await flushPromises();
   });
 
+  it("syncs a selected invitation once it turns active", async () => {
+    const invited = (status: "pending" | "active") =>
+      lists({
+        vaults: [],
+        teamVaults: [
+          row({
+            kind: "team",
+            id: 1,
+            name: "Shared",
+            team: { ownerName: "Ada", role: "member", permission: "edit", status, rekeyRequired: false, can: null },
+          }),
+        ],
+      });
+    backend(() => invited("pending"));
+    mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    const syncs = () => invoke.mock.calls.filter(([cmd]) => cmd === "vault_sync");
+    expect(syncs()).toHaveLength(0);
+
+    backend(() => invited("active"));
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
+    await flushPromises();
+    expect(syncs().map(([, a]) => a)).toEqual([{ vault: { kind: "team", id: 1 } }]);
+  });
+
   it("shows a failed sync by its meaning", async () => {
     backend(
       () => lists({ teamVaults: [] }),
