@@ -51,10 +51,44 @@ pub struct VaultIndex {
     pub skipped: usize,
 }
 
+/// The member's keys for a team vault, on the heap. Not inlined: the
+/// temporaries it leaves are below the caller's frame, for
+/// [`crate::locked::wipe_stack`].
+#[inline(never)]
+fn open_team(
+    key: &Key32,
+    r: VaultRef,
+    t: &murmurvault_client::types::TeamDetails,
+) -> Result<Box<TeamKeyContext>, CryptoError> {
+    let scope = if t.member.scope == "vault" {
+        MemberScope::Vault
+    } else {
+        MemberScope::Selected
+    };
+    let seed = t.member.identity_seed_wrapped.as_deref().ok_or(CryptoError::NoKey)?;
+    Ok(Box::new(team::open_team_keys(
+        key,
+        r.id,
+        t.key_version,
+        scope,
+        seed,
+        t.member.vault_key_sealed.as_deref(),
+    )?))
+}
+
 /// Opens rows of one vault with its resident key (borrowed, never copied).
+/// Its keys are zeroed when it drops, and so is the stack below the frame
+/// that holds it: the copies that moves and the crypto calls (team key
+/// opening, data keys, decrypted records) left there.
 pub enum Opener<'a> {
     Private(&'a Key32),
     Team(Box<TeamKeyContext>),
+}
+
+impl Drop for Opener<'_> {
+    fn drop(&mut self) {
+        crate::locked::wipe_stack();
+    }
 }
 
 impl<'a> Opener<'a> {
@@ -64,20 +98,11 @@ impl<'a> Opener<'a> {
         match &state.team {
             None => Ok(Self::Private(key)),
             Some(t) => {
-                let scope = if t.member.scope == "vault" {
-                    MemberScope::Vault
-                } else {
-                    MemberScope::Selected
-                };
-                let seed = t.member.identity_seed_wrapped.as_deref().ok_or(CryptoError::NoKey)?;
-                Ok(Self::Team(Box::new(team::open_team_keys(
-                    key,
-                    r.id,
-                    t.key_version,
-                    scope,
-                    seed,
-                    t.member.vault_key_sealed.as_deref(),
-                )?)))
+                let opened = open_team(key, r, t);
+                // The context moved through `open_team`'s frame on its way
+                // to the heap: wipe what it left there (also on failure).
+                crate::locked::wipe_stack();
+                Ok(Self::Team(opened?))
             }
         }
     }

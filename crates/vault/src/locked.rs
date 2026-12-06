@@ -95,6 +95,25 @@ impl Drop for LockedKey {
     }
 }
 
+/// How much of the stack [`wipe_stack`] overwrites: well beyond what the
+/// key derivations and record decryption below it use, debug builds
+/// included.
+const STACK_WIPE: usize = 64 * 1024;
+
+/// Overwrite the stack below the caller's frame with zeros. Moving a value
+/// leaves its old bytes behind wherever it moved from, unwiped (Rust drops
+/// only the final copy), and the crypto calls leave keys and plaintext in
+/// their frames. Work done in callees (`#[inline(never)]` where it matters)
+/// is below the caller's frame once they return, so calling this then
+/// wipes whatever they left.
+#[inline(never)]
+pub fn wipe_stack() {
+    let mut scratch = [0u8; STACK_WIPE];
+    // Volatile writes: never optimised away.
+    zeroize::Zeroize::zeroize(&mut scratch[..]);
+    std::hint::black_box(&scratch);
+}
+
 fn page_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| os::page_size().max(4096))
