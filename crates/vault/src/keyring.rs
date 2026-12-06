@@ -531,21 +531,40 @@ impl Keyring {
         state: &VaultState,
         row: &ApiSecret,
     ) -> Option<Result<murmurvault_core::record::SoftRecord, CryptoError>> {
-        self.open_soft_with(r, state, row, |record| record)
+        self.open_soft_with(r, state, row, |record, _| record)
     }
 
     /// Decrypt one soft row and use the record while the vault is still
     /// unlocked: `f` runs under the keyring lock, so no lock (idle, screen
     /// lock, sign-out) lands between the decrypt and what `f` does with it
     /// (a clipboard write). Keep `f` short. `None` when locked.
+    ///
+    /// `f` also gets the unlock the key belongs to ([`Self::unlocked_at`]):
+    /// whatever it hands out (a clipboard copy) can be tied to that unlock.
     pub fn open_soft_with<T>(
         &self,
         r: VaultRef,
         state: &VaultState,
         row: &ApiSecret,
-        f: impl FnOnce(murmurvault_core::record::SoftRecord) -> T,
+        f: impl FnOnce(murmurvault_core::record::SoftRecord, u64) -> T,
     ) -> Option<Result<T, CryptoError>> {
-        self.with_key(r, |key| Opener::new(key, r, state)?.open_soft(row).map(f))
+        self.live(|inner| {
+            let unlock = inner.epoch(r);
+            let key = inner.vaults.get(&r)?.key.key();
+            Some(
+                Opener::new(key, r, state)
+                    .and_then(|o| o.open_soft(row))
+                    .map(|rec| f(rec, unlock)),
+            )
+        })
+    }
+
+    /// Whether the unlock `unlock` (as handed to [`Self::open_soft_with`])
+    /// is still the one resident: false once the vault locked, even if it
+    /// was unlocked again since.
+    pub fn unlocked_at(&self, r: VaultRef, unlock: u64) -> bool {
+        let inner = self.lock_inner();
+        inner.vaults.contains_key(&r) && inner.epoch(r) == unlock
     }
 
     /// Activity in this vault (selection, copy, auto-type) restarts its
@@ -1074,9 +1093,24 @@ pub(crate) mod tests {
         assert_eq!(k.search("ROOT", 10)[0].1.tier, crate::index::Tier::Top);
         let rec = k.open_soft(r, &state, &rows[0]).unwrap().unwrap();
         assert_eq!(rec.fields["password"].expose(), "hunter2");
+        let unlock = k
+            .open_soft_with(r, &state, &rows[0], |_, unlock| unlock)
+            .unwrap()
+            .unwrap();
+        assert!(k.unlocked_at(r, unlock));
         k.lock(r, LockReason::Manual);
+        assert!(!k.unlocked_at(r, unlock));
         assert!(k.search("", 10).is_empty());
         assert!(k.with_index(r, |_| ()).is_none());
         assert!(k.open_soft(r, &state, &rows[0]).is_none());
+        // Unlocked again: a copy from the earlier unlock is still over.
+        k.adopt(k.begin(r), &state, LockedKey::new(copy(&mk)), &rows, 8)
+            .unwrap();
+        assert!(!k.unlocked_at(r, unlock));
+        let again = k
+            .open_soft_with(r, &state, &rows[0], |_, unlock| unlock)
+            .unwrap()
+            .unwrap();
+        assert!(k.unlocked_at(r, again));
     }
 }

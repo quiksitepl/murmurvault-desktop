@@ -132,14 +132,29 @@ mod imp {
         }
     }
 
+    /// Zero a block we still own (it may hold the text), then free it.
+    fn free_wiped(handle: HGLOBAL, len: usize) {
+        // SAFETY: our own allocation of at least `len` bytes.
+        unsafe {
+            let ptr = GlobalLock(handle) as *mut u8;
+            if !ptr.is_null() {
+                for i in 0..len {
+                    std::ptr::write_volatile(ptr.add(i), 0);
+                }
+                let _ = GlobalUnlock(handle);
+            }
+            let _ = GlobalFree(Some(handle));
+        }
+    }
+
     fn set_format(format: u32, bytes: &[u8]) -> Result<(), String> {
         let handle = global_bytes(bytes)?;
         // SAFETY: clipboard is open; on success the system owns the memory.
         match unsafe { SetClipboardData(format, Some(HANDLE(handle.0))) } {
             Ok(_) => Ok(()),
             Err(e) => {
-                // SAFETY: we still own it after a failed SetClipboardData.
-                let _ = unsafe { GlobalFree(Some(handle)) };
+                // We still own it after a failed SetClipboardData.
+                free_wiped(handle, bytes.len());
                 Err(format!("E_SET_CLIPBOARD {e}"))
             }
         }
@@ -157,20 +172,34 @@ mod imp {
     /// `owner`: our window, when the copy had one. Checked together with the
     /// sequence number, so a copy by another app is never wiped.
     ///
-    /// `None` when the clipboard couldn't be opened (another app holds it
-    /// open): the caller retries.
-    fn clear_if_unchanged(sequence: u32, owner: Option<isize>) -> Option<bool> {
+    /// `Busy` when the clipboard couldn't be opened (another app holds it
+    /// open) and `Failed` when emptying it failed: the caller retries both.
+    fn clear_if_unchanged(sequence: u32, owner: Option<isize>) -> Outcome {
         // SAFETY: plain clipboard calls; closed on every path that opened it.
         unsafe {
             if OpenClipboard(None).is_err() {
-                return None;
+                return Outcome::Busy;
             }
             let still_ours = GetClipboardSequenceNumber() == sequence
                 && owner.is_none_or(|o| GetClipboardOwner().is_ok_and(|h| h.0 as isize == o));
-            let cleared = still_ours && EmptyClipboard().is_ok();
+            let outcome = if !still_ours {
+                Outcome::Replaced
+            } else if EmptyClipboard().is_ok() {
+                Outcome::Cleared
+            } else {
+                Outcome::Failed
+            };
             let _ = CloseClipboard();
-            Some(cleared)
+            outcome
         }
+    }
+
+    enum Outcome {
+        Cleared,
+        /// Something else was copied since: nothing of ours left to clear.
+        Replaced,
+        Busy,
+        Failed,
     }
 
     /// Our write: the sequence number after it, and our window if any.
@@ -178,14 +207,14 @@ mod imp {
 
     /// Clear if nobody copied anything since (plan Q16). Another app may hold
     /// the clipboard open for a moment: retry for about two seconds, checking
-    /// ownership afresh on each attempt. False when it never got the
-    /// clipboard (the caller keeps the record and tries again later).
+    /// ownership afresh on each attempt. False when the value may still be
+    /// there (the caller keeps the record and tries again later).
     pub fn clear(mark: &Mark) -> bool {
         for _ in 0..20 {
-            if clear_if_unchanged(mark.0, mark.1).is_some() {
-                return true;
+            match clear_if_unchanged(mark.0, mark.1) {
+                Outcome::Cleared | Outcome::Replaced => return true,
+                Outcome::Busy | Outcome::Failed => std::thread::sleep(Duration::from_millis(100)),
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
         false
     }
@@ -268,8 +297,9 @@ use tauri::{Runtime, WebviewWindow};
 /// The latest sensitive write still due to be cleared.
 struct Pending {
     id: u64,
-    /// The vault the value came from (`None`: not from a vault, e.g. probes).
-    vault: Option<VaultRef>,
+    /// The vault the value came from and the unlock it was copied under
+    /// (`None`: not from a vault, e.g. probes).
+    vault: Option<(VaultRef, u64)>,
     mark: imp::Mark,
 }
 
@@ -289,14 +319,14 @@ fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
 }
 
 /// Write `text` as sensitive and clear it after `clear_after_secs` (0: no
-/// timer) if the clipboard still holds it. A value of `vault` is also
-/// cleared when that vault locks. Replaces any earlier pending write: that
-/// one is no longer on the clipboard.
+/// timer) if the clipboard still holds it. A value from `vault` (copied
+/// under the given unlock) is also cleared when that unlock ends. Replaces
+/// any earlier pending write: that one is no longer on the clipboard.
 pub fn copy_from<R: Runtime>(
     window: Option<&WebviewWindow<R>>,
     text: SecretString,
     clear_after_secs: u64,
-    vault: Option<VaultRef>,
+    vault: Option<(VaultRef, u64)>,
 ) -> Result<Value, String> {
     let (mark, mut info) = imp::write(window, text)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -356,24 +386,33 @@ fn expire_patiently(which: impl Fn(&Pending) -> bool) {
     }
 }
 
-/// A vault locked: clear the value copied from it during the unlock that
-/// just ended. The write is picked now, by its id, and every retry clears
-/// only that one: a copy made after the vault is unlocked again belongs to
-/// the new unlock. In the background, so the lock is announced (and the UI
-/// hides the vault) without waiting for the clipboard.
-pub fn clear_from(vault: VaultRef) {
-    let Some(id) = pending().as_ref().filter(|p| p.vault == Some(vault)).map(|p| p.id) else {
+/// A vault locked: clear the value copied from it if the unlock it was
+/// copied under is over (`still_unlocked` says whether an unlock is still
+/// resident). A late lock notice never clears a copy made after the vault
+/// was unlocked again. The write is picked now, by its id, and every retry
+/// clears only that one. In the background, so the lock is announced (and
+/// the UI hides the vault) without waiting for the clipboard.
+pub fn clear_from(vault: VaultRef, still_unlocked: impl FnOnce(u64) -> bool) {
+    // Read, then ask the keyring with PENDING released: a copy holds the
+    // keyring lock while it takes PENDING.
+    let Some((id, unlock)) = pending()
+        .as_ref()
+        .and_then(|p| p.vault.filter(|(v, _)| *v == vault).map(|(_, unlock)| (p.id, unlock)))
+    else {
         return;
     };
+    if still_unlocked(unlock) {
+        return;
+    }
     let which = move |p: &Pending| p.id == id;
     if !in_background(move || expire_patiently(which)) {
         expire(which);
     }
 }
 
-/// Whether a sensitive write is still due to be cleared.
-pub fn has_pending() -> bool {
-    pending().is_some()
+/// The sensitive write still due to be cleared, if any.
+pub fn pending_id() -> Option<u64> {
+    pending().as_ref().map(|p| p.id)
 }
 
 /// Attempts at quit: about ten seconds before the user is told.
@@ -396,10 +435,16 @@ pub fn clear_for_quit() -> bool {
     false
 }
 
-/// Last chance as the process ends (the main thread, event loop stopped):
-/// one try, and none at all while a background clear is in progress, which
-/// may be waiting for this very thread.
+/// Last chance as the process ends (the main thread, event loop stopped;
+/// macOS Cmd+Q and restarts get here without an exit request). On macOS a
+/// pasteboard clear never waits on the main thread, so this waits for a
+/// clear in progress and then clears. On Windows a clear in progress may be
+/// waiting for this very thread (`WM_DESTROYCLIPBOARD`): no wait, and no
+/// try while one runs.
 pub fn clear_pending_now() {
+    #[cfg(target_os = "macos")]
+    let _clearing = CLEARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(not(target_os = "macos"))]
     let Ok(_clearing) = CLEARING.try_lock() else {
         return;
     };
@@ -407,6 +452,28 @@ pub fn clear_pending_now() {
         return;
     };
     if imp::clear(&mark) {
+        *pending() = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_lock_notice_spares_a_copy_from_a_newer_unlock() {
+        let vault = VaultRef::private(1);
+        *pending() = Some(Pending {
+            id: 7,
+            vault: Some((vault, 5)),
+            mark: imp::Mark::default(),
+        });
+        // Copied under unlock 5, which is still resident: not this lock's copy.
+        clear_from(vault, |unlock| unlock == 5);
+        assert_eq!(pending_id(), Some(7));
+        // Another vault's lock never touches it.
+        clear_from(VaultRef::team(1), |_| false);
+        assert_eq!(pending_id(), Some(7));
         *pending() = None;
     }
 }

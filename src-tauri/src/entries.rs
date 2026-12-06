@@ -64,7 +64,7 @@ fn with_record<T>(
     vault: VaultRef,
     id: u64,
     revision: &str,
-    f: impl FnOnce(SoftRecord) -> Result<T, CommandError>,
+    f: impl FnOnce(SoftRecord, u64) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let locked = || CommandError::from(UnlockError::Superseded);
     let (generation, _) = vaults.session.credential().ok_or_else(locked)?;
@@ -169,7 +169,7 @@ pub fn vault_entry(
             fields: Vec::new(),
         });
     }
-    let record = with_record(&vaults, vault, id, &revision, Ok)?;
+    let record = with_record(&vaults, vault, id, &revision, |record, _| Ok(record))?;
     let fields = fields_of(&record.kind)
         .iter()
         .map(|&(key, secret)| {
@@ -205,7 +205,7 @@ pub fn vault_entry_reveal(
     revision: String,
     field: String,
 ) -> Result<String, CommandError> {
-    with_record(&vaults, vault, id, &revision, |record| {
+    with_record(&vaults, vault, id, &revision, |record, _| {
         let (value, _) = self::field(&record, &field)?;
         Ok(value.map(|v| v.expose().to_string()).unwrap_or_default())
     })
@@ -230,14 +230,14 @@ pub fn vault_entry_copy<R: Runtime>(
     field: String,
 ) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
-    // Written while the vault is still unlocked (keyring lock held): a lock
-    // comes after and clears it (`clipboard::clear_from`).
-    with_record(&vaults, vault, id, &revision, |record| {
+    // Written while the vault is still unlocked (keyring lock held), tied to
+    // this unlock: its lock comes after and clears it (`clipboard::clear_from`).
+    with_record(&vaults, vault, id, &revision, |record, unlock| {
         let (value, _) = self::field(&record, &field)?;
         let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
         let text = SecretString::new(value.expose().to_string());
         drop(record);
-        crate::clipboard::copy_from(window.as_ref(), text, CLIPBOARD_CLEAR_SECS, Some(vault))
+        crate::clipboard::copy_from(window.as_ref(), text, CLIPBOARD_CLEAR_SECS, Some((vault, unlock)))
             .map_err(|_| error("E_CLIPBOARD"))
     })?;
     Ok(Copied {
