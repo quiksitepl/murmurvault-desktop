@@ -880,11 +880,6 @@ impl Cache {
             .is_some())
     }
 
-    /// Replace one kind's list inside `tx`. Vaults gone from the server
-    /// lose their cached secrets too. Vaults in `skip` hold a newer answer
-    /// than this list and are left exactly as they are: not updated, added
-    /// or removed. Returns the removed refs and every ref whose row this
-    /// wrote with a different value (added, moved, resource changed).
     /// Drop a team vault's rows and cursor (its next sync starts over).
     fn invalidate(tx: &rusqlite::Transaction<'_>, id: u64) -> Result<()> {
         Self::invalidate_ref(tx, VaultRef::team(id))
@@ -903,6 +898,12 @@ impl Cache {
         Ok(())
     }
 
+    /// Replace one kind's list inside `tx`. Vaults gone from the server
+    /// lose their cached secrets too, whatever newer answer they hold.
+    /// Vaults in `skip` hold a newer answer than this list and are not
+    /// updated or added (a team narrowing still drops their rows). Returns
+    /// the removed refs, every ref whose row this wrote with a different
+    /// value (added, moved, resource changed, removed), and the narrowed.
     fn replace<T: Serialize>(
         tx: &rusqlite::Transaction<'_>,
         kind: VaultKind,
@@ -918,16 +919,11 @@ impl Cache {
             let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, (r.get(1)?, r.get(2)?))))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        // A team vault the list no longer offers goes even if a newer sync
-        // wrote it: that sync may have read the membership just before it
-        // was revoked. Failing closed costs at most a re-sync if access
-        // came back meanwhile (the next list brings it). A private vault a
-        // newer answer vouches for stays.
-        let removed: Vec<u64> = existing
-            .keys()
-            .copied()
-            .filter(|id| !keep.contains(id) && (kind == VaultKind::Team || !skipped(id)))
-            .collect();
+        // A vault the list no longer offers goes even if a newer sync wrote
+        // it: that sync may have read the vault just before it was deleted
+        // or its membership revoked. Failing closed costs at most a re-sync
+        // if it came back meanwhile (the next list brings it).
+        let removed: Vec<u64> = existing.keys().copied().filter(|id| !keep.contains(id)).collect();
         for id in &removed {
             tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [*id as i64])?;
             tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [*id as i64])?;
@@ -1204,11 +1200,23 @@ impl Cache {
             return Ok(false);
         }
         let json = serde_json::to_string(resource).map_err(|_| CacheError::Corrupt)?;
+        let mut deleted = false;
         tx.execute(
             &format!("UPDATE {vaults} SET position = ?2, resource = ?3 WHERE id = ?1"),
             params![r.id as i64, position, json],
         )?;
-        for s in rows.iter().filter(|s| well_formed(s)) {
+        for s in rows {
+            if !well_formed(s) {
+                // Not stored, and whatever was held under that id goes: an
+                // older copy (another tier, older keys) must not outlive the
+                // server's newer answer for it.
+                tx.execute(
+                    &format!("DELETE FROM {secrets} WHERE vault_id = ?1 AND id = ?2"),
+                    params![r.id as i64, s.id as i64],
+                )?;
+                deleted = true;
+                continue;
+            }
             let row = serde_json::to_string(s).map_err(|_| CacheError::Corrupt)?;
             tx.execute(
                 &format!(
@@ -1227,7 +1235,6 @@ impl Cache {
                 .map(|i| i as u64)
                 .collect()
         };
-        let mut deleted = false;
         for id in held.into_iter().filter(|id| !live.contains(id)) {
             tx.execute(
                 &format!("DELETE FROM {secrets} WHERE vault_id = ?1 AND id = ?2"),
@@ -1500,6 +1507,16 @@ pub(crate) mod tests {
         c.apply_sync(&sync(vault(1, 0), vec![bad, soft(2, "y")], vec![1, 2], None), 1)
             .unwrap();
         assert_eq!(c.secrets(VaultRef::private(1)).unwrap().len(), 1);
+        // An invalid update of a held row drops the older copy too.
+        c.apply_sync(&sync(vault(1, 0), vec![soft(1, "x")], vec![1, 2], None), 2)
+            .unwrap();
+        assert_eq!(c.secrets(VaultRef::private(1)).unwrap().len(), 2);
+        let mut bad = soft(1, "x");
+        bad.tier = "top".into();
+        c.apply_sync(&sync(vault(1, 0), vec![bad], vec![1, 2], None), 3)
+            .unwrap();
+        let held: Vec<u64> = c.secrets(VaultRef::private(1)).unwrap().iter().map(|s| s.id).collect();
+        assert_eq!(held, vec![2]);
     }
 
     #[test]
@@ -1527,21 +1544,28 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(w, ListWrite::default());
-        // Vault 1 renamed, vault 2 gone (but skipped: a newer change holds
-        // it), team vaults off.
+        // A newer sync of vault 2 committed before this older list lands.
+        c.apply_sync(&sync(vault(2, 1), vec![soft(7, "x")], vec![7], None), 1)
+            .unwrap();
+        // Vault 1 renamed, vault 2 gone: it goes with its rows even though
+        // a newer change holds it (that sync may have read it just before
+        // it was deleted). Team vaults off.
         let mut renamed = vault(1, 0);
         renamed.display_name = "Renamed".into();
         let skip = HashSet::from([VaultRef::private(2)]);
         let w = c.write_lists("me", Some(&[renamed]), TeamList::Off, &skip).unwrap();
-        assert_eq!(w.removed, vec![VaultRef::team(4)]);
-        assert_eq!(w.written, vec![VaultRef::private(1), VaultRef::team(4)]);
-        assert_eq!(c.vaults().unwrap().len(), 2);
-        assert_eq!(c.team_available().unwrap(), Some(false));
-        // A removed vault goes with its rows; removing it again is a no-op.
-        c.apply_sync(&sync(vault(2, 1), vec![soft(7, "x")], vec![7], None), 1)
-            .unwrap();
-        assert!(c.remove_vault(VaultRef::private(2)).unwrap());
+        assert_eq!(w.removed, vec![VaultRef::private(2), VaultRef::team(4)]);
+        assert_eq!(
+            w.written,
+            vec![VaultRef::private(1), VaultRef::private(2), VaultRef::team(4)]
+        );
+        assert_eq!(c.vaults().unwrap().len(), 1);
         assert!(c.secrets(VaultRef::private(2)).unwrap().is_empty());
+        assert_eq!(c.team_available().unwrap(), Some(false));
+        // A late sync can't bring it back; removing it again is a no-op.
+        assert!(!c
+            .apply_sync(&sync(vault(2, 1), vec![soft(7, "x")], vec![7], None), 1)
+            .unwrap());
         assert!(!c.remove_vault(VaultRef::private(2)).unwrap());
     }
 
