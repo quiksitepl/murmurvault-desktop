@@ -160,8 +160,24 @@ impl WipeMarker {
         self.record.as_deref().map_or(Ok(()), durable_remove)
     }
 
-    fn set_revoke_pending(&self) -> std::io::Result<()> {
-        self.revoke.as_deref().map_or(Ok(()), |p| durable_write(p, b"1"))
+    /// Names the token whose revoke is unconfirmed (its fingerprint).
+    fn set_revoke_pending(&self, token: &Bearer) -> std::io::Result<()> {
+        self.revoke
+            .as_deref()
+            .map_or(Ok(()), |p| durable_write(p, token.fingerprint().as_bytes()))
+    }
+    /// The revoke of `token` is confirmed: clear the flag if it is still
+    /// about that token (a later sign-out may have replaced it).
+    fn clear_revoke_pending_for(&self, token: &Bearer) -> std::io::Result<()> {
+        let Some(path) = self.revoke.as_deref() else {
+            return Ok(());
+        };
+        match std::fs::read(path) {
+            Ok(bytes) if bytes == token.fingerprint().as_bytes() => durable_remove(path),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
     fn clear_revoke_pending(&self) -> std::io::Result<()> {
         self.revoke.as_deref().map_or(Ok(()), durable_remove)
@@ -776,13 +792,13 @@ impl Session {
                 self.wipe_signed_out();
                 return self.status();
             }
+            // Recorded under the lock, in the same step that picks the
+            // token: the flag always names the newest unconfirmed revoke.
+            if let Some(bearer) = &inner.bearer {
+                let _ = self.marker.set_revoke_pending(bearer);
+            }
             (inner.generation, inner.bearer.clone())
         };
-        // The unconfirmed revoke is recorded before anything else, so the
-        // warning survives a quit while the request is out.
-        if bearer.is_some() {
-            let _ = self.marker.set_revoke_pending();
-        }
         // Local first: the token, cache and keys are gone before the
         // network is touched, so quitting (or a hung request) mid-revoke
         // can't leave this device signed in. The revoke uses the snapshot.
@@ -798,7 +814,7 @@ impl Session {
                     self.note_signed_out(generation + 1, SignedOutReason::RemoteRevokeFailed);
                 }
                 _ => {
-                    let _ = self.marker.clear_revoke_pending();
+                    let _ = self.marker.clear_revoke_pending_for(&bearer);
                 }
             }
         }
@@ -1287,6 +1303,25 @@ mod tests {
         let st = installed(&server, &dir, &store).boot();
         assert_eq!(st.state, State::SignedOut);
         assert_eq!(st.signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_revoke_never_clears_a_newer_warning() {
+        let dir = temp_dir();
+        let files = WipeMarker::new(dir.join("wipe-pending")).with_revoke_flag(dir.join("revoke-pending"));
+        let (a, b) = (
+            Bearer::new(Zeroizing::new("mvt_a".into())),
+            Bearer::new(Zeroizing::new("mvt_b".into())),
+        );
+        files.set_revoke_pending(&a).unwrap();
+        // Signed in again and out again: the flag now names B.
+        files.set_revoke_pending(&b).unwrap();
+        // A's slow revoke is confirmed: B's warning stays.
+        files.clear_revoke_pending_for(&a).unwrap();
+        assert!(files.revoke_pending());
+        files.clear_revoke_pending_for(&b).unwrap();
+        assert!(!files.revoke_pending());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

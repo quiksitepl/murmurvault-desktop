@@ -17,8 +17,7 @@ import {
 const status = ref<SessionStatus | null>(null);
 const error = ref<string | null>(null);
 let unlisten: (() => void) | null = null;
-const apply = (s: SessionStatus) =>
-  (status.value = newerStatus(status.value, s));
+const apply = (s: SessionStatus) => (status.value = newerStatus(status.value, s));
 
 const act = async (fn: () => Promise<SessionStatus | void>) => {
   error.value = null;
@@ -26,9 +25,7 @@ const act = async (fn: () => Promise<SessionStatus | void>) => {
     const s = await fn();
     if (s) apply(s);
   } catch (e) {
-    error.value = isCommandError(e)
-      ? `${e.code}${e.status ? ` (HTTP ${e.status})` : ""}`
-      : String(e);
+    error.value = isCommandError(e) ? `${e.code}${e.status ? ` (HTTP ${e.status})` : ""}` : String(e);
   }
 };
 
@@ -47,13 +44,7 @@ onBeforeUnmount(() => unlisten?.());
       <dd class="font-mono">{{ status.server }}</dd>
       <dt>Session</dt>
       <dd data-test="session-state">
-        {{
-          status.state === "signedIn"
-            ? "signed in"
-            : status.signingIn
-              ? "waiting for the browser…"
-              : "signed out"
-        }}
+        {{ status.state === "signedIn" ? "signed in" : status.signingIn ? "waiting for the browser…" : "signed out" }}
       </dd>
       <template v-if="status.me">
         <dt>Account</dt>
@@ -65,15 +56,13 @@ onBeforeUnmount(() => unlisten?.());
       </template>
       <template v-if="status.frozenUntil !== null">
         <dt>Account</dt>
-        <dd class="text-amber-400">
-          scheduled for deletion {{ status.frozenUntil }}
-        </dd>
+        <dd class="text-amber-400">scheduled for deletion {{ status.frozenUntil }}</dd>
       </template>
       <template v-if="status.wipePending">
         <dt>Local data</dt>
         <dd class="text-red-400" data-test="wipe-pending">
-          not fully deleted from this device — sign in again to retry; if this
-          stays, revoke this device on the web (Settings → Devices)
+          not fully deleted from this device — sign in again to retry; if this stays, revoke this device on the web
+          (Settings → Devices)
         </dd>
       </template>
       <template v-if="status.upgradeRequired">
@@ -86,12 +75,8 @@ onBeforeUnmount(() => unlisten?.());
     </p>
     <div class="mt-3 flex flex-wrap gap-2">
       <template v-if="status?.state !== 'signedIn'">
-        <button data-test="sign-in" @click="act(() => signIn())">
-          Sign in with browser
-        </button>
-        <button v-if="status?.signingIn" @click="act(signInCancel)">
-          Cancel
-        </button>
+        <button data-test="sign-in" @click="act(() => signIn())">Sign in with browser</button>
+        <button v-if="status?.signingIn" @click="act(signInCancel)">Cancel</button>
       </template>
       <template v-else>
         <button @click="act(sessionRefresh)">Refresh</button>
