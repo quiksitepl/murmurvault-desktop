@@ -95,7 +95,19 @@ export function useVaultShell() {
       return;
     }
     const found = await vaultSearch(q, 200).catch(() => [] as SearchHit[]);
-    if (alive && fresh()) hits.value = found;
+    // Only vaults still unlocked as far as this view knows (a lock event may
+    // have overtaken the answer).
+    if (alive && fresh()) hits.value = found.filter((h) => isUnlocked(h.vault));
+  };
+
+  /**
+   * Rows of `r` may be gone or new (lock, sync): drop its hits now, forget any
+   * search still out, and ask again.
+   */
+  const researchWithout = (r: VaultRef) => {
+    nextSearch();
+    hits.value = hits.value.filter((h) => !sameVault(h.vault, r));
+    void runSearch();
   };
 
   /**
@@ -106,10 +118,7 @@ export function useVaultShell() {
   const forget = (r: VaultRef) => {
     unlocked.value = unlocked.value.filter((u) => !sameVault(u, r));
     nextLists();
-    if (hits.value.some((h) => sameVault(h.vault, r))) {
-      nextSearch();
-      hits.value = hits.value.filter((h) => !sameVault(h.vault, r));
-    }
+    researchWithout(r);
     if (itemsOf.value && sameVault(itemsOf.value, r)) {
       nextItems();
       clearItems();
@@ -223,14 +232,10 @@ export function useVaultShell() {
           void reload();
           return;
         }
-        // Rows of the synced vault may be gone or changed: drop what is shown
-        // from it until the fresh answers arrive.
+        // Rows of the synced vault may be gone, changed or new: drop what is
+        // shown from it until the fresh answers arrive.
         const r = change.vault;
-        if (hits.value.some((h) => sameVault(h.vault, r))) {
-          nextSearch();
-          hits.value = hits.value.filter((h) => !sameVault(h.vault, r));
-          void runSearch();
-        }
+        researchWithout(r);
         if (selected.value && sameVault(r, selected.value)) void loadItems();
       }),
     );

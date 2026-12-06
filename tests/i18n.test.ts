@@ -42,6 +42,8 @@ const sourceKeys = (): Set<string> => {
       else if (/\.(ts|vue)$/.test(name)) {
         const text = readFileSync(path, "utf8");
         for (const m of text.matchAll(/\bt\(\s*"((?:[^"\\]|\\.)*)"/g)) keys.add(JSON.parse(`"${m[1]}"`));
+        // Templates use single quotes inside double-quoted attributes.
+        for (const m of text.matchAll(/\bt\(\s*'((?:[^'\\]|\\.)*)'/g)) keys.add(m[1]!.replace(/\\'/g, "'"));
       }
     }
   };

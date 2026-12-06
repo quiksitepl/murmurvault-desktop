@@ -252,6 +252,46 @@ describe("VaultShell", () => {
     expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
   });
 
+  it("a search answered after a lock never shows the locked vault", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    // The search goes out with no hit on screen yet; the lock lands first.
+    let answer: (v: unknown) => void = () => {};
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_search" ? new Promise((resolve) => (answer = resolve)) : before(cmd, args),
+    );
+    await w.get("[data-test=search]").setValue("git");
+    const late = answer;
+    lockedEvent();
+    late([{ vault: { kind: "private", id: 1 }, item }]);
+    await w.vm.$nextTick();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+  });
+
+  it("a sync that brings the first match re-runs the search", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    await w.get("[data-test=search]").setValue("hub");
+    await flushPromises();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_search" ? Promise.resolve([{ vault: { kind: "private", id: 1 }, item }]) : before(cmd, args),
+    );
+    listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
+    await flushPromises();
+    expect(w.findAll("[data-test=item-row]")).toHaveLength(1);
+  });
+
   it("never shows one vault's rows under another while it loads", async () => {
     backend();
     const w = mount(VaultShell, { props: { status, probe: false } });
