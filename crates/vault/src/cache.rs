@@ -164,8 +164,7 @@ impl Denied {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
-            sync_dir(path);
-            return Ok(());
+            return sync_dir(path);
         }
         let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         let mut tmp = path.as_os_str().to_owned();
@@ -180,8 +179,9 @@ impl Denied {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        sync_dir(path);
-        Ok(())
+        // Not saved until the directory entry is: a crash could lose the
+        // rename.
+        sync_dir(path)
     }
 
     fn all(&self, kind: VaultKind) -> &bool {
@@ -212,17 +212,16 @@ fn owner_only(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Flush the directory holding `path`, so a created, renamed or removed
-/// entry survives power loss. Unix: fsync on the directory. Windows: a
-/// directory handle (backup semantics) flushed, best effort.
-fn sync_dir(path: &Path) {
+/// entry survives power loss. Unix: fsync on the directory, its error
+/// returned. Windows: a directory handle (backup semantics) flushed, best
+/// effort (not every volume flushes one), reported as success.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
-        return;
+        return Ok(());
     };
     #[cfg(unix)]
     {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        std::fs::File::open(dir)?.sync_all()
     }
     #[cfg(windows)]
     {
@@ -235,9 +234,13 @@ fn sync_dir(path: &Path) {
         {
             let _ = d.sync_all();
         }
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = dir;
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 /// Which unlocked vaults a commit may affect.
@@ -597,8 +600,10 @@ impl Cache {
         if saved.is_ok() && quarantined {
             if let Some(path) = &self.path {
                 let marker = Self::quarantine_path_of(path);
-                if matches!(std::fs::remove_file(&marker), Ok(())) || !marker.try_exists().unwrap_or(true) {
-                    sync_dir(&marker);
+                let gone = matches!(std::fs::remove_file(&marker), Ok(())) || !marker.try_exists().unwrap_or(true);
+                // Until the removal is durable the marker may come back,
+                // which only hides more; try again on the next save.
+                if gone && sync_dir(&marker).is_ok() {
                     self.quarantined.store(false, Ordering::Release);
                 }
             }
@@ -625,10 +630,13 @@ impl Cache {
         let Some(path) = &self.path else { return };
         self.quarantined.store(true, Ordering::Release);
         let marker = Self::quarantine_path_of(path);
-        let marked = owner_only(&marker).and_then(|f| f.sync_all()).is_ok();
-        if marked {
-            sync_dir(&marker);
-        }
+        // Only a marker whose directory entry is durable counts.
+        let marked = owner_only(&marker)
+            .and_then(|f| f.sync_all())
+            .and_then(|()| sync_dir(&marker))
+            .is_ok();
+        #[cfg(not(unix))]
+        let _ = marked;
         #[cfg(unix)]
         if !marked {
             for suffix in ["", "-wal", "-shm"] {
@@ -636,7 +644,7 @@ impl Cache {
                 p.push(suffix);
                 let _ = std::fs::remove_file(std::path::PathBuf::from(p));
             }
-            sync_dir(path);
+            let _ = sync_dir(path);
         }
     }
 

@@ -3,7 +3,8 @@
 //!
 //! - macOS: `com.apple.screenIsLocked` (distributed, delivered immediately
 //!   even while the app is in the background, when AppKit suspends normal
-//!   distributed delivery), and the workspace's `WillSleep` and
+//!   distributed delivery), and the workspace's `WillSleep` and `DidWake`
+//!   (a key installed as the system went to sleep goes on wake) and
 //!   `SessionDidResignActive` (fast user switching).
 //! - Windows: a hidden window on its own thread registered for session
 //!   notifications (`WTS_SESSION_LOCK`, console/remote disconnect, logoff)
@@ -15,12 +16,16 @@
 //!   succeeds no vault unlocks ([`ready`]): a key mustn't be resident that
 //!   a screen lock couldn't remove.
 //!
-//! Each lock also closes a gate ([`Gate`]) until its counterpart arrives
-//! (screen unlocked, woken, session active again): an unlock asked before
-//! the lock but run after it (commands are scheduled asynchronously) is
-//! refused rather than installing a key on a locked screen.
-
-use std::sync::atomic::{AtomicBool, Ordering};
+//! An unlock also asks the OS whether the session is open right now (screen
+//! unlocked, session in front: [`ready`]), right after it takes its ticket
+//! and again just before its key goes in. An unlock asked before a lock but
+//! run after it (commands are scheduled asynchronously) is refused rather
+//! than installing a key on a locked screen, whether or not the lock's
+//! notification has arrived yet; one that is let through is superseded by
+//! the lock when its notification does arrive. Asking the OS, rather than
+//! tracking notifications, means no dropped notification can leave unlocks
+//! refused (or allowed) for the rest of the run. A state that can't be read
+//! refuses.
 
 use murmurvault_vault::LockReason;
 use tauri::{AppHandle, Runtime};
@@ -31,54 +36,19 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
     imp::watch(Box::new(move |reason| crate::unlock::lock_all(&app, reason)));
 }
 
-/// Whether an unlock may proceed: screen-lock and session events are being
-/// watched (macOS observers register synchronously; Windows waits for its
-/// session notification registration) and the OS session is open (no gate
-/// closed). Checked after the unlock takes its ticket: a lock that comes
-/// later supersedes the ticket, and one that came earlier closed its gate
-/// first.
+/// Whether an unlock may proceed now: screen-lock and session events are
+/// being watched (macOS observers register synchronously; Windows waits for
+/// its session notification registration) and the OS says the session is
+/// open. Checked after the unlock takes its ticket (a lock notified later
+/// supersedes the ticket) and again under the locks its key goes in under.
 pub fn ready() -> bool {
-    imp::ready() && Gate::ALL.iter().all(|g| !g.flag().load(Ordering::SeqCst))
+    allows(imp::ready(), imp::session_open())
 }
 
-/// Why the OS session doesn't allow keys right now.
-#[derive(Clone, Copy)]
-enum Gate {
-    /// The screen is locked.
-    Screen,
-    /// The system is going to sleep (closed until it wakes).
-    Sleep,
-    /// Another user's session is in front (fast user switching, remote
-    /// disconnect).
-    Away,
-}
-
-static SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
-static ASLEEP: AtomicBool = AtomicBool::new(false);
-static AWAY: AtomicBool = AtomicBool::new(false);
-
-impl Gate {
-    const ALL: [Gate; 3] = [Gate::Screen, Gate::Sleep, Gate::Away];
-
-    fn flag(self) -> &'static AtomicBool {
-        match self {
-            Gate::Screen => &SCREEN_LOCKED,
-            Gate::Sleep => &ASLEEP,
-            Gate::Away => &AWAY,
-        }
-    }
-
-    /// Closed before the lock fires, so an unlock that took its ticket
-    /// after the lock's sweep still sees it.
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-    fn close(self) {
-        self.flag().store(true, Ordering::SeqCst);
-    }
-
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-    fn open(self) {
-        self.flag().store(false, Ordering::SeqCst);
-    }
+/// [`ready`] from its parts. `open`: `None` when the OS state couldn't be
+/// read, which refuses.
+fn allows(watching: bool, open: Option<bool>) -> bool {
+    watching && open == Some(true)
 }
 
 type OnLock = Box<dyn Fn(LockReason) + Send + Sync + 'static>;
@@ -89,19 +59,51 @@ mod imp {
     use std::sync::Arc;
 
     use block2::RcBlock;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::CFString;
     use murmurvault_vault::LockReason;
     use objc2::rc::Retained;
     use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass};
     use objc2_app_kit::{
-        NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
-        NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
+        NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidResignActiveNotification,
+        NSWorkspaceWillSleepNotification,
     };
     use objc2_foundation::{
         NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationSuspensionBehavior,
         NSObject, NSObjectProtocol, NSString,
     };
 
-    use super::{Gate, OnLock};
+    use super::OnLock;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+    }
+
+    /// The login session's state from the window server: on the console
+    /// (not switched away) and the screen not locked. `None` when there is
+    /// no window-server session or it doesn't say whether it is on the
+    /// console.
+    pub fn session_open() -> Option<bool> {
+        // SAFETY: returns a dictionary we own (create rule), or NULL.
+        let raw = unsafe { CGSessionCopyCurrentDictionary() };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null CFDictionary under the create rule.
+        let dict: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_create_rule(raw) };
+        let flag = |key: &'static str| {
+            dict.find(CFString::from_static_string(key))
+                .and_then(|v| v.downcast::<CFBoolean>())
+                .map(bool::from)
+        };
+        let on_console = flag("kCGSSessionOnConsoleKey")?;
+        // Present (and true) only while the screen is locked.
+        let locked = flag("CGSSessionScreenIsLocked").unwrap_or(false);
+        Some(on_console && !locked)
+    }
 
     struct ScreenLockIvars {
         on_lock: Arc<OnLock>,
@@ -118,13 +120,7 @@ mod imp {
         impl ScreenLockObserver {
             #[unsafe(method(screenLocked:))]
             fn screen_locked(&self, _notification: &NSNotification) {
-                Gate::Screen.close();
                 (self.ivars().on_lock)(LockReason::ScreenLocked);
-            }
-
-            #[unsafe(method(screenUnlocked:))]
-            fn screen_unlocked(&self, _notification: &NSNotification) {
-                Gate::Screen.open();
             }
         }
     );
@@ -140,43 +136,25 @@ mod imp {
         });
         // SAFETY: NSObject's init.
         let observer: Retained<ScreenLockObserver> = unsafe { msg_send![super(observer), init] };
-        let center = NSDistributedNotificationCenter::defaultCenter();
-        for (name, selector) in [
-            ("com.apple.screenIsLocked", sel!(screenLocked:)),
-            ("com.apple.screenIsUnlocked", sel!(screenUnlocked:)),
-        ] {
-            let name = NSString::from_str(name);
-            // SAFETY: both selectors exist on the observer with the expected
-            // signature (one NSNotification argument).
-            unsafe {
-                center.addObserver_selector_name_object_suspensionBehavior(
-                    &observer,
-                    selector,
-                    Some(&name),
-                    None,
-                    NSNotificationSuspensionBehavior::DeliverImmediately,
-                );
-            }
+        let name = NSString::from_str("com.apple.screenIsLocked");
+        // SAFETY: the selector exists on the observer with the expected
+        // signature (one NSNotification argument).
+        unsafe {
+            NSDistributedNotificationCenter::defaultCenter().addObserver_selector_name_object_suspensionBehavior(
+                &observer,
+                sel!(screenLocked:),
+                Some(&name),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
         }
         // The center doesn't retain observers: this one lives for the process.
         std::mem::forget(observer);
     }
 
-    /// `name` closes `gate` and locks; `reopen` opens it again.
-    fn observe(center: &NSNotificationCenter, name: &NSString, on_lock: &Arc<OnLock>, reason: LockReason, gate: Gate) {
+    fn observe(center: &NSNotificationCenter, name: &NSString, on_lock: &Arc<OnLock>, reason: LockReason) {
         let on_lock = on_lock.clone();
-        add_block(center, name, move || {
-            gate.close();
-            on_lock(reason);
-        });
-    }
-
-    fn reopen(center: &NSNotificationCenter, name: &NSString, gate: Gate) {
-        add_block(center, name, move || gate.open());
-    }
-
-    fn add_block(center: &NSNotificationCenter, name: &NSString, f: impl Fn() + 'static) {
-        let block = RcBlock::new(move |_: NonNull<NSNotification>| f());
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| on_lock(reason));
         // SAFETY: no object filter, no queue (delivered on the posting
         // thread), and the block only calls a Send + Sync closure.
         let token = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
@@ -193,18 +171,18 @@ mod imp {
         observe_screen_lock(&on_lock);
         let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
         // SAFETY: AppKit's exported notification-name constants.
-        let (sleep, wake, resign, active) = unsafe {
+        let (sleep, wake, resign) = unsafe {
             (
                 NSWorkspaceWillSleepNotification,
                 NSWorkspaceDidWakeNotification,
                 NSWorkspaceSessionDidResignActiveNotification,
-                NSWorkspaceSessionDidBecomeActiveNotification,
             )
         };
-        observe(&workspace, sleep, &on_lock, LockReason::Sleep, Gate::Sleep);
-        reopen(&workspace, wake, Gate::Sleep);
-        observe(&workspace, resign, &on_lock, LockReason::SessionSwitch, Gate::Away);
-        reopen(&workspace, active, Gate::Away);
+        observe(&workspace, sleep, &on_lock, LockReason::Sleep);
+        // Wake too: an unlock let through as the system went to sleep (the
+        // screen not locked yet) must not stay resident.
+        observe(&workspace, wake, &on_lock, LockReason::Sleep);
+        observe(&workspace, resign, &on_lock, LockReason::SessionSwitch);
     }
 }
 
@@ -223,11 +201,49 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW, RegisterClassW,
         SetTimer, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
         WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
-        WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
-        WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
+        WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
     };
 
-    use super::{Gate, OnLock};
+    use super::OnLock;
+
+    /// The current session from Terminal Services: active (connected, in
+    /// front) and its screen unlocked. `None` when it can't be read or the
+    /// lock state is unknown.
+    pub fn session_open() -> Option<bool> {
+        use windows::core::PWSTR;
+        use windows::Win32::System::RemoteDesktop::{
+            WTSActive, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+            WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+        };
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0u32;
+        // SAFETY: the buffer is allocated by the call, read as the struct
+        // this info class returns (checked by size and level), then freed.
+        unsafe {
+            WTSQuerySessionInformationW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            )
+            .ok()?;
+            let info = (buffer.0 as *const WTSINFOEXW).as_ref();
+            let open = info
+                .filter(|i| bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && i.Level == 1)
+                .and_then(|i| {
+                    let level1 = i.Data.WTSInfoExLevel1;
+                    let active = level1.SessionState == WTSActive;
+                    match level1.SessionFlags as u32 {
+                        WTS_SESSIONSTATE_UNLOCK => Some(active),
+                        WTS_SESSIONSTATE_LOCK => Some(false),
+                        _ => None,
+                    }
+                });
+            WTSFreeMemory(buffer.0 as *mut core::ffi::c_void);
+            open
+        }
+    }
 
     static ON_LOCK: OnceLock<OnLock> = OnceLock::new();
 
@@ -321,28 +337,15 @@ mod imp {
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
-                WTS_SESSION_LOCK => {
-                    Gate::Screen.close();
-                    fire(LockReason::ScreenLocked);
-                }
-                WTS_SESSION_UNLOCK => Gate::Screen.open(),
-                WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT | WTS_SESSION_LOGOFF => {
-                    Gate::Away.close();
-                    fire(LockReason::SessionSwitch);
-                }
-                WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => Gate::Away.open(),
+                WTS_SESSION_LOCK => fire(LockReason::ScreenLocked),
+                WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT | WTS_SESSION_LOGOFF => fire(LockReason::SessionSwitch),
                 _ => {}
             },
-            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => {
-                Gate::Sleep.close();
-                fire(LockReason::Sleep);
-            }
-            // Resume locks too: a critical suspend (battery, thermal) skips
-            // the suspend notice, so a key may still be resident on wake.
-            // The lock comes first, then the gate opens.
-            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
-                fire(LockReason::Sleep);
-                Gate::Sleep.open();
+            // Resume too: a critical suspend (battery, thermal) skips the
+            // suspend notice, and an unlock let through as the system went
+            // to sleep must not stay resident.
+            WM_POWERBROADCAST if matches!(wparam.0 as u32, PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC) => {
+                fire(LockReason::Sleep)
             }
             // SAFETY: `hwnd` is the window this procedure serves.
             WM_TIMER if wparam.0 == RETRY_TIMER => unsafe { register_session(hwnd) },
@@ -426,6 +429,10 @@ mod imp {
         true
     }
 
+    pub fn session_open() -> Option<bool> {
+        Some(true)
+    }
+
     pub fn watch(_: super::OnLock) {}
 }
 
@@ -434,18 +441,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unlock_waits_for_every_closed_gate_to_open() {
-        assert!(ready());
-        Gate::Screen.close();
-        Gate::Sleep.close();
-        assert!(!ready(), "screen locked");
-        Gate::Screen.open();
-        assert!(!ready(), "still asleep");
-        Gate::Sleep.open();
-        assert!(ready());
-        Gate::Away.close();
-        assert!(!ready(), "another session in front");
-        Gate::Away.open();
-        assert!(ready());
+    fn an_unlock_needs_the_watcher_and_an_open_session() {
+        assert!(allows(true, Some(true)));
+        assert!(!allows(false, Some(true)), "watcher not registered yet");
+        assert!(!allows(true, Some(false)), "screen locked or switched away");
+        assert!(!allows(true, None), "state unknown");
     }
 }
