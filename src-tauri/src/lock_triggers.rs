@@ -228,19 +228,25 @@ mod imp {
                 &mut bytes,
             )
             .ok()?;
-            let info = (buffer.0 as *const WTSINFOEXW).as_ref();
-            let open = info
-                .filter(|i| bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && i.Level == 1)
-                .and_then(|i| {
-                    let level1 = i.Data.WTSInfoExLevel1;
-                    let active = level1.SessionState == WTSActive;
-                    match level1.SessionFlags as u32 {
-                        WTS_SESSIONSTATE_UNLOCK => Some(active),
-                        WTS_SESSIONSTATE_LOCK => Some(false),
-                        _ => None,
-                    }
-                });
-            WTSFreeMemory(buffer.0 as *mut core::ffi::c_void);
+            // Length and pointer checked before any reference is made.
+            let whole = !buffer.0.is_null() && bytes as usize >= std::mem::size_of::<WTSINFOEXW>();
+            let info = if whole {
+                (buffer.0 as *const WTSINFOEXW).as_ref()
+            } else {
+                None
+            };
+            let open = info.filter(|i| i.Level == 1).and_then(|i| {
+                let level1 = i.Data.WTSInfoExLevel1;
+                let active = level1.SessionState == WTSActive;
+                match level1.SessionFlags as u32 {
+                    WTS_SESSIONSTATE_UNLOCK => Some(active),
+                    WTS_SESSIONSTATE_LOCK => Some(false),
+                    _ => None,
+                }
+            });
+            if !buffer.0.is_null() {
+                WTSFreeMemory(buffer.0 as *mut core::ffi::c_void);
+            }
             open
         }
     }

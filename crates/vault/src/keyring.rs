@@ -54,6 +54,9 @@ pub enum UnlockError {
     /// The state doesn't describe this vault, or holds unusable parameters.
     BadState,
     Crypto,
+    /// The OS session refused keys at the moment of insertion (screen
+    /// locked, another session in front, or lock watching not up).
+    SessionClosed,
 }
 
 impl UnlockError {
@@ -67,6 +70,7 @@ impl UnlockError {
             Self::MembershipPending => "E_TEAM_PENDING",
             Self::BadState => "E_VAULT_STATE",
             Self::Crypto => "E_CRYPTO",
+            Self::SessionClosed => "E_LOCK_WATCH",
         }
     }
 }
@@ -334,6 +338,23 @@ impl Keyring {
         rows: &[ApiSecret],
         revision: u64,
     ) -> Result<Changes, UnlockError> {
+        self.adopt_quiet_if(ticket, state, key, rows, revision, || true)
+    }
+
+    /// [`Self::adopt_quiet`], inserting the key only if `allowed` still says
+    /// yes. It is asked last, under the keyring lock, after the rows are
+    /// decrypted and indexed (which takes a while), right before the key
+    /// goes in: the OS session check, so a screen that locked meanwhile
+    /// (its notification late or lost) never gets a resident key.
+    pub fn adopt_quiet_if(
+        &self,
+        ticket: Ticket,
+        state: &VaultState,
+        key: LockedKey,
+        rows: &[ApiSecret],
+        revision: u64,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<Changes, UnlockError> {
         let r = ticket.vault;
         if state.id != r.id || state_kind(state) != r.kind {
             return Err(UnlockError::BadState);
@@ -344,6 +365,9 @@ impl Keyring {
         let (adopted, mut changes) = self.live_quiet(|inner| {
             if inner.epoch(r) != ticket.epoch {
                 return Err(UnlockError::Superseded);
+            }
+            if !allowed() {
+                return Err(UnlockError::SessionClosed);
             }
             inner.vaults.insert(
                 r,
@@ -752,6 +776,25 @@ pub(crate) mod tests {
         );
         let (salt, ids) = passkey_request(&state).unwrap();
         assert_eq!((salt.as_str(), ids), ("salt", vec!["cred-a".to_string()]));
+    }
+
+    #[test]
+    fn a_session_closed_at_insertion_keeps_the_key_out() {
+        let k = Keyring::new();
+        let r = VaultRef::private(4);
+        let (state, mk, _) = fixture(r);
+        let asked = std::cell::Cell::new(false);
+        let refused = k.adopt_quiet_if(k.begin(r), &state, LockedKey::new(copy(&mk)), &[], 1, || {
+            asked.set(true);
+            false
+        });
+        assert_eq!(refused.unwrap_err(), UnlockError::SessionClosed);
+        assert!(asked.get());
+        assert!(!k.is_unlocked(r));
+        // Open again: the next unlock goes in.
+        k.adopt_quiet_if(k.begin(r), &state, LockedKey::new(mk), &[], 1, || true)
+            .unwrap();
+        assert!(k.is_unlocked(r));
     }
 
     #[test]
