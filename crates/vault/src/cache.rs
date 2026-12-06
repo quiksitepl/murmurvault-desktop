@@ -353,6 +353,17 @@ impl Cache {
     /// than this list and are left exactly as they are: not updated, added
     /// or removed. Returns the removed refs and every ref whose row this
     /// wrote with a different value (added, moved, resource changed).
+    /// Drop a team vault's rows and cursor (its next sync starts over).
+    fn invalidate(tx: &rusqlite::Transaction<'_>, id: u64) -> Result<()> {
+        let (vaults, secrets) = tables(VaultKind::Team);
+        tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [id as i64])?;
+        tx.execute(
+            &format!("UPDATE {vaults} SET cursor = NULL, synced_at = NULL WHERE id = ?1"),
+            [id as i64],
+        )?;
+        Ok(())
+    }
+
     fn replace<T: Serialize>(
         tx: &rusqlite::Transaction<'_>,
         kind: VaultKind,
@@ -377,6 +388,18 @@ impl Cache {
             tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [*id as i64])?;
         }
         let mut written = Vec::new();
+        // A vault with a newer committed change keeps its resource, but a
+        // narrowing in this answer still drops its rows: the newer change
+        // (often a sync that read the old grants) can't vouch for them.
+        // The next full sync brings back what the access allows.
+        if kind == VaultKind::Team {
+            for (id, _, resource) in items.iter().filter(|(id, _, _)| skipped(id)) {
+                let json = serde_json::to_string(resource).map_err(|_| CacheError::Corrupt)?;
+                if existing.get(id).is_some_and(|(_, old)| team_narrowed(old, &json)) {
+                    Self::invalidate(tx, *id)?;
+                }
+            }
+        }
         for (id, position, resource) in items.iter().filter(|(id, _, _)| !skipped(id)) {
             let json = serde_json::to_string(resource).map_err(|_| CacheError::Corrupt)?;
             if existing.get(id).is_some_and(|(p, r)| p == position && *r == json) {
@@ -389,11 +412,7 @@ impl Cache {
             if kind == VaultKind::Team {
                 if let Some((_, old)) = existing.get(id) {
                     if team_narrowed(old, &json) {
-                        tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [*id as i64])?;
-                        tx.execute(
-                            &format!("UPDATE {vaults} SET cursor = NULL, synced_at = NULL WHERE id = ?1"),
-                            [*id as i64],
-                        )?;
+                        Self::invalidate(tx, *id)?;
                     }
                 }
             }
@@ -974,6 +993,23 @@ pub(crate) mod tests {
         top.state.top_secrets_total += 1;
         c.write_lists("me", Some(&[]), TeamList::Rows(&[top]), &none).unwrap();
         assert_eq!(rows(&c), 0, "selected, top count changed: rows dropped");
+        // A narrowing still lands for a vault a newer sync changed: the
+        // resource stays, the rows go.
+        synced(&c, &selected);
+        let mut fewer = selected.clone();
+        fewer.secrets_total = 1;
+        let skip = HashSet::from([VaultRef::team(4)]);
+        let w = c.write_lists("me", Some(&[]), TeamList::Rows(&[fewer]), &skip).unwrap();
+        assert!(w.written.is_empty());
+        assert_eq!(rows(&c), 0, "skipped but narrowed: rows dropped");
+        assert_eq!(c.team_vault(4).unwrap().unwrap().secrets_total, selected.secrets_total);
+        // A skipped vault whose answer doesn't narrow keeps its rows.
+        synced(&c, &selected);
+        let mut renamed = selected.clone();
+        renamed.display_name = "Again".into();
+        c.write_lists("me", Some(&[]), TeamList::Rows(&[renamed]), &skip)
+            .unwrap();
+        assert_eq!(rows(&c), 2);
         // A missing team answer leaves team vaults alone.
         synced(&c, &selected);
         let w = c.write_lists("me", Some(&[]), TeamList::Keep, &none).unwrap();

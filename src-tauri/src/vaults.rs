@@ -184,7 +184,13 @@ pub fn after_boot<R: Runtime>(app: &AppHandle<R>) {
         // build that never wiped) is cleared before anything reads it.
         let _ = vaults.syncer.bind_to_session();
         refresh_in_background(app);
-    } else if !status.wipe_pending {
+    } else if !status.wipe_pending
+        && status.signed_out_reason != Some(murmurvault_client::session::SignedOutReason::TokenStoreUnavailable)
+    {
+        // Signed out for good: nothing cached may stay. An unreadable
+        // credential store is not a sign-out (the token may come back, see
+        // `Session::boot`): the cache stays, bound to its owner, and only
+        // that session can read it again.
         let _ = vaults.store.wipe();
     }
 }
