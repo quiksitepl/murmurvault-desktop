@@ -40,11 +40,12 @@ impl Default for AppState {
 /// Held for the life of the process (see `instance_lock`).
 struct InstanceLock(#[allow(dead_code)] std::fs::File);
 
-/// An exclusive lock on `<app data>/instance.lock`; `None` when another
-/// process of this app (same bundle id, same user) holds it. The OS drops
-/// the lock when the process exits, crashes included.
+/// An exclusive lock on `<local app data>/instance.lock`; `None` when
+/// another process of this app (same bundle id, same user, same machine)
+/// holds it. Local, not roaming: the device files it guards are per
+/// machine. The OS drops the lock when the process exits, crashes included.
 fn instance_lock<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::fs::File> {
-    let dir = app.path().app_data_dir().ok()?;
+    let dir = app.path().app_local_data_dir().ok()?;
     std::fs::create_dir_all(&dir).ok()?;
     let file = std::fs::OpenOptions::new()
         .create(true)

@@ -609,10 +609,16 @@ impl Session {
         // left alone.
         let (generation, bearer) = {
             let inner = self.lock();
-            let bearer = (inner.status.state == State::SignedIn)
-                .then(|| inner.bearer.clone())
-                .flatten();
-            (inner.generation, bearer)
+            if inner.status.state == State::SignedOut {
+                // Already signed out: idempotent. Keep the generation (and
+                // the reason), so a revoke still out from the first
+                // sign-out can report its failure; only wipe what may be
+                // left.
+                drop(inner);
+                self.wipe_signed_out();
+                return self.status();
+            }
+            (inner.generation, inner.bearer.clone())
         };
         // Local first: the token, cache and keys are gone before the
         // network is touched, so quitting (or a hung request) mid-revoke
@@ -631,6 +637,26 @@ impl Session {
             }
         }
         self.status()
+    }
+
+    /// Sign-out while signed out: wipe again if anything may be left (a
+    /// wipe that didn't finish, or a token store that couldn't be read at
+    /// launch and may still hold a token). Same generation.
+    fn wipe_signed_out(&self) {
+        let status = {
+            let mut inner = self.lock();
+            let needed = inner.status.wipe_pending || inner.store_unreadable || self.marker.is_set();
+            if inner.status.state != State::SignedOut || !needed {
+                return;
+            }
+            let ok = self.wipe_local().is_ok();
+            if ok {
+                inner.store_unreadable = false;
+            }
+            inner.status.wipe_pending = !ok;
+            inner.publish()
+        };
+        self.emit(Some(status));
     }
 
     /// Record why the sign-out at `generation` happened, if nothing has
@@ -920,6 +946,45 @@ mod tests {
         assert_eq!(wiped.load(Ordering::SeqCst), 1);
         assert!(!marker.exists());
         run.abort();
+    }
+
+    #[tokio::test]
+    async fn a_second_sign_out_keeps_the_first_revoke_result() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Answers the revoke with 503 after a delay.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 503 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+        let server = MockServer {
+            origin,
+            requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        };
+        let (s, _) = session(&server);
+        s.store.save("mvt_a").unwrap();
+        s.boot();
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let first = tokio::spawn(async move { s2.sign_out().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let generation = s.generation();
+        // Double click: no second wipe, no new generation.
+        let second = s.sign_out().await;
+        assert_eq!(second.state, State::SignedOut);
+        assert_eq!(s.generation(), generation);
+        let st = first.await.unwrap();
+        assert_eq!(st.signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
+        assert_eq!(s.status().signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
     }
 
     #[tokio::test]

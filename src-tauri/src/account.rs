@@ -18,6 +18,12 @@ pub const LOCALES: [&str; 3] = ["en", "pl", "de"];
 
 pub struct Account {
     pub session: Arc<Session>,
+    #[allow(dead_code)] // read by the vault cache (next PR)
+    /// Names this device's files for this server and credential backend
+    /// (wipe marker; the cache in a later PR): the server slot, plus a
+    /// suffix for a debug build on the login keychain, so builds with
+    /// different keychains never share a pending wipe.
+    pub local_slot: String,
 }
 
 /// What a failed command returns to the webview: a stable code, the HTTP
@@ -66,11 +72,18 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     murmurvault_client::http::install_default_crypto_provider();
     let env = environment(app);
     let store = token_store::os_store(&app.config().identifier, &env.slot());
+    let local_slot = match store.backend() {
+        "legacy-keychain" => format!("{}.login-keychain", env.slot()),
+        _ => env.slot(),
+    };
     let data_dir = app
         .path()
-        .app_data_dir()
+        // Local, not roaming (Windows): the token is per machine, so its
+        // wipe marker must be too; a roaming or redirected AppData would
+        // let another PC finish (and clear) this PC's pending wipe.
+        .app_local_data_dir()
         .map_err(|_| CommandError::from(murmurvault_client::ErrorCode::Wipe))?;
-    let marker = WipeMarker::new(data_dir.join(format!("wipe-pending@{}", env.slot())));
+    let marker = WipeMarker::new(data_dir.join(format!("wipe-pending@{local_slot}")));
     let api = Arc::new(ApiClient::new(env)?);
     let session = Arc::new(Session::new(api, store, marker));
 
@@ -89,6 +102,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     );
     app.manage(Account {
         session: session.clone(),
+        local_slot,
     });
     if status.state == murmurvault_client::session::State::SignedIn {
         tauri::async_runtime::spawn(async move {

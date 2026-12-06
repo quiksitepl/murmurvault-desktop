@@ -56,8 +56,9 @@ impl Default for Pages {
     fn default() -> Self {
         Self {
             lang: "en".into(),
-            success_title: "Signed in to MurmurVault".into(),
-            success_body: "You can close this tab and return to the app.".into(),
+            // Shown before the code is redeemed: it can't claim success.
+            success_title: "Return to MurmurVault".into(),
+            success_body: "Finish signing in in the app. You can close this tab.".into(),
             denied_title: "Sign-in cancelled".into(),
             denied_body: "You can close this tab. Start signing in again from the app.".into(),
             invalid_title: "This sign-in link is not valid".into(),

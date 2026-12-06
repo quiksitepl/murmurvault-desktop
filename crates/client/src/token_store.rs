@@ -127,12 +127,27 @@ mod macos {
 
     impl KeychainStore {
         pub fn new(identifier: &str, server_slot: &str) -> Self {
-            Self {
+            let store = Self {
                 service: identifier.to_string(),
                 account: account_name(server_slot),
                 access_group: format!("{TEAM_ID}.{identifier}"),
                 mode: Mutex::new(Mode::DataProtection),
+            };
+            // Debug builds: settle the backend now, not at first use, so
+            // `backend()` can name per-backend device files (wipe marker,
+            // cache) before anything is read. A signed and an unsigned
+            // debug build then never clear each other's pending wipe.
+            if cfg!(debug_assertions) {
+                let probe = CFDictionary::from_CFType_pairs(&store.base(Mode::DataProtection));
+                // SAFETY: valid dictionary; no result requested.
+                let status = unsafe { SecItemCopyMatching(probe.as_concrete_TypeRef(), ptr::null_mut()) };
+                if status == ERR_SEC_MISSING_ENTITLEMENT {
+                    if let Ok(mut m) = store.mode.lock() {
+                        *m = Mode::Legacy;
+                    }
+                }
             }
+            store
         }
 
         fn mode(&self) -> Mode {
