@@ -107,20 +107,24 @@ pub fn run() {
                     }
                 });
             }
-            // Probe builds (macOS): MURMURVAULT_PROBE_AXDIAG_MS=<ms> logs the AX
-            // error code of each capture read after the delay.
+            // Probe builds (macOS): MURMURVAULT_PROBE_AXDIAG_MS=<ms>[,<ms>…] logs
+            // the AX error code of each capture read at each time after start.
             #[cfg(all(feature = "probe", target_os = "macos"))]
-            if let Some(ms) = std::env::var("MURMURVAULT_PROBE_AXDIAG_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-            {
+            if let Ok(spec) = std::env::var("MURMURVAULT_PROBE_AXDIAG_MS") {
+                let times: Vec<u64> = spec.split(',').filter_map(|v| v.trim().parse().ok()).collect();
                 let _ = std::thread::Builder::new().name("ax-diag".into()).spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                    let steps: serde_json::Map<String, serde_json::Value> = murmurvault_input::autotype::diagnose()
-                        .into_iter()
-                        .map(|(k, v)| (k.to_string(), v.into()))
-                        .collect();
-                    probe_log::append("ax_diag", &serde_json::Value::Object(steps));
+                    let start = std::time::Instant::now();
+                    for ms in times {
+                        let at = std::time::Duration::from_millis(ms);
+                        std::thread::sleep(at.saturating_sub(start.elapsed()));
+                        let mut steps: serde_json::Map<String, serde_json::Value> =
+                            murmurvault_input::autotype::diagnose()
+                                .into_iter()
+                                .map(|(k, v)| (k.to_string(), v.into()))
+                                .collect();
+                        steps.insert("at_ms".into(), ms.into());
+                        probe_log::append("ax_diag", &serde_json::Value::Object(steps));
+                    }
                 });
             }
             // Probe builds: MURMURVAULT_PROBE_AUTOTYPE_MS=<ms> types the test
@@ -145,6 +149,25 @@ pub fn run() {
                     }
                 }
                 let _ = hotkeys::schedule_autotype(app.handle().clone(), Some(std::time::Duration::from_millis(ms)));
+                // MURMURVAULT_PROBE_AUTOTYPE_AGAIN_MS=<ms>: a second "press" that
+                // long after the first (e.g. after ACCESSIBILITY_NOT_READY).
+                if let Some(again) = std::env::var("MURMURVAULT_PROBE_AUTOTYPE_AGAIN_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    let handle = app.handle().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("autotype-again".into())
+                        .spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(again));
+                            if let Err(code) = hotkeys::schedule_autotype(handle, Some(std::time::Duration::ZERO)) {
+                                probe_log::append(
+                                    "autotype-result",
+                                    &serde_json::json!({ "ok": false, "error": { "code": code } }),
+                                );
+                            }
+                        });
+                }
             }
             Ok(())
         })
