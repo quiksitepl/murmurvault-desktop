@@ -107,13 +107,43 @@ pub fn run() {
                     }
                 });
             }
+            // Probe builds (macOS): MURMURVAULT_PROBE_AXDIAG_MS=<ms> logs the AX
+            // error code of each capture read after the delay.
+            #[cfg(all(feature = "probe", target_os = "macos"))]
+            if let Some(ms) = std::env::var("MURMURVAULT_PROBE_AXDIAG_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                let _ = std::thread::Builder::new().name("ax-diag".into()).spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    let steps: serde_json::Map<String, serde_json::Value> = murmurvault_input::autotype::diagnose()
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.into()))
+                        .collect();
+                    probe_log::append("ax_diag", &serde_json::Value::Object(steps));
+                });
+            }
             // Probe builds: MURMURVAULT_PROBE_AUTOTYPE_MS=<ms> types the test
             // string into whatever is focused after the delay (scripted runs).
+            // MURMURVAULT_PROBE_AUTOTYPE_REPEAT=<n> repeats the test string n
+            // times (1..=100), for runs long enough to interrupt.
             #[cfg(feature = "probe")]
             if let Some(ms) = std::env::var("MURMURVAULT_PROBE_AUTOTYPE_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
             {
+                if let Some(n) = std::env::var("MURMURVAULT_PROBE_AUTOTYPE_REPEAT")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|n| (1..=100).contains(n))
+                {
+                    let state = app.state::<AppState>();
+                    let lock = state.autotype_text.lock();
+                    if let Ok(mut text) = lock {
+                        let repeated = text.expose().repeat(n);
+                        *text = SecretString::new(repeated);
+                    }
+                }
                 let _ = hotkeys::schedule_autotype(app.handle().clone(), Some(std::time::Duration::from_millis(ms)));
             }
             Ok(())

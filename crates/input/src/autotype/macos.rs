@@ -217,6 +217,52 @@ fn is_placeholder(element: &AxRef, window: &AxRef) -> bool {
     }
 }
 
+/// Probe diagnostics: the AX error code (0 = success) of each capture read,
+/// in order, plus the focused element's role. No titles or values.
+pub fn diagnose() -> Vec<(&'static str, String)> {
+    fn step(element: AXUIElementRef, name: &str) -> (Option<AxRef>, String) {
+        let attr = CFString::new(name);
+        let mut value: CFTypeRef = ptr::null();
+        // SAFETY: element is a live AXUIElement; value receives a +1 reference.
+        let err = unsafe { AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value) };
+        // SAFETY: Copy rule.
+        let owned = if err == K_AX_ERROR_SUCCESS {
+            unsafe { AxRef::from_create(value) }
+        } else {
+            None
+        };
+        (owned, err.to_string())
+    }
+    let mut out = Vec::new();
+    // SAFETY: Create rule.
+    let Some(system) = (unsafe { AxRef::from_create(AXUIElementCreateSystemWide()) }) else {
+        out.push(("system_wide", "null".into()));
+        return out;
+    };
+    let (app, e) = step(system.as_ptr(), "AXFocusedApplication");
+    out.push(("focused_application", e));
+    let Some(app) = app else { return out };
+    out.push(("pid", pid_of(app.as_ptr()).map_or("none".into(), |p| p.to_string())));
+    let (window, e) = step(app.as_ptr(), "AXFocusedWindow");
+    out.push(("focused_window", e));
+    let (_, e) = step(app.as_ptr(), "AXMainWindow");
+    out.push(("main_window", e));
+    let (_, e) = step(app.as_ptr(), "AXWindows");
+    out.push(("windows", e));
+    let (element, e) = step(app.as_ptr(), "AXFocusedUIElement");
+    out.push(("focused_element", e));
+    if let Some(element) = element {
+        let role = copy_attribute(element.as_ptr(), "AXRole")
+            .and_then(|r| r.0.downcast::<CFString>())
+            .map_or("unreadable".into(), |r| r.to_string());
+        out.push(("element_role", role));
+        if let Some(w) = window {
+            out.push(("element_is_window", (element == w).to_string()));
+        }
+    }
+    out
+}
+
 pub struct Captured {
     pub focus: Focus<AxRef, AxRef>,
 }
