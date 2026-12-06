@@ -55,15 +55,16 @@ pub fn requested<R: Runtime>(app: &AppHandle<R>, api: &ExitRequestApi, code: Opt
     }
     let handle = app.clone();
     let worker = std::thread::Builder::new().name("quit-clear".into()).spawn(move || {
-        if clipboard::clear_for_quit() {
+        let Err(failed) = clipboard::clear_for_quit() else {
             CLEARING.store(false, Ordering::SeqCst);
             handle.exit(code.unwrap_or(0));
             return;
-        }
+        };
         shell::show_main(&handle);
         let _ = handle.emit(CLEAR_FAILED_EVENT, ());
-        // Only now (the warning is out) may a quit leave this value.
-        *warned() = clipboard::pending_id();
+        // Only now (the warning is out) may a quit leave a value, and only
+        // the one the warning is about: a copy made since is cleared as usual.
+        *warned() = Some(failed);
         CLEARING.store(false, Ordering::SeqCst);
     });
     if worker.is_err() {

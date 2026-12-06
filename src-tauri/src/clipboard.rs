@@ -12,8 +12,11 @@
 //!
 //! The latest sensitive write is tracked: its timer clears it, and so does
 //! a lock of the vault it came from (any lock, sign-out), each time only if
-//! the clipboard still holds that write. Quit clears it before the process
-//! goes, with the event loop still running (see [`clear_for_quit`]).
+//! the clipboard still holds that write. One background worker does those
+//! clears, retrying slowly for as long as the clipboard still holds the
+//! value, so no caller (the main thread least of all) waits on the
+//! clipboard. Quit clears it before the process goes, with the event loop
+//! still running (see [`clear_for_quit`]).
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -30,8 +33,10 @@ mod imp {
     const TRANSIENT: &str = "org.nspasteboard.TransientType";
 
     /// Clears the pasteboard only if nobody has written to it since `ours`.
-    /// Best effort: NSPasteboard has no compare-and-clear, so a copy landing
-    /// between the compare and the clear can still be wiped.
+    /// Best effort: NSPasteboard has no compare-and-clear, so a copy by
+    /// another app landing between the compare and the clear can still be
+    /// wiped. Our own copies never land there: a copy and a clear never run
+    /// at the same time (see `copy_from`).
     fn clear_if_still_ours(pb: &NSPasteboard, ours: isize) {
         if pb.changeCount() == ours {
             pb.clearContents();
@@ -96,8 +101,6 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::time::Duration;
-
     use murmurvault_core::record::SecretString;
     use serde_json::{json, Value};
     use tauri::{Runtime, WebviewWindow};
@@ -205,18 +208,15 @@ mod imp {
     /// Our write: the sequence number after it, and our window if any.
     pub type Mark = (u32, Option<isize>);
 
-    /// Clear if nobody copied anything since (plan Q16). Another app may hold
-    /// the clipboard open for a moment: retry for about two seconds, checking
-    /// ownership afresh on each attempt. False when the value may still be
-    /// there (the caller keeps the record and tries again later).
+    /// Clear if nobody copied anything since (plan Q16): one attempt, which
+    /// never sleeps. False when another app held the clipboard open or
+    /// emptying it failed: the value may still be there, so the caller keeps
+    /// the record and tries again later, checking ownership afresh.
     pub fn clear(mark: &Mark) -> bool {
-        for _ in 0..20 {
-            match clear_if_unchanged(mark.0, mark.1) {
-                Outcome::Cleared | Outcome::Replaced => return true,
-                Outcome::Busy | Outcome::Failed => std::thread::sleep(Duration::from_millis(100)),
-            }
+        match clear_if_unchanged(mark.0, mark.1) {
+            Outcome::Cleared | Outcome::Replaced => true,
+            Outcome::Busy | Outcome::Failed => false,
         }
-        false
     }
 
     pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
@@ -286,8 +286,8 @@ mod imp {
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use murmurvault_client::types::VaultRef;
 use murmurvault_core::record::SecretString;
@@ -301,21 +301,43 @@ struct Pending {
     /// (`None`: not from a vault, e.g. probes).
     vault: Option<(VaultRef, u64)>,
     mark: imp::Mark,
+    /// When the worker next tries to clear it (`None`: not scheduled).
+    due: Option<Instant>,
+    /// Failed attempts since it was last due: the first come quickly, the
+    /// rest slowly.
+    tries: u32,
 }
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
-/// Held for the length of an OS clear, so quit waits for one in progress.
-/// Never taken while `PENDING` is held.
+/// Wakes the worker when the pending write is due sooner than it waits for.
+static DUE: Condvar = Condvar::new();
+/// Held for the length of an OS clear (and, on macOS, of a copy), so quit
+/// waits for one in progress. Never taken while `PENDING` is held.
 static CLEARING: Mutex<()> = Mutex::new(());
+/// Whether the clearing worker runs. Nothing is copied without it.
+static WORKER: Mutex<bool> = Mutex::new(false);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Attempts after the timer (or a lock) before giving up on a clipboard
-/// another app keeps open; each takes up to ~2 s on Windows.
-const ATTEMPTS: u32 = 30;
-const RETRY_EVERY: Duration = Duration::from_secs(2);
+/// Another app may hold the clipboard open: quick retries first, then slow
+/// ones for as long as the clipboard holds the value.
+const QUICK_TRIES: u32 = 20;
+const QUICK_RETRY: Duration = Duration::from_millis(100);
+const SLOW_RETRY: Duration = Duration::from_secs(2);
 
-fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
-    PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+fn retry_after(tries: u32) -> Duration {
+    if tries < QUICK_TRIES {
+        QUICK_RETRY
+    } else {
+        SLOW_RETRY
+    }
+}
+
+fn pending() -> MutexGuard<'static, Option<Pending>> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn clearing() -> MutexGuard<'static, ()> {
+    CLEARING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Write `text` as sensitive and clear it after `clear_after_secs` (0: no
@@ -328,41 +350,79 @@ pub fn copy_from<R: Runtime>(
     clear_after_secs: u64,
     vault: Option<(VaultRef, u64)>,
 ) -> Result<Value, String> {
+    // No worker, no clear: never write the secret.
+    if !worker_running() {
+        return Err("E_SPAWN".into());
+    }
+    // NSPasteboard has no compare-and-clear: a clear of the previous write
+    // running now could compare before this write and empty after it. A
+    // copy waits for that clear (a pasteboard clear never waits on anything),
+    // and none starts until this write is recorded.
+    #[cfg(target_os = "macos")]
+    let _clearing = clearing();
     let (mark, mut info) = imp::write(window, text)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    if clear_after_secs == 0 {
-        *pending() = None;
-    } else {
-        *pending() = Some(Pending { id, vault, mark });
-        let delay = Duration::from_secs(clear_after_secs);
-        if !in_background(move || {
-            std::thread::sleep(delay);
-            expire_patiently(|p| p.id == id);
-        }) {
-            // No timer: do not leave the secret behind.
-            expire(|p| p.id == id);
-            return Err("E_SPAWN".into());
-        }
-    }
+    *pending() = (clear_after_secs != 0).then(|| Pending {
+        id,
+        vault,
+        mark,
+        due: Instant::now().checked_add(Duration::from_secs(clear_after_secs)),
+        tries: 0,
+    });
+    DUE.notify_one();
     if let Value::Object(map) = &mut info {
         map.insert("clear_after_secs".into(), clear_after_secs.into());
     }
     Ok(info)
 }
 
-fn in_background(f: impl FnOnce() + Send + 'static) -> bool {
-    std::thread::Builder::new()
-        .name("clipboard-clear".into())
-        .spawn(f)
-        .is_ok()
+/// Start the clearing worker once; false if it can't run.
+fn worker_running() -> bool {
+    let mut running = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*running {
+        *running = std::thread::Builder::new()
+            .name("clipboard-clear".into())
+            .spawn(work)
+            .is_ok();
+    }
+    *running
+}
+
+/// The clearing worker: clears the pending write when it is due, and while
+/// the clipboard still holds it, tries again later.
+fn work() {
+    loop {
+        let id = next_due();
+        if !expire(|p| p.id == id) {
+            if let Some(p) = pending().as_mut().filter(|p| p.id == id) {
+                p.tries = p.tries.saturating_add(1);
+                p.due = Some(Instant::now() + retry_after(p.tries));
+            }
+        }
+    }
+}
+
+/// Waits until the pending write is due and returns its id.
+fn next_due() -> u64 {
+    let mut slot = pending();
+    loop {
+        let due = slot.as_ref().and_then(|p| p.due.map(|at| (p.id, at)));
+        slot = match due {
+            None => DUE.wait(slot).unwrap_or_else(PoisonError::into_inner),
+            Some((id, at)) => match at.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => DUE.wait_timeout(slot, left).unwrap_or_else(PoisonError::into_inner).0,
+                _ => return id,
+            },
+        };
+    }
 }
 
 /// Clear the pending write if `which` selects it and the clipboard still
-/// holds it. The record stays until the OS clear is done (cleared, or the
-/// clipboard holds something else), so a clipboard another app keeps open
-/// is tried again by the next caller. True when nothing selected is left.
+/// holds it: one attempt. The record stays until the OS clear is done
+/// (cleared, or the clipboard holds something else), so a clipboard another
+/// app keeps open is tried again. True when nothing selected is left.
 fn expire(which: impl Fn(&Pending) -> bool) -> bool {
-    let _clearing = CLEARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clearing = clearing();
     let Some((id, mark)) = pending().as_ref().filter(|p| which(p)).map(|p| (p.id, p.mark)) else {
         return true;
     };
@@ -376,22 +436,12 @@ fn expire(which: impl Fn(&Pending) -> bool) -> bool {
     true
 }
 
-/// [`expire`], retried for about a minute while the clipboard is held open.
-fn expire_patiently(which: impl Fn(&Pending) -> bool) {
-    for _ in 0..ATTEMPTS {
-        if expire(&which) {
-            return;
-        }
-        std::thread::sleep(RETRY_EVERY);
-    }
-}
-
 /// A vault locked: clear the value copied from it if the unlock it was
 /// copied under is over (`still_unlocked` says whether an unlock is still
 /// resident). A late lock notice never clears a copy made after the vault
-/// was unlocked again. The write is picked now, by its id, and every retry
-/// clears only that one. In the background, so the lock is announced (and
-/// the UI hides the vault) without waiting for the clipboard.
+/// was unlocked again. The write is picked now, by its id: the worker clears
+/// only that one, so the lock is announced (and the UI hides the vault)
+/// without waiting for the clipboard.
 pub fn clear_from(vault: VaultRef, still_unlocked: impl FnOnce(u64) -> bool) {
     // Read, then ask the keyring with PENDING released: a copy holds the
     // keyring lock while it takes PENDING.
@@ -404,9 +454,10 @@ pub fn clear_from(vault: VaultRef, still_unlocked: impl FnOnce(u64) -> bool) {
     if still_unlocked(unlock) {
         return;
     }
-    let which = move |p: &Pending| p.id == id;
-    if !in_background(move || expire_patiently(which)) {
-        expire(which);
+    if let Some(p) = pending().as_mut().filter(|p| p.id == id) {
+        p.due = Some(Instant::now());
+        p.tries = 0;
+        DUE.notify_one();
     }
 }
 
@@ -415,35 +466,39 @@ pub fn pending_id() -> Option<u64> {
     pending().as_ref().map(|p| p.id)
 }
 
-/// Attempts at quit: about ten seconds before the user is told.
-const QUIT_ATTEMPTS: u32 = 5;
+/// Attempts at quit, [`QUICK_RETRY`] apart: about ten seconds before the
+/// user is told.
+const QUIT_TRIES: u32 = 100;
 
 /// Quit: clear whatever sensitive write is still pending, retrying while
 /// another app holds the clipboard open. Called off the main thread while
 /// the event loop still runs: on Windows `EmptyClipboard` waits for our
-/// window (the clipboard owner) to handle `WM_DESTROYCLIPBOARD`. False when
-/// it never got the clipboard.
-pub fn clear_for_quit() -> bool {
-    for attempt in 0..QUIT_ATTEMPTS {
-        if expire(|_| true) {
-            return true;
-        }
-        if attempt + 1 < QUIT_ATTEMPTS {
-            std::thread::sleep(RETRY_EVERY);
+/// window (the clipboard owner) to handle `WM_DESTROYCLIPBOARD`. On failure,
+/// the id of the write it could not clear.
+pub fn clear_for_quit() -> Result<(), u64> {
+    for attempt in 1..=QUIT_TRIES {
+        let Some(id) = pending_id() else {
+            return Ok(());
+        };
+        if !expire(|p| p.id == id) {
+            if attempt == QUIT_TRIES {
+                return Err(id);
+            }
+            std::thread::sleep(QUICK_RETRY);
         }
     }
-    false
+    pending_id().map_or(Ok(()), Err)
 }
 
 /// Last chance as the process ends (the main thread, event loop stopped;
 /// macOS Cmd+Q and restarts get here without an exit request). On macOS a
 /// pasteboard clear never waits on the main thread, so this waits for a
 /// clear in progress and then clears. On Windows a clear in progress may be
-/// waiting for this very thread (`WM_DESTROYCLIPBOARD`): no wait, and no
-/// try while one runs.
+/// waiting for this very thread (`WM_DESTROYCLIPBOARD`): no wait, no try
+/// while one runs, and a single attempt.
 pub fn clear_pending_now() {
     #[cfg(target_os = "macos")]
-    let _clearing = CLEARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clearing = clearing();
     #[cfg(not(target_os = "macos"))]
     let Ok(_clearing) = CLEARING.try_lock() else {
         return;
@@ -460,20 +515,65 @@ pub fn clear_pending_now() {
 mod tests {
     use super::*;
 
+    /// The tests share the one pending slot.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn record(id: u64, vault: Option<(VaultRef, u64)>, due: Option<Instant>) {
+        *pending() = Some(Pending {
+            id,
+            vault,
+            mark: imp::Mark::default(),
+            due,
+            tries: 0,
+        });
+    }
+
+    fn due_of(id: u64) -> Option<Instant> {
+        pending().as_ref().filter(|p| p.id == id).and_then(|p| p.due)
+    }
+
     #[test]
     fn a_late_lock_notice_spares_a_copy_from_a_newer_unlock() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let vault = VaultRef::private(1);
-        *pending() = Some(Pending {
-            id: 7,
-            vault: Some((vault, 5)),
-            mark: imp::Mark::default(),
-        });
+        let later = Instant::now() + Duration::from_secs(60);
+        record(7, Some((vault, 5)), Some(later));
         // Copied under unlock 5, which is still resident: not this lock's copy.
         clear_from(vault, |unlock| unlock == 5);
-        assert_eq!(pending_id(), Some(7));
+        assert_eq!(due_of(7), Some(later));
         // Another vault's lock never touches it.
         clear_from(VaultRef::team(1), |_| false);
-        assert_eq!(pending_id(), Some(7));
+        assert_eq!(due_of(7), Some(later));
         *pending() = None;
+    }
+
+    #[test]
+    fn a_lock_makes_its_copy_due_now_for_the_worker() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let vault = VaultRef::private(2);
+        record(8, Some((vault, 3)), Instant::now().checked_add(Duration::from_secs(60)));
+        pending().as_mut().unwrap().tries = 25;
+        clear_from(vault, |_| false);
+        let due = due_of(8).expect("still recorded until the worker clears it");
+        assert!(due <= Instant::now());
+        assert_eq!(pending().as_ref().map(|p| p.tries), Some(0));
+        // Due now: the worker takes it at once.
+        assert_eq!(next_due(), 8);
+        *pending() = None;
+    }
+
+    #[test]
+    fn retries_come_quickly_then_slowly_without_end() {
+        assert_eq!(retry_after(0), QUICK_RETRY);
+        assert_eq!(retry_after(QUICK_TRIES - 1), QUICK_RETRY);
+        assert_eq!(retry_after(QUICK_TRIES), SLOW_RETRY);
+        assert_eq!(retry_after(u32::MAX), SLOW_RETRY);
+    }
+
+    #[test]
+    fn quit_with_nothing_pending_succeeds() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        *pending() = None;
+        assert_eq!(clear_for_quit(), Ok(()));
     }
 }

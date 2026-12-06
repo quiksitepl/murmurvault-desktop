@@ -43,7 +43,7 @@ pub async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<Value, Stri
     // A restart skips the exit request (and its clipboard clear): lock and
     // clear here.
     crate::unlock::lock_all(&app, murmurvault_vault::LockReason::Quit);
-    crate::clipboard::clear_for_quit();
+    let _ = crate::clipboard::clear_for_quit();
     app.restart()
 }
 
