@@ -154,8 +154,10 @@ pub struct Session {
 
 /// What [`Session::begin_sign_in`] decided.
 enum Begin {
-    /// Already signed in (or the stored token became readable again).
+    /// Already signed in.
     SignedIn(Status),
+    /// The stored token became readable again: signed in without a browser.
+    Restored,
     Started(u64, oneshot::Receiver<()>),
 }
 
@@ -384,12 +386,16 @@ impl Session {
     ) -> Result<Status> {
         let (id, cancel_rx) = match self.begin_sign_in()? {
             Begin::SignedIn(status) => return Ok(status),
+            Begin::Restored => {
+                // Same check as a launch: a revoked token or frozen account
+                // shows up now, not at the next manual refresh.
+                let _ = self.refresh_me().await;
+                return Ok(self.status());
+            }
             Begin::Started(id, rx) => (id, rx),
         };
         let result = self.run_sign_in(id, pages, device_name, open, cancel_rx).await;
-        if self.finish_attempt(id) {
-            self.update(None, |s| s.signing_in = false);
-        }
+        self.finish_attempt(id);
         if let Err(e) = &result {
             if e.code == ErrorCode::UpgradeRequired {
                 self.update(None, |s| s.upgrade_required = true);
@@ -407,6 +413,23 @@ impl Session {
         if inner.status.state == State::SignedIn {
             return Ok(Begin::SignedIn(inner.status.clone()));
         }
+        // A pending wipe comes first: nothing may restore or replace a
+        // credential until the previous session's data is gone.
+        if self.marker.is_set() || inner.status.wipe_pending {
+            let ok = self.wipe_local().is_ok();
+            inner.generation += 1;
+            inner.status.wipe_pending = !ok;
+            if ok {
+                inner.store_unreadable = false;
+            }
+            if !ok {
+                let status = inner.publish();
+                drop(inner);
+                drop(slot);
+                self.emit(Some(status));
+                return Err(ApiError::new(ErrorCode::Wipe));
+            }
+        }
         if inner.store_unreadable {
             match self.store.load() {
                 Ok(Some(token)) => {
@@ -420,22 +443,10 @@ impl Session {
                     drop(inner);
                     drop(slot);
                     self.emit(Some(status.clone()));
-                    return Ok(Begin::SignedIn(status));
+                    return Ok(Begin::Restored);
                 }
                 Ok(None) => inner.store_unreadable = false,
                 Err(_) => return Err(ApiError::new(ErrorCode::TokenStore)),
-            }
-        }
-        if self.marker.is_set() || inner.status.wipe_pending {
-            let ok = self.wipe_local().is_ok();
-            inner.generation += 1;
-            inner.status.wipe_pending = !ok;
-            if !ok {
-                let status = inner.publish();
-                drop(inner);
-                drop(slot);
-                self.emit(Some(status));
-                return Err(ApiError::new(ErrorCode::Wipe));
             }
         }
         let id = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
@@ -458,21 +469,37 @@ impl Session {
 
     /// Cancel a running sign-in (the person closed the dialog).
     pub fn cancel_sign_in(&self) {
-        if let Some(attempt) = self.attempt_slot().take() {
-            let _ = attempt.cancel.send(());
-        }
-        self.update(None, |s| s.signing_in = false);
+        let status = {
+            let mut slot = self.attempt_slot();
+            let mut inner = self.lock();
+            if let Some(attempt) = slot.take() {
+                let _ = attempt.cancel.send(());
+            }
+            inner.status.signing_in.then(|| {
+                inner.status.signing_in = false;
+                inner.publish()
+            })
+        };
+        self.emit(status);
     }
 
-    /// True when `id` was still the current attempt (and clears it).
-    fn finish_attempt(&self, id: u64) -> bool {
-        let mut slot = self.attempt_slot();
-        if slot.as_ref().is_some_and(|a| a.id == id) {
+    /// Clear attempt `id` if it is still the current one, and the
+    /// `signing_in` flag with it, in one step: a newer attempt that started
+    /// meanwhile keeps both.
+    fn finish_attempt(&self, id: u64) {
+        let status = {
+            let mut slot = self.attempt_slot();
+            let mut inner = self.lock();
+            if !slot.as_ref().is_some_and(|a| a.id == id) {
+                return;
+            }
             *slot = None;
-            true
-        } else {
-            false
-        }
+            inner.status.signing_in.then(|| {
+                inner.status.signing_in = false;
+                inner.publish()
+            })
+        };
+        self.emit(status);
     }
 
     fn is_current_attempt(&self, id: u64) -> bool {
@@ -578,18 +605,24 @@ impl Session {
     pub async fn sign_out(&self) -> Status {
         self.cancel_sign_in();
         let mut reason = None;
-        let generation = match self.credential() {
-            Some((generation, bearer)) => {
-                if let Err(e) = self.api.send_empty(&bearer, http::Method::DELETE, "auth/token").await {
-                    // 401: already dead, which is what we wanted.
-                    if e.status != 401 {
-                        reason = Some(SignedOutReason::RemoteRevokeFailed);
-                    }
-                }
-                generation
-            }
-            None => self.generation(),
+        // Generation and token read together, signed out included: a
+        // sign-in that commits after this point is a newer session and is
+        // left alone.
+        let (generation, bearer) = {
+            let inner = self.lock();
+            let bearer = (inner.status.state == State::SignedIn)
+                .then(|| inner.bearer.clone())
+                .flatten();
+            (inner.generation, bearer)
         };
+        if let Some(bearer) = bearer {
+            if let Err(e) = self.api.send_empty(&bearer, http::Method::DELETE, "auth/token").await {
+                // 401: already dead, which is what we wanted.
+                if e.status != 401 {
+                    reason = Some(SignedOutReason::RemoteRevokeFailed);
+                }
+            }
+        }
         self.end_session(Some(generation), reason);
         self.status()
     }
@@ -604,6 +637,10 @@ impl Session {
             }
             inner.bearer = None;
             let ok = self.wipe_local().is_ok();
+            if ok {
+                // The stored token is gone: nothing left to read back.
+                inner.store_unreadable = false;
+            }
             inner.generation += 1;
             let s = &mut inner.status;
             s.state = State::SignedOut;
@@ -621,6 +658,12 @@ impl Session {
     /// Marker → token → registered wipers → marker cleared only if
     /// everything succeeded (marker removal included). Caller holds the
     /// session lock.
+    ///
+    /// Known limit: if the marker can't be written *and* the token can't be
+    /// deleted, nothing on this device can record the unfinished wipe, so a
+    /// relaunch reloads the token. The status reports `wipePending` (the UI
+    /// tells the person to revoke the device on the web); a revoke that did
+    /// reach the server makes that token answer 401, which wipes again.
     fn wipe_local(&self) -> std::result::Result<(), ApiError> {
         // If even the marker can't be written, still delete; the in-memory
         // `wipe_pending` then carries the retry for this process.
@@ -987,6 +1030,52 @@ mod tests {
             .unwrap();
         assert_eq!(st.state, State::SignedIn);
         assert_eq!(s.credential().unwrap().1.as_str(), "mvt_a");
+        // Checked against the server like a launch.
+        assert_eq!(st.me.map(|m| m.id), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_pending_wipe_wins_over_a_store_that_becomes_readable() {
+        let server = MockServer::start(vec![(204, "", String::new())]).await;
+        let (marker, path) = temp_marker();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let store = Flaky {
+            inner: MemoryStore::default(),
+            fail_load: fail.clone(),
+        };
+        store.inner.save("mvt_a").unwrap();
+        let s = Session::new(Arc::new(server.client()), Box::new(store), marker);
+        let wipe_fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let w = wipe_fails.clone();
+        s.add_wiper("cache", move || if w.load(Ordering::SeqCst) { Err(()) } else { Ok(()) });
+        assert_eq!(s.boot().signed_out_reason, Some(SignedOutReason::TokenStoreUnavailable));
+        // Sign-out while unreadable: the wipe fails (cache), the token is deleted.
+        assert!(s.sign_out().await.wipe_pending);
+        fail.store(false, Ordering::SeqCst);
+        let e = s
+            .sign_in(Pages::default(), "Mac", |_| panic!("browser must not open"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Wipe);
+        assert!(s.credential().is_none());
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_superseded_attempt_leaves_the_newer_one_signing_in() {
+        let server = MockServer::start(vec![]).await;
+        let (s, _) = session(&server);
+        let s = Arc::new(s);
+        let start = |s: Arc<Session>| tokio::spawn(async move { s.sign_in(Pages::default(), "Mac", |_| Ok(())).await });
+        let a = start(s.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let b = start(s.clone());
+        assert_eq!(a.await.unwrap().unwrap_err().code, ErrorCode::AuthCancelled);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(s.status().signing_in, "B is still waiting for the browser");
+        s.cancel_sign_in();
+        assert_eq!(b.await.unwrap().unwrap_err().code, ErrorCode::AuthCancelled);
+        assert!(!s.status().signing_in);
     }
 
     #[tokio::test]

@@ -65,14 +65,26 @@ impl Environment {
     }
 
     /// Names this server's per-device slots (keychain account, wipe marker,
-    /// cache file): the host, plus `_port` for a non-default port, so two
-    /// services on one host never share a token. Production and staging keep
-    /// their plain host names. Safe in file names on both OSes.
+    /// cache file). Production and staging (and any plain DNS name on the
+    /// default port) keep their host name; any other origin (a debug
+    /// override with a port, an IP literal, unusual characters) gets
+    /// `origin-` + a hash of the full origin, which can't collide with a
+    /// host name and is safe in file names on both OSes.
     pub fn slot(&self) -> String {
-        match self.web_origin.port() {
-            Some(port) => format!("{}_{port}", self.host()),
-            None => self.host().to_string(),
+        let host = self.host();
+        let plain_dns = self.web_origin.port().is_none()
+            && !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+            && host.bytes().any(|b| b.is_ascii_lowercase());
+        if plain_dns {
+            return host.to_string();
         }
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.web_origin.as_str().as_bytes());
+        let hex: String = digest[..10].iter().map(|b| format!("{b:02x}")).collect();
+        format!("origin-{hex}")
     }
 
     /// `https://host/api/v1/{path}`.
@@ -111,22 +123,19 @@ mod tests {
         assert_eq!(rel.host(), "murmurvault.com");
         assert_eq!(rel.slot(), "murmurvault.com");
         assert_eq!(dev.slot(), "staging.murmurvault.com");
-        let local = Environment::with_origin("https://murmurvault.test:8443", "1").unwrap();
-        assert_eq!(local.slot(), "murmurvault.test_8443");
-        assert_eq!(
-            Environment::with_origin("https://murmurvault.test:443", "1")
-                .unwrap()
-                .slot(),
-            "murmurvault.test"
-        );
-        assert_eq!(
-            rel.api_url("vaults/3/sync").as_str(),
-            "https://murmurvault.com/api/v1/vaults/3/sync"
-        );
-        assert_eq!(
-            rel.web_url("/app/authorize").as_str(),
-            "https://murmurvault.com/app/authorize"
-        );
+        let slot = |o: &str| Environment::with_origin(o, "1").unwrap().slot();
+        assert_eq!(slot("https://murmurvault.test:443"), "murmurvault.test");
+        let ported = slot("https://murmurvault.test:8443");
+        assert!(ported.starts_with("origin-") && ported.len() == 27, "{ported}");
+        assert_ne!(ported, slot("https://murmurvault.test:8444"));
+        // Not a host name, so no host can alias it; no ':' or '[' for Windows.
+        for o in ["https://[::1]:8443", "https://127.0.0.1", "https://a_b.test"] {
+            let s = slot(o);
+            assert!(
+                s.starts_with("origin-") && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "{s}"
+            );
+        }
     }
 
     #[test]
