@@ -71,10 +71,20 @@ fn environment<R: Runtime>(app: &AppHandle<R>) -> Environment {
 pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     murmurvault_client::http::install_default_crypto_provider();
     let env = environment(app);
-    let store = token_store::os_store(&app.config().identifier, &env.slot());
+    // Windows: an MSIX package's AppData is virtualized (private to the
+    // package) while Credential Manager is not, so a packaged and an
+    // unpackaged build of the same identifier would share a token but not
+    // its wipe marker or instance lock. The unpackaged one gets its own
+    // credential too, so each build's files and token belong together.
+    let server_slot = if crate::native::runs_unpackaged() {
+        format!("{}.unpackaged", env.slot())
+    } else {
+        env.slot()
+    };
+    let store = token_store::os_store(&app.config().identifier, &server_slot);
     let local_slot = match store.backend() {
-        "legacy-keychain" => format!("{}.login-keychain", env.slot()),
-        _ => env.slot(),
+        "legacy-keychain" => format!("{server_slot}.login-keychain"),
+        _ => server_slot,
     };
     let data_dir = app
         .path()

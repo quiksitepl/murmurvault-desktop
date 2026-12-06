@@ -59,6 +59,7 @@ windows = { version = "0.62.2", features = [
   "Storage_Streams",
   "Win32_Foundation",
   "Win32_Networking_WindowsWebServices",
+  "Win32_Storage_Packaging_Appx",
   "Win32_System_Com",
   "Win32_System_DataExchange",
   "Win32_System_Memory",

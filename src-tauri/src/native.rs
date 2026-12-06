@@ -103,6 +103,25 @@ fn macos_computer_name() -> Option<String> {
     Some(unsafe { CFString::wrap_under_create_rule(name) }.to_string())
 }
 
+/// Windows: true when this process has no package identity (not running
+/// from the MSIX). Always false on macOS.
+pub fn runs_unpackaged() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
+        use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+        let mut len = 0u32;
+        // SAFETY: length query only (no buffer); the call reports
+        // APPMODEL_ERROR_NO_PACKAGE for a process without package identity.
+        let status = unsafe { GetCurrentPackageFullName(&mut len, None) };
+        status == APPMODEL_ERROR_NO_PACKAGE
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

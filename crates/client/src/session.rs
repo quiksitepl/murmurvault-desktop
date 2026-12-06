@@ -94,11 +94,22 @@ impl WipeMarker {
     pub fn new(path: PathBuf) -> Self {
         Self(path)
     }
+    /// Durable before it returns: the file is synced, and on Unix its
+    /// directory entry too, so power loss mid-wipe can't lose the record.
     fn set(&self) -> std::io::Result<()> {
-        if let Some(dir) = self.0.parent() {
+        use std::io::Write;
+        let dir = self.0.parent();
+        if let Some(dir) = dir {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&self.0, b"1")
+        let mut file = std::fs::File::create(&self.0)?;
+        file.write_all(b"1")?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(dir) = dir {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
     }
     fn clear(&self) -> std::io::Result<()> {
         match std::fs::remove_file(&self.0) {
@@ -415,9 +426,10 @@ impl Session {
         }
         // A pending wipe comes first: nothing may restore or replace a
         // credential until the previous session's data is gone.
+        // Same signed-out generation: a revoke still out from the sign-out
+        // that left the wipe can still report its failure.
         if self.marker.is_set() || inner.status.wipe_pending {
             let ok = self.wipe_local().is_ok();
-            inner.generation += 1;
             inner.status.wipe_pending = !ok;
             if ok {
                 inner.store_unreadable = false;
@@ -459,7 +471,8 @@ impl Session {
             let _ = previous.cancel.send(());
         }
         inner.status.signing_in = true;
-        inner.status.signed_out_reason = None;
+        // The reason (e.g. a failed revoke) stays until a new session
+        // commits: a cancelled or failed attempt must not hide it.
         let status = inner.publish();
         drop(inner);
         drop(slot);
@@ -985,6 +998,47 @@ mod tests {
         let st = first.await.unwrap();
         assert_eq!(st.signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
         assert_eq!(s.status().signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
+    }
+
+    #[tokio::test]
+    async fn a_wipe_retried_by_sign_in_keeps_the_revoke_warning() {
+        let server = MockServer::start(vec![(503, "", "{}".into())]).await;
+        let (s, marker) = session(&server);
+        s.store.save("mvt_a").unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let f = fail.clone();
+        s.add_wiper("cache", move || if f.load(Ordering::SeqCst) { Err(()) } else { Ok(()) });
+        s.boot();
+        let st = s.sign_out().await;
+        assert!(st.wipe_pending);
+        assert_eq!(st.signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
+        let generation = s.generation();
+        fail.store(false, Ordering::SeqCst);
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let run = tokio::spawn(async move { s2.sign_in(Pages::default(), "Mac", |_| Ok(())).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The retried wipe finished in the same signed-out generation, and
+        // the warning is still shown while the new attempt runs ...
+        let st = s.status();
+        assert!(!st.wipe_pending);
+        assert!(!marker.exists());
+        assert_eq!(s.generation(), generation);
+        assert_eq!(st.signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
+        // ... and after it is cancelled.
+        s.cancel_sign_in();
+        assert_eq!(run.await.unwrap().unwrap_err().code, ErrorCode::AuthCancelled);
+        assert_eq!(s.status().signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
+    }
+
+    #[test]
+    fn the_wipe_marker_is_written_durably() {
+        let (marker, path) = temp_marker();
+        marker.set().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"1");
+        assert!(marker.is_set());
+        marker.clear().unwrap();
+        assert!(!marker.is_set());
     }
 
     #[tokio::test]

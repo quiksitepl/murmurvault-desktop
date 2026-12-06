@@ -71,7 +71,6 @@ fn account_name(server_slot: &str) -> String {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ptr;
-    use std::sync::Mutex;
 
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::boolean::CFBoolean;
@@ -117,7 +116,9 @@ mod macos {
         service: String,
         account: String,
         access_group: String,
-        mode: Mutex<Mode>,
+        /// Settled once at construction and never changed: the wipe
+        /// marker's name depends on it.
+        mode: Mode,
     }
 
     fn key(k: CFStringRef) -> CFString {
@@ -127,31 +128,30 @@ mod macos {
 
     impl KeychainStore {
         pub fn new(identifier: &str, server_slot: &str) -> Self {
-            let store = Self {
+            let mut store = Self {
                 service: identifier.to_string(),
                 account: account_name(server_slot),
                 access_group: format!("{TEAM_ID}.{identifier}"),
-                mode: Mutex::new(Mode::DataProtection),
+                mode: Mode::DataProtection,
             };
-            // Debug builds: settle the backend now, not at first use, so
-            // `backend()` can name per-backend device files (wipe marker,
-            // cache) before anything is read. A signed and an unsigned
-            // debug build then never clear each other's pending wipe.
+            // Debug builds: settle the backend now, once, so `backend()`
+            // can name per-backend device files (wipe marker, cache) before
+            // anything is read, and no operation can later switch keychains
+            // under a marker named for the other one. A signed and an
+            // unsigned debug build then never clear each other's wipe.
             if cfg!(debug_assertions) {
                 let probe = CFDictionary::from_CFType_pairs(&store.base(Mode::DataProtection));
                 // SAFETY: valid dictionary; no result requested.
                 let status = unsafe { SecItemCopyMatching(probe.as_concrete_TypeRef(), ptr::null_mut()) };
                 if status == ERR_SEC_MISSING_ENTITLEMENT {
-                    if let Ok(mut m) = store.mode.lock() {
-                        *m = Mode::Legacy;
-                    }
+                    store.mode = Mode::Legacy;
                 }
             }
             store
         }
 
         fn mode(&self) -> Mode {
-            self.mode.lock().map(|m| *m).unwrap_or(Mode::DataProtection)
+            self.mode
         }
 
         fn base(&self, mode: Mode) -> Vec<(CFString, CFType)> {
@@ -169,11 +169,12 @@ mod macos {
                     CFString::new(&self.account).as_CFType(),
                 ),
             ];
+            // Name the keychain either way: never let SecItem pick.
+            q.push((
+                key(unsafe { kSecUseDataProtectionKeychain }),
+                CFBoolean::from(mode == Mode::DataProtection).as_CFType(),
+            ));
             if mode == Mode::DataProtection {
-                q.push((
-                    key(unsafe { kSecUseDataProtectionKeychain }),
-                    CFBoolean::true_value().as_CFType(),
-                ));
                 q.push((
                     key(unsafe { kSecAttrAccessGroup }),
                     CFString::new(&self.access_group).as_CFType(),
@@ -182,20 +183,10 @@ mod macos {
             q
         }
 
-        /// Runs `op` in the current mode; a debug build that lacks the
-        /// entitlement switches to the legacy keychain once and retries.
+        /// Run `op` against the backend settled at construction. No
+        /// fallback: a failure of that keychain is a failure.
         fn with_mode<T>(&self, op: impl Fn(Mode) -> Result<T, OSStatus>) -> Result<T, ApiError> {
-            let mode = self.mode();
-            match op(mode) {
-                Ok(v) => Ok(v),
-                Err(ERR_SEC_MISSING_ENTITLEMENT) if cfg!(debug_assertions) && mode == Mode::DataProtection => {
-                    if let Ok(mut m) = self.mode.lock() {
-                        *m = Mode::Legacy;
-                    }
-                    op(Mode::Legacy).map_err(|_| store_error())
-                }
-                Err(_) => Err(store_error()),
-            }
+            op(self.mode).map_err(|_| store_error())
         }
     }
 
