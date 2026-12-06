@@ -77,29 +77,41 @@ pub struct Cache {
     denied: Mutex<Denied>,
 }
 
-/// Vaults the server took away (a list that no longer has them, a 404,
-/// team vaults off) while the cache failed to commit the removal. Until a
-/// later write reconciles them they read as gone: no snapshot, so no
-/// unlock, and their resident keys are evicted. In memory only: the next
-/// list refresh that commits removes them for good.
+/// Vaults whose cached state or rows may still hold what the server took
+/// away, because the answer that took it (a list without them, a narrowed
+/// membership, team vaults off, a 404, a sync) couldn't be written. They
+/// read as gone: no snapshot (so no unlock), not listed, their resident
+/// keys evicted. A vault stays here until a committed write discards its
+/// old rows and cursor (a list write invalidates it, or removes it) or
+/// replaces them (a sync of it commits): re-listing alone never brings
+/// back rows from before. In memory only: after a restart the cache is as
+/// it was before the failed write, and the first list refresh decides.
 #[derive(Debug, Default)]
 struct Denied {
-    /// The latest private list not written: ids it still has.
-    private: Option<HashSet<u64>>,
-    /// The latest team list not written: ids it still has (empty: team
-    /// vaults off).
-    team: Option<HashSet<u64>>,
-    /// Vaults answered 404 whose removal wasn't written.
-    gone: HashSet<VaultRef>,
+    tainted: HashSet<VaultRef>,
+    /// Every vault of the kind: the cache couldn't even be read to tell
+    /// which ones the answer took away.
+    private_all: bool,
+    team_all: bool,
 }
 
 impl Denied {
     fn denies(&self, r: VaultRef) -> bool {
-        let listed = match r.kind {
-            VaultKind::Private => &self.private,
-            VaultKind::Team => &self.team,
-        };
-        self.gone.contains(&r) || listed.as_ref().is_some_and(|ids| !ids.contains(&r.id))
+        self.tainted.contains(&r) || *self.all(r.kind)
+    }
+
+    fn all(&self, kind: VaultKind) -> &bool {
+        match kind {
+            VaultKind::Private => &self.private_all,
+            VaultKind::Team => &self.team_all,
+        }
+    }
+
+    fn all_mut(&mut self, kind: VaultKind) -> &mut bool {
+        match kind {
+            VaultKind::Private => &mut self.private_all,
+            VaultKind::Team => &mut self.team_all,
+        }
     }
 }
 
@@ -406,42 +418,83 @@ impl Cache {
         self.denied().denies(r)
     }
 
-    /// A list answer that couldn't be written: vaults it no longer has
-    /// read as gone until a list write commits.
-    pub fn deny_lists(&self, private: Option<&[ApiVault]>, team: TeamList<'_>) {
-        self.deny(|d| {
+    /// A list answer that couldn't be written: what the write would have
+    /// dropped (vaults it no longer has, team memberships it narrowed)
+    /// reads as gone ([`Denied`]). Returns the vaults it covers, for the
+    /// caller's sync barrier.
+    pub fn deny_lists(&self, private: Option<&[ApiVault]>, team: TeamList<'_>) -> Vec<VaultRef> {
+        self.deny(|conn, d| {
+            let mut out = Vec::new();
             if let Some(list) = private {
-                d.private = Some(list.iter().map(|v| v.id).collect());
+                let answer = list.iter().filter_map(|v| Some((v.id, serde_json::to_string(v).ok()?)));
+                out.extend(Self::taint_against(conn, d, VaultKind::Private, answer.collect()));
             }
             match team {
-                TeamList::Rows(rows) => d.team = Some(rows.iter().map(|v| v.id).collect()),
-                TeamList::Off => d.team = Some(HashSet::new()),
+                TeamList::Rows(rows) => {
+                    let answer = rows.iter().filter_map(|v| Some((v.id, serde_json::to_string(v).ok()?)));
+                    out.extend(Self::taint_against(conn, d, VaultKind::Team, answer.collect()));
+                }
+                TeamList::Off => out.extend(Self::taint_against(conn, d, VaultKind::Team, Default::default())),
                 TeamList::Keep => {}
             }
-        });
+            out
+        })
     }
 
     /// Team vaults went off but the drop couldn't be written.
-    pub fn deny_team(&self) {
-        self.deny(|d| d.team = Some(HashSet::new()));
+    pub fn deny_team(&self) -> Vec<VaultRef> {
+        self.deny_lists(None, TeamList::Off)
     }
 
-    /// The vault answered 404 but its removal couldn't be written.
+    /// An answer about one vault couldn't be written (a 404, a sync that
+    /// may have revoked rows): it reads as gone until a write settles it.
     pub fn deny_vault(&self, r: VaultRef) {
-        self.deny(|d| {
-            d.gone.insert(r);
-        });
+        self.deny(|_, d| d.tainted.insert(r));
+    }
+
+    /// Taint the cached vaults of `kind` that `answer` (id → resource
+    /// JSON) drops or narrows, exactly what a successful write would have
+    /// dropped. If the cache can't be read, the whole kind.
+    fn taint_against(
+        conn: &Connection,
+        d: &mut Denied,
+        kind: VaultKind,
+        answer: std::collections::HashMap<u64, String>,
+    ) -> Vec<VaultRef> {
+        let (vaults, _) = tables(kind);
+        let existing = (|| -> Result<Vec<(u64, String)>> {
+            let mut stmt = conn.prepare(&format!("SELECT id, resource FROM {vaults}"))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })();
+        let Ok(existing) = existing else {
+            *d.all_mut(kind) = true;
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (id, old) in existing {
+            let taken = match answer.get(&id) {
+                None => true,
+                Some(new) => kind == VaultKind::Team && team_narrowed(&old, new),
+            };
+            if taken {
+                let r = VaultRef { kind, id };
+                d.tainted.insert(r);
+                out.push(r);
+            }
+        }
+        out
     }
 
     /// Record a denial and evict the keys it covers, under the connection
     /// (taken even if poisoned: this must not fail open), so no unlock
     /// installs from a snapshot read before it. Unlocks in flight are
     /// refused at install: the vault has no snapshot any more.
-    fn deny(&self, f: impl FnOnce(&mut Denied)) {
+    fn deny<T>(&self, f: impl FnOnce(&Connection, &mut Denied) -> T) -> T {
         let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut denied = self.denied();
-        f(&mut denied);
-        let Some(keyring) = self.keyring.get() else { return };
+        let out = f(&conn, &mut denied);
+        let Some(keyring) = self.keyring.get() else { return out };
         let (refs, mut changes) = keyring.unlocked_quiet();
         for r in refs.into_iter().filter(|r| denied.denies(*r)) {
             changes.extend(keyring.evict_quiet(r, crate::LockReason::Removed));
@@ -449,6 +502,7 @@ impl Cache {
         drop(denied);
         drop(conn);
         keyring.emit(changes);
+        out
     }
 
     fn read_snapshot(conn: &Connection, r: VaultRef, revision: u64) -> Result<Option<Snapshot>> {
@@ -568,10 +622,9 @@ impl Cache {
             .transpose()
     }
 
+    /// Whether the vault is held, denied or not: a sync of a denied vault
+    /// still runs (its commit settles the denial; a 404 removes it).
     pub fn has_vault(&self, r: VaultRef) -> Result<bool> {
-        if self.is_denied(r) {
-            return Ok(false);
-        }
         let (vaults, _) = tables(r.kind);
         Ok(self
             .lock()?
@@ -589,7 +642,14 @@ impl Cache {
     /// wrote with a different value (added, moved, resource changed).
     /// Drop a team vault's rows and cursor (its next sync starts over).
     fn invalidate(tx: &rusqlite::Transaction<'_>, id: u64) -> Result<()> {
-        let (vaults, secrets) = tables(VaultKind::Team);
+        Self::invalidate_ref(tx, VaultRef::team(id))
+    }
+
+    /// Drop a vault's rows and cursor (its resource stays): the next sync
+    /// is a full one.
+    fn invalidate_ref(tx: &rusqlite::Transaction<'_>, r: VaultRef) -> Result<()> {
+        let (vaults, secrets) = tables(r.kind);
+        let id = r.id;
         tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [id as i64])?;
         tx.execute(
             &format!("UPDATE {vaults} SET cursor = NULL, synced_at = NULL WHERE id = ?1"),
@@ -730,34 +790,44 @@ impl Cache {
                 [if available { "1" } else { "0" }],
             )?;
         }
+        // Denied vaults this answer covers and keeps: their old rows and
+        // cursor go in this same transaction, whatever the answer says of
+        // them, so nothing from before the denial comes back.
+        let covered: Vec<VaultKind> = private
+            .map(|_| VaultKind::Private)
+            .into_iter()
+            .chain(matches!(team, TeamList::Rows(_) | TeamList::Off).then_some(VaultKind::Team))
+            .collect();
+        let settled: Vec<VaultRef> = {
+            let d = self.denied();
+            let mut held = Vec::new();
+            for &kind in &covered {
+                let (vaults, _) = tables(kind);
+                let mut stmt = tx.prepare(&format!("SELECT id FROM {vaults}"))?;
+                let ids = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                for id in ids {
+                    let r = VaultRef { kind, id: id? as u64 };
+                    if d.denies(r) {
+                        held.push(r);
+                    }
+                }
+            }
+            held
+        };
+        for r in &settled {
+            Self::invalidate_ref(&tx, *r)?;
+            if !narrowed.contains(r) {
+                narrowed.push(*r);
+            }
+        }
         tx.commit()?;
         {
-            // The cache now holds this answer: its denials are settled.
             let mut d = self.denied();
-            let listed = |ids: &mut dyn Iterator<Item = u64>, kind: VaultKind| -> HashSet<VaultRef> {
-                ids.map(|id| VaultRef { kind, id })
-                    .filter(|r| !skip.contains(r))
-                    .collect()
-            };
-            if let Some(list) = private {
-                d.private = None;
-                let back = listed(&mut list.iter().map(|v| v.id), VaultKind::Private);
-                d.gone.retain(|r| r.kind != VaultKind::Private || !back.contains(r));
+            for r in settled.iter().chain(&removed) {
+                d.tainted.remove(r);
             }
-            match team {
-                TeamList::Rows(rows) => {
-                    d.team = None;
-                    let back = listed(&mut rows.iter().map(|v| v.id), VaultKind::Team);
-                    d.gone.retain(|r| r.kind != VaultKind::Team || !back.contains(r));
-                }
-                TeamList::Off => {
-                    d.team = None;
-                    d.gone.retain(|r| r.kind != VaultKind::Team);
-                }
-                TeamList::Keep => {}
-            }
-            for r in &removed {
-                d.gone.remove(r);
+            for kind in covered {
+                *d.all_mut(kind) = false;
             }
         }
         self.purge(&conn, true);
@@ -783,30 +853,32 @@ impl Cache {
         tx.commit()?;
         {
             let mut d = self.denied();
-            d.team = None;
-            d.gone.retain(|r| r.kind != VaultKind::Team);
+            d.team_all = false;
+            d.tainted.retain(|r| r.kind != VaultKind::Team);
         }
         self.purge(&conn, !removed.is_empty());
         self.publish(conn, Touched::All, &[]);
         Ok(removed)
     }
 
-    /// Make every delete from `table` fail, like a full disk (tests).
+    /// Make every update or delete in `table` fail, like a full disk
+    /// (tests).
     #[cfg(test)]
-    pub(crate) fn fail_deletes(&self, table: &str) {
+    pub(crate) fn fail_changes(&self, table: &str) {
         self.lock()
             .unwrap()
             .execute_batch(&format!(
-                "CREATE TEMP TRIGGER fail_{table} BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'disk'); END;"
+                "CREATE TEMP TRIGGER fail_d_{table} BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'disk'); END;
+                 CREATE TEMP TRIGGER fail_u_{table} BEFORE UPDATE ON {table} BEGIN SELECT RAISE(ABORT, 'disk'); END;"
             ))
             .unwrap();
     }
 
     #[cfg(test)]
-    pub(crate) fn allow_deletes(&self, table: &str) {
+    pub(crate) fn allow_changes(&self, table: &str) {
         self.lock()
             .unwrap()
-            .execute_batch(&format!("DROP TRIGGER fail_{table};"))
+            .execute_batch(&format!("DROP TRIGGER fail_d_{table}; DROP TRIGGER fail_u_{table};"))
             .unwrap();
     }
 
@@ -841,7 +913,7 @@ impl Cache {
         tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [r.id as i64])?;
         let n = tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [r.id as i64])?;
         tx.commit()?;
-        self.denied().gone.remove(&r);
+        self.denied().tainted.remove(&r);
         self.purge(&conn, true);
         self.publish(conn, Touched::Vault(r), &[]);
         Ok(n > 0)
@@ -922,6 +994,9 @@ impl Cache {
             params![r.id as i64, cursor, now],
         )?;
         tx.commit()?;
+        // A committed sync replaces the vault's state and rows (live ids
+        // drop whatever it no longer offers): it settles a denial.
+        self.denied().tainted.remove(&r);
         self.purge(&conn, deleted);
         self.publish(conn, Touched::Vault(r), &[]);
         Ok(true)
@@ -1427,7 +1502,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_removal_the_cache_cannot_write_still_locks_and_hides_the_vault() {
+    fn a_revocation_the_cache_cannot_write_hides_the_vault_until_its_rows_are_replaced() {
         use crate::keyring::tests::{fixture, team_details};
         use crate::locked::LockedKey;
 
@@ -1440,40 +1515,75 @@ pub(crate) mod tests {
         state.team = Some(team_details("edit"));
         let mut tv = team_vault(4);
         tv.state = state;
-        c.write_lists("o", None, TeamList::Rows(std::slice::from_ref(&tv)), &HashSet::new())
+        let none = HashSet::new();
+        c.write_lists("o", None, TeamList::Rows(std::slice::from_ref(&tv)), &none)
             .unwrap();
+        let held = VaultSync {
+            vault: tv.clone(),
+            secrets: vec![soft(1, "a"), soft(2, "b")],
+            live_ids: vec![1, 2],
+            cursor: Some("c".into()),
+        };
+        c.apply_team_sync(&held, 1).unwrap();
         let s = c.snapshot(r).unwrap().unwrap();
-        let copy = Key32::from_bytes(*mk.expose());
-        k.adopt(k.begin(r), &s.state, LockedKey::new(mk), &s.rows, s.revision)
+        let copy = || Key32::from_bytes(*mk.expose());
+        k.adopt(k.begin(r), &s.state, LockedKey::new(copy()), &s.rows, s.revision)
             .unwrap();
         let pending = k.begin(r);
-        // The list drops the vault but the disk refuses the delete.
-        c.fail_deletes("team_vaults");
-        assert!(c.write_lists("o", None, TeamList::Rows(&[]), &HashSet::new()).is_err());
-        c.deny_lists(None, TeamList::Rows(&[]));
+
+        // The list still offers the vault but narrows the membership; the
+        // disk refuses the write.
+        let mut narrowed = tv.clone();
+        narrowed.scope = "selected".into();
+        c.fail_changes("team_vaults");
+        assert!(c
+            .write_lists("o", None, TeamList::Rows(std::slice::from_ref(&narrowed)), &none)
+            .is_err());
+        assert_eq!(
+            c.deny_lists(None, TeamList::Rows(std::slice::from_ref(&narrowed))),
+            vec![r]
+        );
         assert!(!k.is_unlocked(r), "the key goes");
         assert!(c.snapshot(r).unwrap().is_none(), "nothing to unlock from");
         assert!(c.with_snapshot(r, |s| s.is_none()).unwrap());
         assert!(c.team_vaults().unwrap().is_empty());
-        assert!(!c.has_vault(r).unwrap());
+        assert!(c.has_vault(r).unwrap(), "a sync may still settle it");
         assert_eq!(
-            k.adopt(pending, &tv.state, LockedKey::new(copy), &s.rows, 99)
+            k.adopt(pending, &tv.state, LockedKey::new(copy()), &s.rows, 99)
                 .unwrap_err(),
             crate::UnlockError::Superseded,
             "an unlock in flight is superseded"
         );
-        // A list that commits settles it: here the vault is granted again.
-        c.allow_deletes("team_vaults");
-        c.write_lists("o", None, TeamList::Rows(std::slice::from_ref(&tv)), &HashSet::new())
+        // A later failed list that offers the old terms again settles nothing.
+        assert!(c
+            .write_lists("o", None, TeamList::Rows(std::slice::from_ref(&tv)), &none)
+            .is_err());
+        c.deny_lists(None, TeamList::Rows(std::slice::from_ref(&tv)));
+        assert!(c.snapshot(r).unwrap().is_none());
+        // A list that commits settles it, and the rows from before go with
+        // it: only a sync brings back what the membership allows now.
+        c.allow_changes("team_vaults");
+        c.write_lists("o", None, TeamList::Rows(std::slice::from_ref(&tv)), &none)
             .unwrap();
-        assert!(c.snapshot(r).unwrap().is_some());
-        // A 404 whose delete fails hides it too, until a removal commits.
-        c.fail_deletes("team_vaults");
+        let back = c.snapshot(r).unwrap().unwrap();
+        assert!(back.rows.is_empty());
+        assert!(c.sync_info(r).unwrap().unwrap().cursor.is_none());
+
+        // A sync whose commit fails hides it again; a sync that commits
+        // settles it.
+        c.apply_team_sync(&held, 2).unwrap();
+        c.deny_vault(r);
+        assert!(c.snapshot(r).unwrap().is_none());
+        c.apply_team_sync(&held, 3).unwrap();
+        assert_eq!(c.snapshot(r).unwrap().unwrap().rows.len(), 2);
+
+        // A 404 whose delete fails hides it until a removal commits; a list
+        // skipped for it (a newer answer is out) doesn't bring it back.
+        c.fail_changes("team_vaults");
         assert!(c.remove_vault(r).is_err());
         c.deny_vault(r);
         assert!(c.snapshot(r).unwrap().is_none());
-        // An older list still listing it, skipped for it, doesn't bring it back.
-        c.allow_deletes("team_vaults");
+        c.allow_changes("team_vaults");
         c.write_lists(
             "o",
             None,
@@ -1481,7 +1591,10 @@ pub(crate) mod tests {
             &HashSet::from([r]),
         )
         .unwrap();
-        assert!(c.snapshot(r).unwrap().is_none());
+        assert!(
+            c.snapshot(r).unwrap().unwrap().rows.is_empty(),
+            "settled without its old rows"
+        );
         assert!(c.remove_vault(r).unwrap());
         assert!(c.snapshot(r).unwrap().is_none());
     }

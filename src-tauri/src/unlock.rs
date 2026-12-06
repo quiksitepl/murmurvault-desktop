@@ -3,7 +3,7 @@
 //! the webview gets entry names and types (what the list shows), never
 //! field values.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use murmurvault_client::session::Status;
@@ -42,9 +42,11 @@ fn locked() -> CommandError {
     UnlockError::Superseded.into()
 }
 
-/// One Argon2id derivation at a time, app-wide: each may take up to the
-/// vault's memory limit (256 MiB by default, 1 GiB at most).
-static DERIVING: Mutex<()> = Mutex::new(());
+/// One passphrase unlock at a time, app-wide: each Argon2id derivation may
+/// take up to the vault's memory limit (256 MiB by default, 1 GiB at most).
+/// Waited for before anything is read, so a burst holds no snapshots or
+/// blocking threads while it queues.
+static DERIVING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// Session changes reach the keyring here, after the session lock is
 /// released: locks from a sign-out (held back by the wiper, which runs
@@ -169,6 +171,10 @@ pub async fn vault_unlock_passphrase(
     vault: VaultRef,
     passphrase: SecretString,
 ) -> Result<(), CommandError> {
+    let keyring: Arc<Keyring> = vaults.keyring.clone();
+    // Ticket first: a lock watcher that stops after this check also locks
+    // everything, which supersedes the ticket.
+    let ticket = keyring.begin(vault);
     if !crate::lock_triggers::ready() {
         return Err(CommandError {
             code: "E_LOCK_WATCH",
@@ -176,8 +182,11 @@ pub async fn vault_unlock_passphrase(
             message: None,
         });
     }
-    let keyring: Arc<Keyring> = vaults.keyring.clone();
-    let ticket = keyring.begin(vault);
+    let _one = DERIVING.acquire().await.map_err(|_| locked())?;
+    // Queued behind another unlock: give up if this one was superseded.
+    if !keyring.is_current(ticket) {
+        return Err(locked());
+    }
     let (generation, bearer) = vaults.session.credential().ok_or_else(locked)?;
     let owner = bearer.fingerprint();
     drop(bearer);
@@ -186,14 +195,7 @@ pub async fn vault_unlock_passphrase(
     // A change mid-derive costs one more derive; give up after a few.
     for _ in 0..3 {
         let (state, pw) = (snap.state.clone(), passphrase.clone());
-        let (waiting, session) = (keyring.clone(), vaults.session.clone());
         let derived = tauri::async_runtime::spawn_blocking(move || {
-            let _one = DERIVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Queued behind another derive: skip the work if this unlock
-            // was superseded or the session moved on meanwhile.
-            if !waiting.is_current(ticket) || session.with_access(generation, || ()).is_none() {
-                return Err(UnlockError::Superseded);
-            }
             keyring::derive_with_passphrase(&state, pw.expose().as_bytes())
         })
         .await

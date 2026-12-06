@@ -405,9 +405,11 @@ impl<R: Remote> Syncer<R> {
                 // is older for them.
                 let skip = self.newer_than(ticket);
                 let write = self.cache.write_lists(owner, vaults, team, &skip).inspect_err(|_| {
-                    // The answer still stands: what it took away goes
-                    // (keys evicted, no unlock) until a write reconciles it.
-                    self.cache.deny_lists(vaults, team);
+                    // The answer still stands: what it took away goes (keys
+                    // evicted, no unlock) until a write settles it, and no
+                    // sync already out may settle it with older rows.
+                    let denied = self.cache.deny_lists(vaults, team);
+                    self.record(self.ticket(), denied);
                 })?;
                 // Only after the commit: a failed write records nothing.
                 self.record(ticket, write.written);
@@ -431,7 +433,10 @@ impl<R: Remote> Syncer<R> {
     fn team_off(&self, generation: u64) -> Result<()> {
         let removed = self
             .under(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
-                let removed = self.cache.drop_team().inspect_err(|_| self.cache.deny_team())?;
+                let removed = self.cache.drop_team().inspect_err(|_| {
+                    let denied = self.cache.deny_team();
+                    self.record(self.ticket(), denied);
+                })?;
                 self.record(self.ticket(), removed.iter().copied());
                 Ok(removed)
             })
@@ -596,7 +601,9 @@ impl<R: Remote> Syncer<R> {
             if self.newer_than(ticket).contains(&r) {
                 return Ok(None);
             }
-            let applied = apply()?;
+            // An answer that couldn't be written may have revoked rows: the
+            // vault reads as gone until a write settles it.
+            let applied = apply().inspect_err(|_| self.cache.deny_vault(r))?;
             if applied {
                 self.record(ticket, [r]);
             }
@@ -986,8 +993,8 @@ mod tests {
         *fake.syncs.lock().unwrap() = vec![Err(not_found())];
         let (s, _) = syncer(&fake);
         s.refresh_lists().await.unwrap();
-        s.cache().fail_deletes("team_vaults");
-        s.cache().fail_deletes("vaults");
+        s.cache().fail_changes("team_vaults");
+        s.cache().fail_changes("vaults");
         // The team list drops vault 4; the private vault answers 404.
         assert!(s.refresh_lists().await.is_err());
         assert!(s.sync(VaultRef::private(1)).await.is_err());

@@ -248,6 +248,9 @@ struct Inner {
     /// The OS store failed to read at launch: signed out, nothing wiped,
     /// read again before the next sign-in.
     store_unreadable: bool,
+    /// Bumped by every recorded 423: a `GET me` that started before the
+    /// latest one can't lift the freeze.
+    freezes: u64,
 }
 
 impl Inner {
@@ -311,6 +314,7 @@ impl Session {
                 generation: 0,
                 bearer: None,
                 store_unreadable: false,
+                freezes: 0,
             }),
             on_change: Mutex::new(None),
             sign_in: Mutex::new(None),
@@ -506,7 +510,17 @@ impl Session {
         match e.code {
             ErrorCode::AccountPendingDeletion => {
                 let until = e.deletion_scheduled_at().map(str::to_string).unwrap_or_default();
-                self.update(Some(generation), |s| s.frozen_until = Some(until));
+                let changed = {
+                    let mut inner = self.lock();
+                    if inner.generation != generation {
+                        return;
+                    }
+                    inner.freezes += 1;
+                    let before = inner.status.clone();
+                    inner.status.frozen_until = Some(until);
+                    (inner.status != before).then(|| inner.publish())
+                };
+                self.emit(changed);
             }
             // About this app version, not the account: applies to any session.
             ErrorCode::UpgradeRequired => {
@@ -518,14 +532,26 @@ impl Session {
 
     pub async fn refresh_me(&self) -> Result<Me> {
         let (generation, bearer) = self.credential().ok_or(ApiError::new(ErrorCode::SignedOut))?;
+        // Read before the request goes out: a 423 answered after this
+        // point may be newer than our answer.
+        let freezes = self.lock().freezes;
         let result = self.api.get_data::<Me>(&bearer, "me", &[]).await;
         match &result {
             Ok(me) => {
-                let me = me.clone();
-                self.update(Some(generation), |s| {
-                    s.me = Some(me);
-                    s.frozen_until = None;
-                });
+                let changed = {
+                    let mut inner = self.lock();
+                    if inner.generation != generation {
+                        return result;
+                    }
+                    let before = inner.status.clone();
+                    inner.status.me = Some(me.clone());
+                    // Only lift a freeze no newer 423 confirmed meanwhile.
+                    if inner.freezes == freezes {
+                        inner.status.frozen_until = None;
+                    }
+                    (inner.status != before).then(|| inner.publish())
+                };
+                self.emit(changed);
             }
             Err(e) => self.on_error(generation, e),
         }
@@ -1104,6 +1130,23 @@ mod tests {
         assert!(s.status().frozen_until.is_none());
         assert_eq!(s.status().state, State::SignedIn);
         assert_eq!(s.with_access(generation, || 1), None, "outdated app: no vault access");
+    }
+
+    #[tokio::test]
+    async fn a_profile_asked_before_a_freeze_does_not_lift_it() {
+        let server = MockServer::start(vec![(200, "", me_json())]).await;
+        let (s, _) = session(&server);
+        s.store.save("t").unwrap();
+        s.boot();
+        let generation = s.generation();
+        // The profile request goes out; a 423 to another request lands
+        // before its answer.
+        let (me, ()) = tokio::join!(s.refresh_me(), async {
+            s.on_error(generation, &ApiError::new(ErrorCode::AccountPendingDeletion));
+        });
+        me.unwrap();
+        assert!(s.status().frozen_until.is_some(), "the freeze stands");
+        assert_eq!(s.with_access(generation, || ()), None);
     }
 
     #[tokio::test]
