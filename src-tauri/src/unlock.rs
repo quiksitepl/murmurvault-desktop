@@ -171,26 +171,28 @@ pub async fn vault_unlock_passphrase(
         })
         .await
         .map_err(|_| UnlockError::Crypto)?;
-        let installed = vaults
-            .session
-            .with_generation(generation, || -> Result<Install, CommandError> {
-                let cache = vaults.syncer.cache();
-                if cache.owner().ok().flatten().as_deref() != Some(owner.as_str()) {
-                    return Err(locked());
-                }
-                cache
-                    .with_snapshot(vault, |fresh| {
-                        let fresh = fresh.ok_or_else(locked)?;
-                        if passphrase_terms(&fresh.state) != passphrase_terms(&snap.state) {
-                            return Ok(Install::Again(Box::new(fresh)));
-                        }
-                        let changes =
-                            keyring.adopt_quiet(ticket, &fresh.state, derived?, &fresh.rows, fresh.revision)?;
-                        Ok(Install::Done(changes))
-                    })
-                    .map_err(|_| locked())?
-            })
-            .unwrap_or_else(|| Err(locked()))?;
+        let installed = keyring::deferring(|| {
+            vaults
+                .session
+                .with_generation(generation, || -> Result<Install, CommandError> {
+                    let cache = vaults.syncer.cache();
+                    if cache.owner().ok().flatten().as_deref() != Some(owner.as_str()) {
+                        return Err(locked());
+                    }
+                    cache
+                        .with_snapshot(vault, |fresh| {
+                            let fresh = fresh.ok_or_else(locked)?;
+                            if passphrase_terms(&fresh.state) != passphrase_terms(&snap.state) {
+                                return Ok(Install::Again(Box::new(fresh)));
+                            }
+                            let changes =
+                                keyring.adopt_quiet(ticket, &fresh.state, derived?, &fresh.rows, fresh.revision)?;
+                            Ok(Install::Done(changes))
+                        })
+                        .map_err(|_| locked())?
+                })
+                .unwrap_or_else(|| Err(locked()))
+        })?;
         match installed {
             Install::Again(fresh) => snap = *fresh,
             Install::Done(changes) => {
@@ -267,13 +269,28 @@ pub struct VaultItems {
 /// locked.
 #[tauri::command]
 pub fn vault_items(vaults: State<'_, Vaults>, vault: VaultRef) -> Result<VaultItems, CommandError> {
-    vaults
-        .keyring
-        .with_index(vault, |idx| VaultItems {
+    decrypted_read(&vaults, |keyring| {
+        keyring.with_index(vault, |idx| VaultItems {
             items: idx.items.iter().map(ItemView::from).collect(),
             skipped: idx.skipped,
         })
-        .ok_or_else(locked)
+    })
+    .flatten()
+    .ok_or_else(locked)
+}
+
+/// Read the keyring's decrypted lists under the signed-in session and the
+/// cache connection: never between a commit and the keyring refresh that
+/// goes with it, never across a sign-out. Keyring events (idle locks) go out
+/// after both are released. `None` when signed out.
+fn decrypted_read<T>(vaults: &Vaults, f: impl FnOnce(&Keyring) -> T) -> Option<T> {
+    let (generation, _) = vaults.session.credential()?;
+    keyring::deferring(|| {
+        vaults
+            .session
+            .with_generation(generation, || vaults.syncer.cache().hold(|| f(&vaults.keyring)).ok())
+            .flatten()
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -287,9 +304,8 @@ pub struct SearchHit {
 /// are skipped.
 #[tauri::command]
 pub fn vault_search(vaults: State<'_, Vaults>, query: String, limit: Option<usize>) -> Vec<SearchHit> {
-    vaults
-        .keyring
-        .search(&query, limit.unwrap_or(50).min(500))
+    decrypted_read(&vaults, |keyring| keyring.search(&query, limit.unwrap_or(50).min(500)))
+        .unwrap_or_default()
         .iter()
         .map(|(vault, item)| SearchHit {
             vault: *vault,

@@ -151,17 +151,17 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         .join("cache");
     let store = Arc::new(open_cache(&dir, &dir.join(format!("vaults@{slot}.sqlite"))));
 
-    let wipe = store.clone();
-    session.add_wiper("cache", move || wipe.wipe());
-
     let keyring = Arc::new(Keyring::new());
     crate::unlock::forward_events(app, &keyring);
-    // Sign-out, 401: every key goes with the account data.
+    // Sign-out, 401: every key goes with the account data. Keys first (the
+    // wipers run in order), so they go at once and lock as `signedOut`.
     let wipe = keyring.clone();
     session.add_wiper("keyring", move || {
         wipe.lock_all(LockReason::SignedOut);
         Ok(())
     });
+    let wipe = store.clone();
+    session.add_wiper("cache", move || wipe.wipe());
 
     let cache = store.cache.clone();
     let syncer = Arc::new(Syncer::new(session.clone(), cache.clone(), ApiRemote(session.clone())));

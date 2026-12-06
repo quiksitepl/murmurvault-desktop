@@ -165,6 +165,8 @@ pub struct ListWrite {
     pub removed: Vec<VaultRef>,
     /// Vaults whose row changed (added, moved, new resource, removed).
     pub written: Vec<VaultRef>,
+    /// Team vaults whose access narrowed: rows dropped, key locked.
+    pub narrowed: Vec<VaultRef>,
 }
 
 impl Cache {
@@ -328,6 +330,14 @@ impl Cache {
         }
         drop(conn);
         keyring.emit(changes);
+    }
+
+    /// Run `f` while holding the connection: no commit, nor the keyring
+    /// refresh that goes with it, is half done meanwhile. For reads of the
+    /// keyring's decrypted lists. Keep `f` short.
+    pub fn hold<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        let _conn = self.lock()?;
+        Ok(f())
     }
 
     /// Run `f` on the vault's snapshot while holding the connection, so no
@@ -615,7 +625,11 @@ impl Cache {
         tx.commit()?;
         self.purge(&conn, true);
         self.publish(conn, Touched::All, &narrowed);
-        Ok(ListWrite { removed, written })
+        Ok(ListWrite {
+            removed,
+            written,
+            narrowed,
+        })
     }
 
     /// Team vaults are off (team list 404): drop every team vault with its

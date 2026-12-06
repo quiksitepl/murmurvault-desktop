@@ -190,6 +190,43 @@ fn idle_locks(refs: Vec<VaultRef>) -> Changes {
         .collect()
 }
 
+thread_local! {
+    /// Events held back on this thread by [`deferring`], with the hook each
+    /// one goes to.
+    static DEFERRED: std::cell::RefCell<Option<Vec<(Hook, KeyringChange)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with every keyring event raised on this thread held back until
+/// `f` has returned, so hooks never run under the locks `f` takes (session,
+/// cache connection). Nested calls defer to the outermost one.
+pub fn deferring<T>(f: impl FnOnce() -> T) -> T {
+    let outermost = DEFERRED.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.is_some() {
+            false
+        } else {
+            *d = Some(Vec::new());
+            true
+        }
+    });
+    if !outermost {
+        return f();
+    }
+    /// Delivers the held events when `f` is done (or unwinds).
+    struct Flush;
+    impl Drop for Flush {
+        fn drop(&mut self) {
+            let held = DEFERRED.with(|d| d.borrow_mut().take()).unwrap_or_default();
+            for (cb, change) in held {
+                cb(change);
+            }
+        }
+    }
+    let _flush = Flush;
+    f()
+}
+
 #[derive(Default)]
 pub struct Keyring {
     inner: Mutex<Inner>,
@@ -233,11 +270,22 @@ impl Keyring {
         out
     }
 
-    /// Announce changes. The hook is cloned out first, so it may call back
+    /// Announce changes: now, or when the enclosing [`deferring`] call on
+    /// this thread ends. The hook is cloned out first, so it may call back
     /// into the keyring.
     pub fn emit(&self, changes: impl IntoIterator<Item = KeyringChange>) {
-        let cb = self.on_change.lock().ok().and_then(|cb| cb.clone());
-        if let Some(cb) = cb {
+        let Some(cb) = self.on_change.lock().ok().and_then(|cb| cb.clone()) else {
+            return;
+        };
+        let changes: Vec<KeyringChange> = changes.into_iter().collect();
+        let now = DEFERRED.with(|d| match d.borrow_mut().as_mut() {
+            Some(held) => {
+                held.extend(changes.iter().map(|c| (cb.clone(), *c)));
+                false
+            }
+            None => true,
+        });
+        if now {
             for change in changes {
                 cb(change);
             }
@@ -788,6 +836,31 @@ pub(crate) mod tests {
         k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
         k.lock(r, LockReason::Manual);
         assert_eq!(*seen.lock().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn deferred_events_go_out_when_the_outer_call_ends() {
+        let k = Keyring::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        k.set_on_change(move |c| seen.lock().unwrap().push(c));
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        deferring(|| {
+            k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
+            deferring(|| k.lock(r, LockReason::Manual));
+            assert!(log.lock().unwrap().is_empty(), "held while the outer call runs");
+        });
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                KeyringChange::Unlocked { vault: r },
+                KeyringChange::Locked {
+                    vault: r,
+                    reason: LockReason::Manual
+                }
+            ]
+        );
     }
 
     #[test]

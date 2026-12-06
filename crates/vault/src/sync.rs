@@ -238,6 +238,13 @@ impl<R: Remote> Syncer<R> {
         }
     }
 
+    /// Run `f` under the session `generation` (see
+    /// [`Session::with_generation`]), with keyring events from the cache
+    /// commits it makes delivered only after the session lock is released.
+    fn under<T>(&self, generation: u64, f: impl FnOnce() -> T) -> Option<T> {
+        crate::keyring::deferring(|| self.session.with_generation(generation, f))
+    }
+
     /// Take a ticket for a request about to go out.
     fn ticket(&self) -> u64 {
         self.tickets.fetch_add(1, Ordering::AcqRel) + 1
@@ -277,8 +284,7 @@ impl<R: Remote> Syncer<R> {
             return Ok(());
         };
         let cleared = self
-            .session
-            .with_generation(generation, || self.cache.bind_owner(&owner))
+            .under(generation, || self.cache.bind_owner(&owner))
             .ok_or(SyncError::SessionChanged)??;
         if cleared {
             self.changed(Change::Lists);
@@ -394,14 +400,17 @@ impl<R: Remote> Syncer<R> {
         team: TeamList<'_>,
     ) -> Result<()> {
         let removed = self
-            .session
-            .with_generation(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
+            .under(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
                 // Vaults with a newer committed change keep it: this list
                 // is older for them.
                 let skip = self.newer_than(ticket);
                 let write = self.cache.write_lists(owner, vaults, team, &skip)?;
                 // Only after the commit: a failed write records nothing.
                 self.record(ticket, write.written);
+                // Narrowed access is a barrier as of now: a sync that
+                // started before this commit (it may carry rows and access
+                // from before the narrowing) never lands for these vaults.
+                self.record(self.ticket(), write.narrowed);
                 Ok(write.removed)
             })
             .ok_or(SyncError::SessionChanged)??;
@@ -414,8 +423,7 @@ impl<R: Remote> Syncer<R> {
     /// ticket at commit, like a 404).
     fn team_off(&self, generation: u64) -> Result<()> {
         let removed = self
-            .session
-            .with_generation(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
+            .under(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
                 let removed = self.cache.drop_team()?;
                 self.record(self.ticket(), removed.iter().copied());
                 Ok(removed)
@@ -461,8 +469,7 @@ impl<R: Remote> Syncer<R> {
     /// list requested after it can bring the vault back.
     fn forget(&self, generation: u64, r: VaultRef) -> Result<()> {
         let removed = self
-            .session
-            .with_generation(generation, || -> std::result::Result<bool, CacheError> {
+            .under(generation, || -> std::result::Result<bool, CacheError> {
                 let removed = self.cache.remove_vault(r)?;
                 self.record(self.ticket(), [r]);
                 Ok(removed)
@@ -498,8 +505,7 @@ impl<R: Remote> Syncer<R> {
     async fn sync_once(&self, generation: u64, r: VaultRef) -> Result<Option<bool>> {
         // Read under the flight's session: never another account's cursor.
         let held = self
-            .session
-            .with_generation(
+            .under(
                 generation,
                 || -> std::result::Result<Option<Option<String>>, CacheError> {
                     if !self.cache.has_vault(r)? {
@@ -577,19 +583,18 @@ impl<R: Remote> Syncer<R> {
         r: VaultRef,
         apply: impl FnOnce() -> std::result::Result<bool, CacheError>,
     ) -> Result<Option<bool>> {
-        self.session
-            .with_generation(generation, || -> std::result::Result<Option<bool>, CacheError> {
-                if self.newer_than(ticket).contains(&r) {
-                    return Ok(None);
-                }
-                let applied = apply()?;
-                if applied {
-                    self.record(ticket, [r]);
-                }
-                Ok(Some(applied))
-            })
-            .ok_or(SyncError::SessionChanged)?
-            .map_err(SyncError::from)
+        self.under(generation, || -> std::result::Result<Option<bool>, CacheError> {
+            if self.newer_than(ticket).contains(&r) {
+                return Ok(None);
+            }
+            let applied = apply()?;
+            if applied {
+                self.record(ticket, [r]);
+            }
+            Ok(Some(applied))
+        })
+        .ok_or(SyncError::SessionChanged)?
+        .map_err(SyncError::from)
     }
 }
 
@@ -904,6 +909,41 @@ mod tests {
         let ids: Vec<u64> = s.cache().secrets(r).unwrap().iter().map(|x| x.id).collect();
         assert_eq!(ids, vec![2]);
         assert_eq!(s.cache().team_vault(4).unwrap().unwrap().scope, "selected");
+    }
+
+    #[tokio::test]
+    async fn narrowing_bars_syncs_already_in_flight_even_for_a_kept_resource() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![])];
+        *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)])];
+        let (s, session) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        let r = VaultRef::team(4);
+        let (generation, bearer) = session.credential().unwrap();
+        let list = s.ticket();
+        // A sync committed after the list request went out (so the list
+        // keeps its resource), then another asked before the narrowing
+        // lands (it may carry the old access and rows).
+        s.record(s.ticket(), [r]);
+        let old_sync = s.ticket();
+        assert!(!s.newer_than(old_sync).contains(&r));
+        let mut narrowed = team_vault(4);
+        narrowed.scope = "selected".into();
+        s.commit_lists(
+            generation,
+            list,
+            &bearer.fingerprint(),
+            Some(&[]),
+            TeamList::Rows(std::slice::from_ref(&narrowed)),
+        )
+        .unwrap();
+        assert_eq!(
+            s.cache().team_vault(4).unwrap().unwrap().scope,
+            "vault",
+            "resource kept"
+        );
+        assert!(s.cache().secrets(r).unwrap().is_empty(), "rows dropped");
+        assert!(s.newer_than(old_sync).contains(&r), "the older sync can't land");
     }
 
     #[tokio::test]
