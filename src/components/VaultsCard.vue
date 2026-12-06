@@ -11,6 +11,8 @@ const unlisteners: Array<() => void> = [];
 // Bumped on every session change: an answer to a request sent before it
 // belongs to the previous account and is dropped.
 let epoch = 0;
+// Session events can arrive out of order: only a newer one counts.
+let sessionRevision = -1;
 
 const act = async (fn: () => Promise<unknown>) => {
   const mine = epoch;
@@ -33,6 +35,8 @@ onMounted(async () => {
   unlisteners.push(await onVaultsChanged(() => void act(async () => {})));
   unlisteners.push(
     await onSessionChanged((status) => {
+      if (status.revision <= sessionRevision) return;
+      sessionRevision = status.revision;
       epoch += 1;
       lists.value = null;
       error.value = null;

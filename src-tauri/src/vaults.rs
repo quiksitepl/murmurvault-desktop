@@ -2,7 +2,7 @@
 //! webview gets list summaries only: names, order, counts, team role and
 //! permissions. Key material and ciphertext stay in Rust.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -25,6 +25,7 @@ const FOCUS_REFRESH_SECS: i64 = 60;
 pub struct Vaults {
     pub syncer: Arc<Syncer<ApiRemote>>,
     session: Arc<Session>,
+    store: Arc<CacheStore>,
     last_focus_refresh: AtomicI64,
 }
 
@@ -68,26 +69,69 @@ fn private_dir(dir: &Path) -> bool {
     }
 }
 
+/// The cache in use, and the file it should have been when it fell back
+/// to memory.
+struct CacheStore {
+    cache: Arc<Cache>,
+    /// Set when the cache runs in memory instead of `path`: an older file
+    /// there may still hold a previous account's rows.
+    fallback_from: Option<PathBuf>,
+}
+
+impl CacheStore {
+    /// Account wipe: the active cache, and when it is the in-memory
+    /// fallback, the file it stands in for too. Fails (so the wipe stays
+    /// pending and is retried) while that file can't be confirmed gone.
+    fn wipe(&self) -> Result<(), ()> {
+        self.cache.clear().map_err(|_| ())?;
+        match &self.fallback_from {
+            Some(path) => remove_cache_files(path),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Delete the cache file and its `-wal` / `-shm` companions. Ok only when
+/// none is left.
+fn remove_cache_files(path: &Path) -> Result<(), ()> {
+    let mut ok = true;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => ok = false,
+        }
+    }
+    ok.then_some(()).ok_or(())
+}
+
 /// The cache file for this server, owner-only. A file that won't open
 /// (corrupt, schema from a broken build, wrong mode) is deleted and
 /// recreated: it only ever holds what the server can send again. If even
 /// that fails, or the directory can't be made private, an in-memory cache
-/// keeps the app usable online.
-fn open_cache(dir: &Path, path: &Path) -> Cache {
+/// keeps the app usable online, and wiping it also has to remove the file.
+fn open_cache(dir: &Path, path: &Path) -> CacheStore {
+    let in_memory = || CacheStore {
+        cache: Arc::new(Cache::open_in_memory().expect("in-memory SQLite")),
+        fallback_from: Some(path.to_path_buf()),
+    };
     if !private_dir(dir) {
-        return Cache::open_in_memory().expect("in-memory SQLite");
+        return in_memory();
     }
+    let persistent = |cache| CacheStore {
+        cache: Arc::new(cache),
+        fallback_from: None,
+    };
     if let Ok(cache) = Cache::open(path) {
-        return cache;
+        return persistent(cache);
     }
-    for suffix in ["", "-wal", "-shm"] {
-        let mut p = path.as_os_str().to_owned();
-        p.push(suffix);
-        let _ = std::fs::remove_file(p);
+    let _ = remove_cache_files(path);
+    match Cache::open(path) {
+        Ok(cache) => persistent(cache),
+        Err(_) => in_memory(),
     }
-    Cache::open(path)
-        .or_else(|_| Cache::open_in_memory())
-        .expect("in-memory SQLite")
 }
 
 /// After [`crate::account::init`], before [`crate::account::boot`]: open
@@ -103,12 +147,16 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         .app_local_data_dir()
         .map_err(|_| CommandError::from(murmurvault_client::ErrorCode::Wipe))?
         .join("cache");
-    let cache = Arc::new(open_cache(&dir, &dir.join(format!("vaults@{slot}.sqlite"))));
+    let store = Arc::new(open_cache(&dir, &dir.join(format!("vaults@{slot}.sqlite"))));
 
-    let wipe = cache.clone();
-    session.add_wiper("cache", move || wipe.clear().map_err(|_| ()));
+    let wipe = store.clone();
+    session.add_wiper("cache", move || wipe.wipe());
 
-    let syncer = Arc::new(Syncer::new(session.clone(), cache, ApiRemote(session.clone())));
+    let syncer = Arc::new(Syncer::new(
+        session.clone(),
+        store.cache.clone(),
+        ApiRemote(session.clone()),
+    ));
     let handle = app.clone();
     syncer.set_on_change(move |change: Change| {
         let _ = handle.emit(VAULTS_EVENT, change);
@@ -116,6 +164,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     app.manage(Vaults {
         syncer,
         session,
+        store,
         last_focus_refresh: AtomicI64::new(0),
     });
     Ok(())
@@ -133,7 +182,7 @@ pub fn after_boot<R: Runtime>(app: &AppHandle<R>) {
     if status.state == murmurvault_client::session::State::SignedIn {
         refresh_in_background(app);
     } else if !status.wipe_pending {
-        let _ = vaults.syncer.cache().clear();
+        let _ = vaults.store.wipe();
     }
 }
 
@@ -318,6 +367,28 @@ pub async fn vault_sync(vaults: State<'_, Vaults>, vault: VaultRef) -> Result<Sy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fallback_wipe_removes_the_file_it_stands_in_for() {
+        let dir = std::env::temp_dir().join(format!("mv-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vaults@x.sqlite");
+        for suffix in ["", "-wal"] {
+            std::fs::write(format!("{}{suffix}", path.display()), b"old account").unwrap();
+        }
+        let store = CacheStore {
+            cache: Arc::new(Cache::open_in_memory().unwrap()),
+            fallback_from: Some(path.clone()),
+        };
+        assert!(store.wipe().is_ok());
+        assert!(!path.exists());
+        assert!(!dir.join("vaults@x.sqlite-wal").exists());
+        // A file that can't be removed (here: a directory in its place)
+        // keeps the wipe failing.
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(store.wipe().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn summaries_carry_no_key_material() {

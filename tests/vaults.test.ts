@@ -105,5 +105,10 @@ describe("VaultsCard", () => {
     await flushPromises();
     expect(w.text()).toContain("Other");
     expect(w.text()).not.toContain("Personal");
+
+    // A late event from before the sign-in changes nothing.
+    listeners.get("session-changed")?.({ payload: { state: "signedOut", revision: 3 } });
+    await flushPromises();
+    expect(w.text()).toContain("Other");
   });
 });

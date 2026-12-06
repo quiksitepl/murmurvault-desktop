@@ -75,6 +75,15 @@ fn well_formed(s: &ApiSecret) -> bool {
     )
 }
 
+/// What a list write did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ListWrite {
+    /// Vaults dropped with their rows.
+    pub removed: Vec<VaultRef>,
+    /// Vaults whose row changed (added, moved, new resource, removed).
+    pub written: Vec<VaultRef>,
+}
+
 impl Cache {
     /// Open (or create) the cache file. On Unix the file is created
     /// owner-only before SQLite touches it (SQLite gives `-wal` / `-shm`
@@ -236,40 +245,40 @@ impl Cache {
             .is_some())
     }
 
-    /// Replace one kind's list. Vaults gone from the server lose their
-    /// cached secrets too; their refs are returned so callers can drop
-    /// per-vault device state (unlock, quick-unlock wraps). Vaults in
-    /// `skip` hold a newer answer than this list and are left exactly as
-    /// they are: not updated, added or removed.
+    /// Replace one kind's list inside `tx`. Vaults gone from the server
+    /// lose their cached secrets too. Vaults in `skip` hold a newer answer
+    /// than this list and are left exactly as they are: not updated, added
+    /// or removed. Returns the removed refs and every ref whose row this
+    /// wrote with a different value (added, moved, resource changed).
     fn replace<T: Serialize>(
-        &self,
+        tx: &rusqlite::Transaction<'_>,
         kind: VaultKind,
         items: &[(u64, i64, T)],
         skip: &HashSet<VaultRef>,
-    ) -> Result<Vec<VaultRef>> {
-        let skipped = |id: &u64| skip.contains(&VaultRef { kind, id: *id });
+    ) -> Result<(Vec<VaultRef>, Vec<VaultRef>)> {
         let (vaults, secrets) = tables(kind);
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let skipped = |id: &u64| skip.contains(&VaultRef { kind, id: *id });
         let keep: HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
-        let existing: Vec<u64> = {
-            let mut stmt = tx.prepare(&format!("SELECT id FROM {vaults}"))?;
-            let ids = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-            ids.collect::<std::result::Result<Vec<_>, _>>()?
-                .into_iter()
-                .map(|i| i as u64)
-                .collect()
+        let existing: std::collections::HashMap<u64, (i64, String)> = {
+            let mut stmt = tx.prepare(&format!("SELECT id, position, resource FROM {vaults}"))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, (r.get(1)?, r.get(2)?))))?;
+            rows.collect::<std::result::Result<_, _>>()?
         };
         let removed: Vec<u64> = existing
-            .into_iter()
+            .keys()
+            .copied()
             .filter(|id| !keep.contains(id) && !skipped(id))
             .collect();
         for id in &removed {
             tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [*id as i64])?;
             tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [*id as i64])?;
         }
+        let mut written = Vec::new();
         for (id, position, resource) in items.iter().filter(|(id, _, _)| !skipped(id)) {
             let json = serde_json::to_string(resource).map_err(|_| CacheError::Corrupt)?;
+            if existing.get(id).is_some_and(|(p, r)| p == position && *r == json) {
+                continue;
+            }
             tx.execute(
                 &format!(
                     "INSERT INTO {vaults} (id, position, resource) VALUES (?1, ?2, ?3)
@@ -277,21 +286,58 @@ impl Cache {
                 ),
                 params![*id as i64, position, json],
             )?;
+            written.push(VaultRef { kind, id: *id });
         }
+        let removed: Vec<VaultRef> = removed.into_iter().map(|id| VaultRef { kind, id }).collect();
+        written.extend(removed.iter().copied());
+        Ok((removed, written))
+    }
+
+    /// Write both lists and the team flag in one transaction: either the
+    /// whole answer lands or nothing does. `team` is None when the server
+    /// has team vaults off (every team vault goes).
+    pub fn write_lists(
+        &self,
+        private: &[ApiVault],
+        team: Option<&[ApiTeamVault]>,
+        skip: &HashSet<VaultRef>,
+    ) -> Result<ListWrite> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let items: Vec<_> = private.iter().map(|v| (v.id, v.position, v)).collect();
+        let (mut removed, mut written) = Self::replace(&tx, VaultKind::Private, &items, skip)?;
+        let items: Vec<_> = team.unwrap_or_default().iter().map(|v| (v.id, v.position, v)).collect();
+        let (team_removed, team_written) = Self::replace(&tx, VaultKind::Team, &items, skip)?;
+        removed.extend(team_removed);
+        written.extend(team_written);
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('team_available', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [if team.is_some() { "1" } else { "0" }],
+        )?;
         tx.commit()?;
-        Ok(removed.into_iter().map(|id| VaultRef { kind, id }).collect())
+        Ok(ListWrite { removed, written })
     }
 
+    /// One kind's list on its own (tests).
+    #[cfg(test)]
     pub fn write_vaults(&self, list: &[ApiVault], skip: &HashSet<VaultRef>) -> Result<Vec<VaultRef>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
-        self.replace(VaultKind::Private, &items, skip)
+        let (removed, _) = Self::replace(&tx, VaultKind::Private, &items, skip)?;
+        tx.commit()?;
+        Ok(removed)
     }
 
-    /// Memberships gone from the server (revoked, left, vault deleted, or
-    /// team vaults switched off) lose their cached entries.
+    #[cfg(test)]
     pub fn write_team_vaults(&self, list: &[ApiTeamVault], skip: &HashSet<VaultRef>) -> Result<Vec<VaultRef>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
-        self.replace(VaultKind::Team, &items, skip)
+        let (removed, _) = Self::replace(&tx, VaultKind::Team, &items, skip)?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Drop one vault and its rows (404 on sync). True if it was held.
@@ -327,18 +373,9 @@ impl Cache {
     /// `live_ids`, store the cursor exactly as returned. One transaction, so
     /// the cache never holds half a sync. Returns false (and writes
     /// nothing) for a vault the list no longer holds: only the list adds
-    /// vaults, so a late sync can't bring a removed vault back. With
-    /// `fresh` false a newer answer already wrote the vault's resource
-    /// (list order, membership, keys), which is kept; rows and the cursor
-    /// still land.
-    fn apply<T: Serialize>(
-        &self,
-        r: VaultRef,
-        position: i64,
-        sync: &VaultSync<T>,
-        now: i64,
-        fresh: bool,
-    ) -> Result<bool> {
+    /// vaults, so a late sync can't bring a removed vault back. The
+    /// resource (membership, keys) and the rows it opens land together.
+    fn apply<T: Serialize>(&self, r: VaultRef, position: i64, sync: &VaultSync<T>, now: i64) -> Result<bool> {
         let (resource, rows, live_ids, cursor) = (&sync.vault, &sync.secrets, &sync.live_ids, sync.cursor.as_deref());
         let (vaults, secrets) = tables(r.kind);
         let mut conn = self.lock()?;
@@ -352,13 +389,11 @@ impl Cache {
         if !present {
             return Ok(false);
         }
-        if fresh {
-            let json = serde_json::to_string(resource).map_err(|_| CacheError::Corrupt)?;
-            tx.execute(
-                &format!("UPDATE {vaults} SET position = ?2, resource = ?3 WHERE id = ?1"),
-                params![r.id as i64, position, json],
-            )?;
-        }
+        let json = serde_json::to_string(resource).map_err(|_| CacheError::Corrupt)?;
+        tx.execute(
+            &format!("UPDATE {vaults} SET position = ?2, resource = ?3 WHERE id = ?1"),
+            params![r.id as i64, position, json],
+        )?;
         for s in rows.iter().filter(|s| well_formed(s)) {
             let row = serde_json::to_string(s).map_err(|_| CacheError::Corrupt)?;
             tx.execute(
@@ -392,15 +427,15 @@ impl Cache {
         Ok(true)
     }
 
-    pub fn apply_sync(&self, sync: &VaultSync<ApiVault>, now: i64, fresh: bool) -> Result<bool> {
-        self.apply(VaultRef::private(sync.vault.id), sync.vault.position, sync, now, fresh)
+    pub fn apply_sync(&self, sync: &VaultSync<ApiVault>, now: i64) -> Result<bool> {
+        self.apply(VaultRef::private(sync.vault.id), sync.vault.position, sync, now)
     }
 
     /// A team sync also refreshes the membership (key version, sealed vault
     /// key, permissions), so entries and the keys that open them land
     /// together.
-    pub fn apply_team_sync(&self, sync: &VaultSync<ApiTeamVault>, now: i64, fresh: bool) -> Result<bool> {
-        self.apply(VaultRef::team(sync.vault.id), sync.vault.position, sync, now, fresh)
+    pub fn apply_team_sync(&self, sync: &VaultSync<ApiTeamVault>, now: i64) -> Result<bool> {
+        self.apply(VaultRef::team(sync.vault.id), sync.vault.position, sync, now)
     }
 
     /// Newest first with an id tiebreak, like the web list.
@@ -565,8 +600,7 @@ pub(crate) mod tests {
         assert!(c
             .apply_sync(
                 &sync(vault(2, 1), vec![soft(10, "2026-01-01")], vec![10], Some("c1")),
-                5,
-                true
+                5
             )
             .unwrap());
         let removed = c.write_vaults(&[vault(1, 0)], &HashSet::new()).unwrap();
@@ -591,7 +625,6 @@ pub(crate) mod tests {
                 Some("c1"),
             ),
             10,
-            true,
         )
         .unwrap();
         assert_eq!(
@@ -607,7 +640,6 @@ pub(crate) mod tests {
                 Some("c2"),
             ),
             20,
-            true,
         )
         .unwrap();
         assert_eq!(
@@ -629,7 +661,7 @@ pub(crate) mod tests {
     fn late_sync_for_a_removed_vault_writes_nothing() {
         let c = Cache::open_in_memory().unwrap();
         assert!(!c
-            .apply_sync(&sync(vault(9, 0), vec![soft(1, "x")], vec![1], None), 1, true)
+            .apply_sync(&sync(vault(9, 0), vec![soft(1, "x")], vec![1], None), 1)
             .unwrap());
         assert!(c.vaults().unwrap().is_empty());
         assert!(c.secrets(VaultRef::private(9)).unwrap().is_empty());
@@ -641,38 +673,42 @@ pub(crate) mod tests {
         c.write_vaults(&[vault(1, 0)], &HashSet::new()).unwrap();
         let mut bad = soft(1, "x");
         bad.tier = "top".into();
-        c.apply_sync(&sync(vault(1, 0), vec![bad, soft(2, "y")], vec![1, 2], None), 1, true)
+        c.apply_sync(&sync(vault(1, 0), vec![bad, soft(2, "y")], vec![1, 2], None), 1)
             .unwrap();
         assert_eq!(c.secrets(VaultRef::private(1)).unwrap().len(), 1);
     }
 
     #[test]
-    fn older_answers_leave_newer_vaults_alone() {
+    fn list_writes_are_whole_and_report_changes() {
         let c = Cache::open_in_memory().unwrap();
-        c.write_vaults(&[vault(1, 0), vault(2, 1)], &HashSet::new()).unwrap();
+        let none = HashSet::new();
+        let w = c
+            .write_lists(&[vault(1, 0), vault(2, 1)], Some(&[team_vault(4)]), &none)
+            .unwrap();
+        assert!(w.removed.is_empty());
+        assert_eq!(w.written.len(), 3);
+        assert_eq!(c.team_available().unwrap(), Some(true));
+        // Same answer again: nothing written.
+        let w = c
+            .write_lists(&[vault(1, 0), vault(2, 1)], Some(&[team_vault(4)]), &none)
+            .unwrap();
+        assert_eq!(w, ListWrite::default());
+        // Vault 1 renamed, vault 2 gone (but skipped: a newer change holds
+        // it), team vaults off.
         let mut renamed = vault(1, 0);
-        renamed.display_name = "Newer".into();
-        c.apply_sync(&sync(renamed, vec![], vec![], None), 1, true).unwrap();
-        // An older list without vault 1 and an older name for 2: vault 1
-        // (newer answer) stays as it is, vault 2 is updated.
-        let skip = HashSet::from([VaultRef::private(1)]);
-        let mut v2 = vault(2, 1);
-        v2.display_name = "Two".into();
-        assert!(c.write_vaults(&[v2], &skip).unwrap().is_empty());
-        let names: Vec<_> = c.vaults().unwrap().into_iter().map(|v| v.display_name).collect();
-        assert_eq!(names, vec!["Newer", "Two"]);
-        // A stale sync keeps the resource but lands rows and the cursor.
-        let mut stale = vault(1, 0);
-        stale.display_name = "Older".into();
-        assert!(c
-            .apply_sync(&sync(stale, vec![soft(7, "x")], vec![7], Some("c9")), 2, false)
-            .unwrap());
-        assert_eq!(c.vault(1).unwrap().unwrap().display_name, "Newer");
-        assert_eq!(c.secrets(VaultRef::private(1)).unwrap().len(), 1);
+        renamed.display_name = "Renamed".into();
+        let skip = HashSet::from([VaultRef::private(2)]);
+        let w = c.write_lists(&[renamed], None, &skip).unwrap();
+        assert_eq!(w.removed, vec![VaultRef::team(4)]);
+        assert_eq!(w.written, vec![VaultRef::private(1), VaultRef::team(4)]);
+        assert_eq!(c.vaults().unwrap().len(), 2);
+        assert_eq!(c.team_available().unwrap(), Some(false));
         // A removed vault goes with its rows; removing it again is a no-op.
-        assert!(c.remove_vault(VaultRef::private(1)).unwrap());
-        assert!(c.secrets(VaultRef::private(1)).unwrap().is_empty());
-        assert!(!c.remove_vault(VaultRef::private(1)).unwrap());
+        c.apply_sync(&sync(vault(2, 1), vec![soft(7, "x")], vec![7], None), 1)
+            .unwrap();
+        assert!(c.remove_vault(VaultRef::private(2)).unwrap());
+        assert!(c.secrets(VaultRef::private(2)).unwrap().is_empty());
+        assert!(!c.remove_vault(VaultRef::private(2)).unwrap());
     }
 
     #[test]
