@@ -650,6 +650,14 @@ fn kdf_params(state: &VaultState) -> KdfParams {
 /// off the UI thread). The passphrase is the UTF-8 the person typed, with
 /// no normalisation (web rule).
 pub fn derive_with_passphrase(state: &VaultState, passphrase: &[u8]) -> Result<LockedKey, UnlockError> {
+    let derived = derive_with_passphrase_in(state, passphrase);
+    // The KEK, the unwrapped key and their moves stayed in the frames below.
+    crate::locked::wipe_stack();
+    derived
+}
+
+#[inline(never)]
+fn derive_with_passphrase_in(state: &VaultState, passphrase: &[u8]) -> Result<LockedKey, UnlockError> {
     usable(state)?;
     let derived = private::unlock_with_passphrase(
         passphrase,
@@ -680,6 +688,14 @@ pub fn passkey_request(state: &VaultState) -> Result<(String, Vec<String>), Unlo
 
 /// PRF output from the passkey `credential_id` answered with → key.
 pub fn derive_with_prf(state: &VaultState, credential_id: &str, prf_output: &[u8]) -> Result<LockedKey, UnlockError> {
+    let derived = derive_with_prf_in(state, credential_id, prf_output);
+    // As in `derive_with_passphrase`.
+    crate::locked::wipe_stack();
+    derived
+}
+
+#[inline(never)]
+fn derive_with_prf_in(state: &VaultState, credential_id: &str, prf_output: &[u8]) -> Result<LockedKey, UnlockError> {
     usable(state)?;
     let wrapper = state
         .wrappers

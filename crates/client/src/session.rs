@@ -1305,9 +1305,21 @@ mod tests {
         let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let held = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let h = held.clone();
+        // Signalled once the revoke request has fully arrived.
+        let (arrived, mut revoke_in) = tokio::sync::mpsc::unbounded_channel::<()>();
         tokio::spawn(async move {
-            while let Ok((sock, _)) = listener.accept().await {
+            use tokio::io::AsyncReadExt;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
                 h.lock().await.push(sock);
+                let _ = arrived.send(());
             }
         });
         let server = MockServer {
@@ -1326,9 +1338,12 @@ mod tests {
         let s = Arc::new(s);
         let s2 = s.clone();
         let run = tokio::spawn(async move { s2.sign_out().await });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        // The request is still out (as if the app quit now), yet nothing of
-        // the account is left on the device.
+        tokio::time::timeout(Duration::from_secs(10), revoke_in.recv())
+            .await
+            .expect("the revoke request arrives")
+            .expect("the server runs");
+        // The request is still out, held unanswered (as if the app quit
+        // now), yet nothing of the account is left on the device.
         assert!(!run.is_finished());
         assert_eq!(held.lock().await.len(), 1);
         let st = s.status();
