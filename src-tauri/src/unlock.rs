@@ -67,6 +67,10 @@ pub fn on_session_change<R: Runtime>(app: &AppHandle<R>, status: &Status) {
 pub fn forward_events<R: Runtime>(app: &AppHandle<R>, keyring: &Keyring) {
     let handle = app.clone();
     keyring.set_on_change(move |change: KeyringChange| {
+        // A value copied from a vault doesn't outlive its unlock.
+        if let KeyringChange::Locked { vault, .. } = change {
+            crate::clipboard::clear_from(vault);
+        }
         let _ = handle.emit(KEYRING_EVENT, change);
     });
 }

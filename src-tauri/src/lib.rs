@@ -287,7 +287,12 @@ pub fn run() {
         .run(|app, event| {
             match event {
                 // Quit locks every vault before the process goes (plan Q17).
-                tauri::RunEvent::Exit => unlock::lock_all(app, murmurvault_vault::LockReason::Quit),
+                tauri::RunEvent::Exit => {
+                    unlock::lock_all(app, murmurvault_vault::LockReason::Quit);
+                    // Don't leave a copied secret behind for its timer, which
+                    // dies with the process.
+                    clipboard::clear_pending();
+                }
                 // Dock icon clicked while the window is hidden to the tray.
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => shell::show_main(app),

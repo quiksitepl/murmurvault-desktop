@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from "vue";
+import { onBeforeUnmount, ref } from "vue";
 import { type Entry, vaultEntry, vaultEntryCopy, vaultEntryReveal } from "../lib/entries";
 import { errorMessage } from "../lib/errors";
 import { t } from "../lib/i18n";
 import { typeOf } from "../lib/secretTypes";
-import { type Item, sameVault } from "../lib/unlock";
+import type { Item } from "../lib/unlock";
 import type { VaultRef } from "../lib/vaults";
 import Button from "../ui/Button.vue";
 import Icon from "../ui/Icon.vue";
@@ -17,6 +17,12 @@ const revealed = ref<Record<string, string>>({});
 const notice = ref<string | null>(null);
 const error = ref<string | null>(null);
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * This view shows one entry at one revision (the parent re-creates it when
+ * either changes): answers arriving after it went are dropped.
+ */
+let alive = true;
+const changed = (e: unknown) => typeof e === "object" && e !== null && (e as { code?: string }).code === "E_CHANGED";
 
 /** The web's field labels (secretTypes.ts). */
 const label = (key: string) => {
@@ -43,19 +49,15 @@ const label = (key: string) => {
 const multiline = (key: string) => ["value", "notes", "codes", "body"].includes(key);
 
 const load = async () => {
-  const ask = { vault: props.vault, id: props.item.id };
-  entry.value = null;
-  revealed.value = {};
-  error.value = null;
-  notice.value = null;
   try {
-    const answer = await vaultEntry(ask.vault, ask.id);
-    if (ask.id === props.item.id && sameVault(ask.vault, props.vault)) entry.value = answer;
+    const answer = await vaultEntry(props.vault, props.item.id, props.item.updatedAt);
+    if (alive) entry.value = answer;
   } catch (e) {
-    error.value = errorMessage(e);
+    // A newer revision is on its way: the list refresh replaces this view.
+    if (alive && !changed(e)) error.value = errorMessage(e);
   }
 };
-watch(() => [props.vault.kind, props.vault.id, props.item.id], load, { immediate: true });
+void load();
 
 const toggle = async (key: string) => {
   error.value = null;
@@ -64,13 +66,11 @@ const toggle = async (key: string) => {
     revealed.value = rest;
     return;
   }
-  const ask = { vault: props.vault, id: props.item.id };
   try {
-    const value = await vaultEntryReveal(ask.vault, ask.id, key);
-    if (ask.id === props.item.id && sameVault(ask.vault, props.vault))
-      revealed.value = { ...revealed.value, [key]: value };
+    const value = await vaultEntryReveal(props.vault, props.item.id, props.item.updatedAt, key);
+    if (alive) revealed.value = { ...revealed.value, [key]: value };
   } catch (e) {
-    error.value = errorMessage(e);
+    if (alive && !changed(e)) error.value = errorMessage(e);
   }
 };
 
@@ -78,17 +78,20 @@ const copy = async (key: string) => {
   error.value = null;
   clearTimeout(noticeTimer);
   try {
-    const { clearAfterSecs } = await vaultEntryCopy(props.vault, props.item.id, key);
+    const { clearAfterSecs } = await vaultEntryCopy(props.vault, props.item.id, props.item.updatedAt, key);
+    if (!alive) return;
     notice.value =
       clearAfterSecs > 0 ? t("Copied. The clipboard clears in :count s.", { count: clearAfterSecs }) : t("Copied.");
     noticeTimer = setTimeout(() => (notice.value = null), 4000);
   } catch (e) {
+    if (!alive) return;
     notice.value = null;
-    error.value = errorMessage(e);
+    error.value = changed(e) ? t("This entry changed. Try again.") : errorMessage(e);
   }
 };
 
 onBeforeUnmount(() => {
+  alive = false;
   clearTimeout(noticeTimer);
   revealed.value = {};
 });
@@ -102,7 +105,10 @@ onBeforeUnmount(() => {
       <span v-if="item.tier === 'top'" class="rounded bg-info-surface px-1.5 text-xs text-info">top</span>
     </div>
 
-    <dl class="mt-6 space-y-4" data-test="fields">
+    <!-- Values aren't selectable and native copy is refused here: a copy
+         goes through Rust (sensitive markers, auto-clear), never the
+         webview's plain clipboard write. -->
+    <dl class="mt-6 space-y-4" data-test="fields" @copy.prevent @cut.prevent>
       <div v-for="f in entry?.fields ?? []" :key="f.key" :data-test="`field-${f.key}`">
         <dt class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ label(f.key) }}</dt>
         <dd class="mt-1 flex items-start gap-2">
@@ -115,7 +121,7 @@ onBeforeUnmount(() => {
           >
           <span
             v-else
-            class="min-w-0 flex-1 break-words selectable"
+            class="min-w-0 flex-1 break-words"
             :class="[f.secret ? 'font-mono' : '', multiline(f.key) ? 'whitespace-pre-wrap' : '']"
             data-test="value"
             >{{ f.secret ? revealed[f.key] : f.value }}</span

@@ -128,10 +128,11 @@ mod probe {
     #[tauri::command]
     pub fn copy_sensitive<R: Runtime>(app: AppHandle<R>, text: String, clear_after_secs: u64) -> Value {
         let window = app.get_webview_window("main");
-        result(crate::clipboard::copy_sensitive(
+        result(crate::clipboard::copy_from(
             window.as_ref(),
             SecretString::new(text),
             clear_after_secs,
+            None,
         ))
     }
 

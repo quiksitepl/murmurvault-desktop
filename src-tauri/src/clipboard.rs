@@ -9,11 +9,13 @@
 //! * Windows: `ExcludeClipboardContentFromMonitorProcessing`,
 //!   `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`,
 //!   then the text.
+//!
+//! The latest sensitive write is tracked: its timer clears it, and so does
+//! a lock of the vault it came from (any lock, sign-out, quit), each time
+//! only if the clipboard still holds that write.
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::time::Duration;
-
     use murmurvault_core::record::SecretString;
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
@@ -66,34 +68,26 @@ mod imp {
         Ok(ours)
     }
 
-    pub fn copy_sensitive<R: Runtime>(
-        _window: Option<&WebviewWindow<R>>,
-        text: SecretString,
-        clear_after_secs: u64,
-    ) -> Result<Value, String> {
+    /// Our write: the pasteboard change count it carries.
+    pub type Mark = isize;
+
+    pub fn write<R: Runtime>(_window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
         let change_count = pasteboard_write(text.expose())?;
         drop(text);
-        if clear_after_secs > 0 {
-            let spawned = std::thread::Builder::new()
-                .name("clipboard-clear".into())
-                .spawn(move || {
-                    std::thread::sleep(Duration::from_secs(clear_after_secs));
-                    // Clear only if nobody wrote since our own write (plan Q16).
-                    clear_if_still_ours(&NSPasteboard::generalPasteboard(), change_count);
-                });
-            if spawned.is_err() {
-                // No timer: do not leave the secret behind.
-                clear_if_still_ours(&NSPasteboard::generalPasteboard(), change_count);
-                return Err("E_SPAWN".into());
-            }
-        }
-        Ok(json!({
-            "markers": [CONCEALED, TRANSIENT],
-            "current_host_only": true,
-            "change_count": change_count,
-            "clear_after_secs": clear_after_secs,
-            "clear_is_best_effort": true,
-        }))
+        Ok((
+            change_count,
+            json!({
+                "markers": [CONCEALED, TRANSIENT],
+                "current_host_only": true,
+                "change_count": change_count,
+                "clear_is_best_effort": true,
+            }),
+        ))
+    }
+
+    /// Clear if nobody wrote since our own write (plan Q16).
+    pub fn clear(mark: &Mark) {
+        clear_if_still_ours(&NSPasteboard::generalPasteboard(), *mark);
     }
 }
 
@@ -159,25 +153,39 @@ mod imp {
     ///
     /// `owner`: our window, when the copy had one. Checked together with the
     /// sequence number, so a copy by another app is never wiped.
-    fn clear_if_unchanged(sequence: u32, owner: Option<isize>) -> bool {
+    ///
+    /// `None` when the clipboard couldn't be opened (another app holds it
+    /// open): the caller retries.
+    fn clear_if_unchanged(sequence: u32, owner: Option<isize>) -> Option<bool> {
         // SAFETY: plain clipboard calls; closed on every path that opened it.
         unsafe {
             if OpenClipboard(None).is_err() {
-                return false;
+                return None;
             }
             let still_ours = GetClipboardSequenceNumber() == sequence
                 && owner.is_none_or(|o| GetClipboardOwner().is_ok_and(|h| h.0 as isize == o));
             let cleared = still_ours && EmptyClipboard().is_ok();
             let _ = CloseClipboard();
-            cleared
+            Some(cleared)
         }
     }
 
-    pub fn copy_sensitive<R: Runtime>(
-        window: Option<&WebviewWindow<R>>,
-        text: SecretString,
-        clear_after_secs: u64,
-    ) -> Result<Value, String> {
+    /// Our write: the sequence number after it, and our window if any.
+    pub type Mark = (u32, Option<isize>);
+
+    /// Clear if nobody copied anything since (plan Q16). Another app may hold
+    /// the clipboard open for a moment: retry for about two seconds, checking
+    /// ownership afresh on each attempt.
+    pub fn clear(mark: &Mark) {
+        for _ in 0..20 {
+            if clear_if_unchanged(mark.0, mark.1).is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
         let hwnd = window.map(hwnd_of).transpose()?;
         let mut wide: Vec<u16> = text.expose().encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: plain Win32 clipboard sequence, closed on every path below.
@@ -214,24 +222,13 @@ mod imp {
         // SAFETY: plain query.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         let owner = hwnd.map(|h| h.0 as isize);
-        if clear_after_secs > 0 {
-            let spawned = std::thread::Builder::new()
-                .name("clipboard-clear".into())
-                .spawn(move || {
-                    std::thread::sleep(Duration::from_secs(clear_after_secs));
-                    // Only clear if nobody copied anything since (plan Q16).
-                    clear_if_unchanged(sequence, owner);
-                });
-            if spawned.is_err() {
-                clear_if_unchanged(sequence, owner);
-                return Err("E_SPAWN".into());
-            }
-        }
-        Ok(json!({
-            "formats": ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0", "CF_UNICODETEXT"],
-            "sequence": sequence,
-            "clear_after_secs": clear_after_secs,
-        }))
+        Ok((
+            (sequence, owner),
+            json!({
+                "formats": ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0", "CF_UNICODETEXT"],
+                "sequence": sequence,
+            }),
+        ))
     }
 }
 
@@ -241,9 +238,95 @@ mod imp {
     use serde_json::Value;
     use tauri::{Runtime, WebviewWindow};
 
-    pub fn copy_sensitive<R: Runtime>(_: Option<&WebviewWindow<R>>, _: SecretString, _: u64) -> Result<Value, String> {
+    pub type Mark = ();
+
+    pub fn write<R: Runtime>(_: Option<&WebviewWindow<R>>, _: SecretString) -> Result<(Mark, Value), String> {
         Err("E_UNSUPPORTED".into())
+    }
+
+    pub fn clear(_: &Mark) {}
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use murmurvault_client::types::VaultRef;
+use murmurvault_core::record::SecretString;
+use serde_json::Value;
+use tauri::{Runtime, WebviewWindow};
+
+/// The latest sensitive write still due to be cleared.
+struct Pending {
+    id: u64,
+    /// The vault the value came from (`None`: not from a vault, e.g. probes).
+    vault: Option<VaultRef>,
+    mark: imp::Mark,
+}
+
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
+    PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Write `text` as sensitive and clear it after `clear_after_secs` (0: no
+/// timer) if the clipboard still holds it. A value of `vault` is also
+/// cleared when that vault locks. Replaces any earlier pending write: that
+/// one is no longer on the clipboard.
+pub fn copy_from<R: Runtime>(
+    window: Option<&WebviewWindow<R>>,
+    text: SecretString,
+    clear_after_secs: u64,
+    vault: Option<VaultRef>,
+) -> Result<Value, String> {
+    let (mark, mut info) = imp::write(window, text)?;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if clear_after_secs == 0 {
+        *pending() = None;
+    } else {
+        *pending() = Some(Pending { id, vault, mark });
+        let spawned = std::thread::Builder::new()
+            .name("clipboard-clear".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(clear_after_secs));
+                expire(|p| p.id == id);
+            });
+        if spawned.is_err() {
+            // No timer: do not leave the secret behind.
+            expire(|p| p.id == id);
+            return Err("E_SPAWN".into());
+        }
+    }
+    if let Value::Object(map) = &mut info {
+        map.insert("clear_after_secs".into(), clear_after_secs.into());
+    }
+    Ok(info)
+}
+
+/// Clear the pending write if `which` selects it (and the clipboard still
+/// holds it).
+fn expire(which: impl FnOnce(&Pending) -> bool) {
+    let taken = {
+        let mut slot = pending();
+        if slot.as_ref().is_some_and(which) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(p) = taken {
+        imp::clear(&p.mark);
     }
 }
 
-pub use imp::copy_sensitive;
+/// A vault locked: clear a value copied from it.
+pub fn clear_from(vault: VaultRef) {
+    expire(|p| p.vault == Some(vault));
+}
+
+/// Orderly exit: clear whatever sensitive write is still pending.
+pub fn clear_pending() {
+    expire(|_| true);
+}

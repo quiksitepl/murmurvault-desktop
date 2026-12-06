@@ -17,6 +17,7 @@ const login: Entry = {
   tier: "soft",
   type: "login",
   name: "GitHub",
+  updatedAt: null,
   fields: [
     { key: "username", secret: false, empty: false, value: "ada" },
     { key: "password", secret: true, empty: false, value: null },
@@ -55,7 +56,7 @@ describe("EntryDetail", () => {
     backend();
     const w = mountDetail();
     await flushPromises();
-    expect(calls("vault_entry")).toEqual([{ vault, id: 7 }]);
+    expect(calls("vault_entry")).toEqual([{ vault, id: 7, revision: null }]);
     expect(w.get("[data-test=field-username] [data-test=value]").text()).toBe("ada");
     expect(w.find("[data-test=field-password] [data-test=masked]").exists()).toBe(true);
     expect(w.text()).not.toContain("hunter2");
@@ -64,7 +65,7 @@ describe("EntryDetail", () => {
 
     await w.get("[data-test=reveal-password]").trigger("click");
     await flushPromises();
-    expect(calls("vault_entry_reveal")).toEqual([{ vault, id: 7, field: "password" }]);
+    expect(calls("vault_entry_reveal")).toEqual([{ vault, id: 7, revision: null, field: "password" }]);
     expect(w.get("[data-test=field-password] [data-test=value]").text()).toBe("hunter2");
 
     await w.get("[data-test=reveal-password]").trigger("click");
@@ -77,7 +78,7 @@ describe("EntryDetail", () => {
     await flushPromises();
     await w.get("[data-test=copy-password]").trigger("click");
     await flushPromises();
-    expect(calls("vault_entry_copy")).toEqual([{ vault, id: 7, field: "password" }]);
+    expect(calls("vault_entry_copy")).toEqual([{ vault, id: 7, revision: null, field: "password" }]);
     expect(calls("vault_entry_reveal")).toEqual([]);
     expect(w.get("[data-test=notice]").text()).toBe("Copied. The clipboard clears in 30 s.");
   });
@@ -102,15 +103,29 @@ describe("EntryDetail", () => {
     expect(w.find("[data-test=fields] [data-test^=field-]").exists()).toBe(false);
   });
 
-  it("drops a revealed value when the entry changes", async () => {
+  it("asks for the revision on screen and never copies another one", async () => {
+    backend();
+    const shown = { ...item, updatedAt: "2026-01-02T00:00:00Z" };
+    const w = mountDetail(shown);
+    await flushPromises();
+    expect(calls("vault_entry")).toEqual([{ vault, id: 7, revision: "2026-01-02T00:00:00Z" }]);
+    // Edited on the web and synced: Rust refuses the old revision.
+    invoke.mockImplementation(async () => {
+      throw { code: "E_CHANGED", status: 0, message: null };
+    });
+    await w.get("[data-test=copy-password]").trigger("click");
+    await flushPromises();
+    expect(w.get("[data-test=entry-error]").text()).toBe("This entry changed. Try again.");
+  });
+
+  it("refuses the webview's own copy of field values", async () => {
     backend();
     const w = mountDetail();
     await flushPromises();
-    await w.get("[data-test=reveal-password]").trigger("click");
-    await flushPromises();
-    expect(w.text()).toContain("hunter2");
-    await w.setProps({ item: { ...item, id: 8, name: "Other" } });
-    await flushPromises();
-    expect(w.text()).not.toContain("hunter2");
+    const value = w.get("[data-test=field-username] [data-test=value]").element;
+    expect(value.classList.contains("selectable")).toBe(false);
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    value.dispatchEvent(copy);
+    expect(copy.defaultPrevented).toBe(true);
   });
 });

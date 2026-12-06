@@ -16,16 +16,24 @@ export type Entry = {
   tier: "soft" | "top";
   type: string;
   name: string;
+  /** The revision (row `updatedAt`) these fields belong to. */
+  updatedAt: string | null;
   /** Empty for a top entry: its values stay sealed. */
   fields: EntryField[];
 };
 
 export type Copied = { clearAfterSecs: number };
 
-export const vaultEntry = (vault: VaultRef, id: number) => invoke<Entry>("vault_entry", { vault, id });
+/**
+ * Every read names the revision (`updatedAt`) the view shows; a row changed
+ * since (synced edit) rejects with `E_CHANGED`, so nothing from another
+ * revision is shown or copied under this one.
+ */
+export const vaultEntry = (vault: VaultRef, id: number, revision: string | null) =>
+  invoke<Entry>("vault_entry", { vault, id, revision });
 /** Explicit reveal of one secret field, for display only. */
-export const vaultEntryReveal = (vault: VaultRef, id: number, field: string) =>
-  invoke<string>("vault_entry_reveal", { vault, id, field });
+export const vaultEntryReveal = (vault: VaultRef, id: number, revision: string | null, field: string) =>
+  invoke<string>("vault_entry_reveal", { vault, id, revision, field });
 /** Copy a field as sensitive: Rust decrypts and writes the clipboard; the value never comes here. */
-export const vaultEntryCopy = (vault: VaultRef, id: number, field: string) =>
-  invoke<Copied>("vault_entry_copy", { vault, id, field });
+export const vaultEntryCopy = (vault: VaultRef, id: number, revision: string | null, field: string) =>
+  invoke<Copied>("vault_entry_copy", { vault, id, revision, field });

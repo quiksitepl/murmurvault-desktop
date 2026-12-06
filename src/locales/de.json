@@ -58,6 +58,7 @@
   "The previous account’s data is not fully deleted from this computer. Sign in again to retry. If this stays, remove this device in Settings → Authentication on the web.": "Die Daten des vorherigen Kontos sind nicht vollständig von diesem Computer gelöscht. Melde dich erneut an, um es noch einmal zu versuchen. Bleibt das so, entferne dieses Gerät im Web unter Einstellungen → Authentifizierung.",
   "This account is scheduled for deletion. Cancel the deletion on the web to use it again.": "Dieses Konto ist zur Löschung vorgemerkt. Brich die Löschung im Web ab, um es wieder zu nutzen.",
   "This device was signed out. Sign in again.": "Dieses Gerät wurde abgemeldet. Melde dich erneut an.",
+  "This entry changed. Try again.": "Dieser Eintrag hat sich geändert. Versuch es erneut.",
   "This sign-in link is invalid or has expired. Start signing in again from the app.": "Dieser Anmeldelink ist ungültig oder abgelaufen. Starte die Anmeldung erneut in der App.",
   "This sign-in link is not valid": "Dieser Anmeldelink ist ungültig",
   "This vault is empty.": "Dieser Tresor ist leer.",

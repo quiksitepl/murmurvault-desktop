@@ -6,7 +6,14 @@
 //! field's value only on an explicit reveal of that one field. Copy never
 //! routes the value through the webview: Rust decrypts it and writes the
 //! clipboard with the OS's sensitive markers, then clears it after
-//! `CLIPBOARD_CLEAR_SECS` if the clipboard still holds it.
+//! `CLIPBOARD_CLEAR_SECS` (or when the vault locks) if the clipboard still
+//! holds it.
+//!
+//! Every read names the entry revision (`updatedAt`) the view shows; a row
+//! that changed since (synced edit) answers `E_CHANGED`, so a copy never
+//! takes a value other than the one on screen. The decrypt and what follows
+//! (the clipboard write) run under the signed-in session and the keyring
+//! lock: a lock or sign-out lands before or after, never in between.
 
 use murmurvault_client::types::VaultRef;
 use murmurvault_core::record::{SecretString, SoftRecord};
@@ -46,36 +53,51 @@ fn error(code: &'static str) -> CommandError {
     }
 }
 
-/// Decrypt soft row `id` with the vault's resident key. `E_LOCKED` when the
-/// vault is locked; `E_TOP_SECRET` for a top row (values need a reveal on
-/// the web for now).
-fn open(vaults: &Vaults, vault: VaultRef, id: u64) -> Result<SoftRecord, CommandError> {
-    if !vaults.keyring.is_unlocked(vault) {
-        return Err(UnlockError::Superseded.into());
-    }
-    // State and row from one read, so the row is opened with the keys of
-    // its own revision.
-    let snap = vaults
-        .syncer
-        .cache()
-        .snapshot(vault)
-        .map_err(|_| error("E_CACHE"))?
-        .ok_or(UnlockError::BadState)?;
-    let (state, rows) = (snap.state, snap.rows);
-    let row = rows
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| error("E_NOT_FOUND"))?;
-    if row.tier != "soft" {
-        return Err(error("E_TOP_SECRET"));
-    }
-    let record = vaults
-        .keyring
-        .open_soft(vault, &state, &row)
-        .ok_or(UnlockError::Superseded)?
-        .map_err(|_| UnlockError::Crypto)?;
-    vaults.keyring.touch(vault);
-    Ok(record)
+/// Decrypt soft row `id` at `revision` with the vault's resident key and
+/// hand the record to `f`, all under the signed-in session and the keyring
+/// lock. `E_LOCKED` when the vault is locked or the session ended;
+/// `E_CHANGED` when the row is no longer at `revision`; `E_TOP_SECRET` for
+/// a top row (values need a reveal on the web for now).
+fn with_record<T>(
+    vaults: &Vaults,
+    vault: VaultRef,
+    id: u64,
+    revision: Option<&str>,
+    f: impl FnOnce(SoftRecord) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let locked = || CommandError::from(UnlockError::Superseded);
+    let (generation, _) = vaults.session.credential().ok_or_else(locked)?;
+    vaults
+        .session
+        .with_generation(generation, || {
+            // State and row from one read, so the row is opened with the
+            // keys of its own revision.
+            let snap = vaults
+                .syncer
+                .cache()
+                .snapshot(vault)
+                .map_err(|_| error("E_CACHE"))?
+                .ok_or_else(locked)?;
+            let row = snap
+                .rows
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| error("E_NOT_FOUND"))?;
+            if row.updated_at.as_deref() != revision {
+                return Err(error("E_CHANGED"));
+            }
+            if row.tier != "soft" {
+                return Err(error("E_TOP_SECRET"));
+            }
+            let out = vaults
+                .keyring
+                .open_soft_with(vault, &snap.state, row, f)
+                .ok_or_else(locked)?
+                .map_err(|_| UnlockError::Crypto)??;
+            vaults.keyring.touch(vault);
+            Ok(out)
+        })
+        .unwrap_or_else(|| Err(locked()))
 }
 
 /// The named field of a record, if the type has it.
@@ -106,29 +128,39 @@ pub struct EntryView {
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,
+    pub updated_at: Option<String>,
     /// Soft entries only; a top entry's fields stay sealed.
     pub fields: Vec<FieldView>,
 }
 
-/// An entry's detail: unmasked fields with values, secret fields as
-/// "present or empty" only.
+/// An entry's detail at `revision`: unmasked fields with values, secret
+/// fields as "present or empty" only.
 #[tauri::command]
-pub fn vault_entry(vaults: State<'_, Vaults>, vault: VaultRef, id: u64) -> Result<EntryView, CommandError> {
+pub fn vault_entry(
+    vaults: State<'_, Vaults>,
+    vault: VaultRef,
+    id: u64,
+    revision: Option<String>,
+) -> Result<EntryView, CommandError> {
     let item = vaults
         .keyring
         .with_index(vault, |idx| idx.items.iter().find(|i| i.id == id).cloned())
         .ok_or(UnlockError::Superseded)?
         .ok_or_else(|| error("E_NOT_FOUND"))?;
+    if item.updated_at != revision {
+        return Err(error("E_CHANGED"));
+    }
     if item.tier == Tier::Top {
         return Ok(EntryView {
             id,
             tier: Tier::Top,
             kind: item.kind.clone(),
             name: item.name.expose().to_string(),
+            updated_at: revision,
             fields: Vec::new(),
         });
     }
-    let record = open(&vaults, vault, id)?;
+    let record = with_record(&vaults, vault, id, revision.as_deref(), Ok)?;
     let fields = fields_of(&record.kind)
         .iter()
         .map(|&(key, secret)| {
@@ -150,6 +182,7 @@ pub fn vault_entry(vaults: State<'_, Vaults>, vault: VaultRef, id: u64) -> Resul
         tier: Tier::Soft,
         kind: record.kind.clone(),
         name: record.name.expose().to_string(),
+        updated_at: revision,
         fields,
     })
 }
@@ -160,11 +193,13 @@ pub fn vault_entry_reveal(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
     id: u64,
+    revision: Option<String>,
     field: String,
 ) -> Result<String, CommandError> {
-    let record = open(&vaults, vault, id)?;
-    let (value, _) = self::field(&record, &field)?;
-    Ok(value.map(|v| v.expose().to_string()).unwrap_or_default())
+    with_record(&vaults, vault, id, revision.as_deref(), |record| {
+        let (value, _) = self::field(&record, &field)?;
+        Ok(value.map(|v| v.expose().to_string()).unwrap_or_default())
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -182,15 +217,20 @@ pub fn vault_entry_copy<R: Runtime>(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
     id: u64,
+    revision: Option<String>,
     field: String,
 ) -> Result<Copied, CommandError> {
-    let record = open(&vaults, vault, id)?;
-    let (value, _) = self::field(&record, &field)?;
-    let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
-    let text = SecretString::new(value.expose().to_string());
-    drop(record);
     let window = app.get_webview_window("main");
-    crate::clipboard::copy_sensitive(window.as_ref(), text, CLIPBOARD_CLEAR_SECS).map_err(|_| error("E_CLIPBOARD"))?;
+    // Written while the vault is still unlocked (keyring lock held): a lock
+    // comes after and clears it (`clipboard::clear_from`).
+    with_record(&vaults, vault, id, revision.as_deref(), |record| {
+        let (value, _) = self::field(&record, &field)?;
+        let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
+        let text = SecretString::new(value.expose().to_string());
+        drop(record);
+        crate::clipboard::copy_from(window.as_ref(), text, CLIPBOARD_CLEAR_SECS, Some(vault))
+            .map_err(|_| error("E_CLIPBOARD"))
+    })?;
     Ok(Copied {
         clear_after_secs: CLIPBOARD_CLEAR_SECS,
     })

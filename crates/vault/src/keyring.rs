@@ -523,15 +523,29 @@ impl Keyring {
         })
     }
 
-    /// Decrypt one soft row's whole record (detail view, copy) with the
-    /// resident key. `None` when locked.
+    /// Decrypt one soft row's whole record (detail view) with the resident
+    /// key. `None` when locked.
     pub fn open_soft(
         &self,
         r: VaultRef,
         state: &VaultState,
         row: &ApiSecret,
     ) -> Option<Result<murmurvault_core::record::SoftRecord, CryptoError>> {
-        self.with_key(r, |key| Opener::new(key, r, state)?.open_soft(row))
+        self.open_soft_with(r, state, row, |record| record)
+    }
+
+    /// Decrypt one soft row and use the record while the vault is still
+    /// unlocked: `f` runs under the keyring lock, so no lock (idle, screen
+    /// lock, sign-out) lands between the decrypt and what `f` does with it
+    /// (a clipboard write). Keep `f` short. `None` when locked.
+    pub fn open_soft_with<T>(
+        &self,
+        r: VaultRef,
+        state: &VaultState,
+        row: &ApiSecret,
+        f: impl FnOnce(murmurvault_core::record::SoftRecord) -> T,
+    ) -> Option<Result<T, CryptoError>> {
+        self.with_key(r, |key| Opener::new(key, r, state)?.open_soft(row).map(f))
     }
 
     /// Activity in this vault (selection, copy, auto-type) restarts its
