@@ -9,7 +9,7 @@ use std::sync::Arc;
 use murmurvault_client::types::{ApiTeamVault, ApiVault, TeamCan, VaultKind, VaultRef};
 use murmurvault_client::Session;
 use murmurvault_vault::sync::Change;
-use murmurvault_vault::{ApiRemote, Cache, SyncError, Syncer};
+use murmurvault_vault::{ApiRemote, Cache, Keyring, LockReason, SyncError, Syncer};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
@@ -24,6 +24,8 @@ const FOCUS_REFRESH_SECS: i64 = 60;
 
 pub struct Vaults {
     pub syncer: Arc<Syncer<ApiRemote>>,
+    /// Resident keys of unlocked vaults (see `crate::unlock`).
+    pub keyring: Arc<Keyring>,
     session: Arc<Session>,
     store: Arc<CacheStore>,
     last_focus_refresh: AtomicI64,
@@ -152,21 +154,35 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     let wipe = store.clone();
     session.add_wiper("cache", move || wipe.wipe());
 
-    let syncer = Arc::new(Syncer::new(
-        session.clone(),
-        store.cache.clone(),
-        ApiRemote(session.clone()),
-    ));
+    let keyring = Arc::new(Keyring::new());
+    crate::unlock::forward_events(app, &keyring);
+    // Sign-out, 401: every key goes with the account data.
+    let wipe = keyring.clone();
+    session.add_wiper("keyring", move || {
+        wipe.lock_all(LockReason::SignedOut);
+        Ok(())
+    });
+
+    let cache = store.cache.clone();
+    let syncer = Arc::new(Syncer::new(session.clone(), cache.clone(), ApiRemote(session.clone())));
+    let removed = keyring.clone();
+    syncer.add_on_removed(move |r| {
+        removed.lock(r, LockReason::Removed);
+    });
     let handle = app.clone();
+    let (hook_keyring, hook_cache) = (keyring.clone(), cache);
     syncer.set_on_change(move |change: Change| {
+        crate::unlock::after_cache_change(&hook_keyring, &hook_cache, change);
         let _ = handle.emit(VAULTS_EVENT, change);
     });
     app.manage(Vaults {
+        keyring,
         syncer,
         session,
         store,
         last_focus_refresh: AtomicI64::new(0),
     });
+    crate::unlock::start_timers(app);
     Ok(())
 }
 
@@ -208,7 +224,8 @@ pub fn refresh_in_background<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-/// Window focus: refresh the lists, at most once a minute.
+/// Window focus: refresh the lists and sync unlocked vaults, at most once
+/// a minute.
 pub fn on_focus<R: Runtime>(app: &AppHandle<R>) {
     let Some(vaults) = app.try_state::<Vaults>() else {
         return;
@@ -223,6 +240,7 @@ pub fn on_focus<R: Runtime>(app: &AppHandle<R>) {
     }
     vaults.last_focus_refresh.store(now, Ordering::Relaxed);
     refresh_in_background(app);
+    crate::unlock::sync_unlocked(app);
 }
 
 fn unix_now() -> i64 {

@@ -2343,8 +2343,10 @@ name = "murmurvault-desktop"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "block2",
  "core-foundation 0.10.1",
  "core-foundation-sys",
+ "libc",
  "murmurvault-client",
  "murmurvault-core",
  "murmurvault-input",
@@ -2362,6 +2364,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-updater",
+ "tokio",
  "url",
  "windows",
  "zeroize",
@@ -2384,12 +2387,15 @@ dependencies = [
 name = "murmurvault-vault"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "murmurvault-client",
  "murmurvault-core",
+ "rand_core",
  "rusqlite",
  "serde",
  "serde_json",
  "tokio",
+ "windows",
  "zeroize",
 ]
 

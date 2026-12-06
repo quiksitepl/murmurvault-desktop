@@ -22,5 +22,13 @@ serde_json = "1"
 tokio = { version = "1.54.1", features = ["sync", "time", "rt"] }
 zeroize = "1.8"
 
+# Resident keys on locked pages (plan Q18: mlock / VirtualLock).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
+
 [dev-dependencies]
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 tokio = { version = "1.54.1", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util"] }

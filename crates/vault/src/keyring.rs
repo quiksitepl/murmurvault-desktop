@@ -1,0 +1,723 @@
+//! Resident vault keys (plan Q11, Q14). Desktop-only exception to the web's
+//! one-key rule: any number of private and team vaults can be unlocked at
+//! once, each with its own idle timer (`auto_lock_minutes`).
+//!
+//! A private vault's slot holds its master key (MK); a team vault's slot
+//! holds the signed-in member's own member key (its state has the private
+//! shape, so the same unlock paths open it). Keys live only here, in
+//! zeroize-on-drop [`Key32`]s, each on its own locked page
+//! ([`LockedKey`]: kept out of swap), and never leave Rust: callers borrow them
+//! for one operation through [`Keyring::with_key`].
+//!
+//! Every lock bumps that vault's epoch. An unlock captures the epoch before
+//! its slow part (Argon2id, a passkey tap) and is adopted only if nothing
+//! locked the vault meanwhile, mirroring mobile `vaultSession.ts`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+use murmurvault_client::types::{ApiSecret, VaultKind, VaultRef, VaultState};
+use murmurvault_core::keys::Key32;
+
+use crate::locked::LockedKey;
+use murmurvault_core::{kdf::KdfParams, private, CryptoError};
+use serde::Serialize;
+
+use crate::index::{self, Item, Opener, VaultIndex};
+
+/// Why an unlock failed. Codes match mobile's where one exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockError {
+    /// Wrong passphrase (the key didn't unwrap or didn't open the verifier).
+    PassphraseIncorrect,
+    /// The assertion came from a passkey that isn't linked to this vault.
+    PasskeyNotLinked,
+    /// No passkey is linked to this vault.
+    PasskeyNoneLinked,
+    /// A key that unwrapped but doesn't open the verifier (vault re-created,
+    /// stale quick-unlock wrap).
+    VerifierMismatch,
+    /// The vault was locked (or the account wiped) while this unlock ran.
+    Superseded,
+    /// Team membership not confirmed by the owner yet.
+    MembershipPending,
+    /// The state doesn't describe this vault, or holds unusable parameters.
+    BadState,
+    Crypto,
+}
+
+impl UnlockError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::PassphraseIncorrect => "E_PASSPHRASE_INCORRECT",
+            Self::PasskeyNotLinked => "E_PASSKEY_NOT_LINKED",
+            Self::PasskeyNoneLinked => "E_PASSKEY_NONE_LINKED",
+            Self::VerifierMismatch => "E_VERIFIER_MISMATCH",
+            Self::Superseded => "E_LOCKED",
+            Self::MembershipPending => "E_TEAM_PENDING",
+            Self::BadState => "E_VAULT_STATE",
+            Self::Crypto => "E_CRYPTO",
+        }
+    }
+}
+
+/// Why a vault locked. Shown once on its unlock screen unless silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LockReason {
+    Manual,
+    Idle,
+    ScreenLocked,
+    Sleep,
+    SessionSwitch,
+    Quit,
+    SignedOut,
+    /// Fresh state no longer matches the resident key (re-created vault,
+    /// changed membership passphrase).
+    KeyChanged,
+    /// The server stopped listing the vault.
+    Removed,
+}
+
+/// A change for the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "what", rename_all = "camelCase")]
+pub enum KeyringChange {
+    Unlocked { vault: VaultRef },
+    Locked { vault: VaultRef, reason: LockReason },
+}
+
+/// Captured before an unlock's slow part; see [`Keyring::adopt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    vault: VaultRef,
+    epoch: u64,
+}
+
+struct Resident {
+    key: LockedKey,
+    /// The decrypted list; built after unlock and after every sync.
+    index: Option<VaultIndex>,
+    idle: Duration,
+    /// Last activity on both clocks: the monotonic one survives wall-clock
+    /// changes, the wall clock keeps counting while the machine sleeps
+    /// (macOS's monotonic clock stops then).
+    last_mono: Instant,
+    last_wall: SystemTime,
+}
+
+impl Resident {
+    fn expired(&self, now_mono: Instant, now_wall: SystemTime) -> bool {
+        let mono = now_mono.saturating_duration_since(self.last_mono);
+        let wall = now_wall.duration_since(self.last_wall).unwrap_or_default();
+        mono >= self.idle || wall >= self.idle
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    vaults: HashMap<VaultRef, Resident>,
+    epochs: HashMap<VaultRef, u64>,
+    /// Bumped by `lock_all`: a ticket from before it is stale for every vault.
+    era: u64,
+}
+
+impl Inner {
+    fn epoch(&self, r: VaultRef) -> u64 {
+        // Era in the high bits: lock_all invalidates every ticket at once.
+        (self.era << 32) | self.epochs.get(&r).copied().unwrap_or(0)
+    }
+
+    fn bump(&mut self, r: VaultRef) {
+        *self.epochs.entry(r).or_default() += 1;
+    }
+}
+
+type Hook = Box<dyn Fn(KeyringChange) + Send + Sync>;
+
+#[derive(Default)]
+pub struct Keyring {
+    inner: Mutex<Inner>,
+    on_change: Mutex<Option<Hook>>,
+}
+
+/// Idle timeout from the vault's setting; at least one minute.
+fn idle_for(minutes: u32) -> Duration {
+    Duration::from_secs(u64::from(minutes.max(1)) * 60)
+}
+
+impl Keyring {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Called after every lock and unlock, never with the keyring lock held.
+    pub fn set_on_change(&self, f: impl Fn(KeyringChange) + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.on_change.lock() {
+            *slot = Some(Box::new(f));
+        }
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn emit(&self, changes: impl IntoIterator<Item = KeyringChange>) {
+        if let Ok(cb) = self.on_change.lock() {
+            if let Some(cb) = cb.as_ref() {
+                for change in changes {
+                    cb(change);
+                }
+            }
+        }
+    }
+
+    /// Start an unlock of `r`. Capture this before deriving the key.
+    pub fn begin(&self, r: VaultRef) -> Ticket {
+        Ticket {
+            vault: r,
+            epoch: self.lock_inner().epoch(r),
+        }
+    }
+
+    /// Make `key` resident for the vault `state` describes, if it opens the
+    /// state's verifier and nothing locked the vault since `ticket` was
+    /// taken, with its index built from the cached `rows` before anyone
+    /// hears of the unlock. An already unlocked vault is replaced (same
+    /// vault, fresh key).
+    pub fn adopt(&self, ticket: Ticket, state: &VaultState, key: Key32, rows: &[ApiSecret]) -> Result<(), UnlockError> {
+        let r = ticket.vault;
+        if state.id != r.id || state_kind(state) != r.kind {
+            return Err(UnlockError::BadState);
+        }
+        private::check_verifier(&key, &state.verifier).map_err(|_| UnlockError::VerifierMismatch)?;
+        let index = build_index(&key, r, state, rows);
+        {
+            let mut inner = self.lock_inner();
+            if inner.epoch(r) != ticket.epoch {
+                return Err(UnlockError::Superseded);
+            }
+            inner.vaults.insert(
+                r,
+                Resident {
+                    key: LockedKey::new(key),
+                    index: Some(index),
+                    idle: idle_for(state.auto_lock_minutes),
+                    last_mono: Instant::now(),
+                    last_wall: SystemTime::now(),
+                },
+            );
+        }
+        self.emit([KeyringChange::Unlocked { vault: r }]);
+        Ok(())
+    }
+
+    pub fn is_unlocked(&self, r: VaultRef) -> bool {
+        self.lock_inner().vaults.contains_key(&r)
+    }
+
+    pub fn unlocked(&self) -> Vec<VaultRef> {
+        let mut refs: Vec<VaultRef> = self.lock_inner().vaults.keys().copied().collect();
+        refs.sort();
+        refs
+    }
+
+    /// Borrow the vault's key for one operation. The key is never copied
+    /// out; `f` runs under the keyring lock, so keep it short (decrypting a
+    /// list is; a network call is not).
+    pub fn with_key<T>(&self, r: VaultRef, f: impl FnOnce(&Key32) -> T) -> Option<T> {
+        let inner = self.lock_inner();
+        inner.vaults.get(&r).map(|res| f(res.key.key()))
+    }
+
+    /// Decrypt the vault's cached `rows` into its index (after unlock and
+    /// after a sync). `state` is the vault's current cached state (a team
+    /// vault's membership opens its keys). Runs under the keyring lock, so
+    /// a lock can't interleave: the index is stored only into the slot it
+    /// was built for. Returns (items, skipped), or `None` when locked.
+    pub fn reindex(&self, r: VaultRef, state: &VaultState, rows: &[ApiSecret]) -> Option<(usize, usize)> {
+        let mut inner = self.lock_inner();
+        let res = inner.vaults.get_mut(&r)?;
+        let built = build_index(res.key.key(), r, state, rows);
+        let counts = (built.items.len(), built.skipped);
+        res.index = Some(built);
+        Some(counts)
+    }
+
+    /// Read the vault's index. `None` when locked or not built yet.
+    pub fn with_index<T>(&self, r: VaultRef, f: impl FnOnce(&VaultIndex) -> T) -> Option<T> {
+        let inner = self.lock_inner();
+        inner.vaults.get(&r).and_then(|res| res.index.as_ref()).map(f)
+    }
+
+    /// Entries of every unlocked vault matching `query` (name, username,
+    /// URL host; case- and diacritic-insensitive), at most `limit`. Locked
+    /// vaults are skipped; a hit never unlocks anything.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<(VaultRef, Item)> {
+        let folded = index::fold(query.trim());
+        let inner = self.lock_inner();
+        let mut refs: Vec<&VaultRef> = inner.vaults.keys().collect();
+        refs.sort();
+        let mut out = Vec::new();
+        for r in refs {
+            let Some(idx) = inner.vaults[r].index.as_ref() else {
+                continue;
+            };
+            for item in idx.items.iter().filter(|i| i.matches(&folded)) {
+                if out.len() == limit {
+                    return out;
+                }
+                out.push((*r, item.clone()));
+            }
+        }
+        out
+    }
+
+    /// Decrypt one soft row's whole record (detail view, copy) with the
+    /// resident key. `None` when locked.
+    pub fn open_soft(
+        &self,
+        r: VaultRef,
+        state: &VaultState,
+        row: &ApiSecret,
+    ) -> Option<Result<murmurvault_core::record::SoftRecord, CryptoError>> {
+        self.with_key(r, |key| Opener::new(key, r, state)?.open_soft(row))
+    }
+
+    /// Activity in this vault (selection, copy, auto-type) restarts its
+    /// idle timer.
+    pub fn touch(&self, r: VaultRef) {
+        if let Some(res) = self.lock_inner().vaults.get_mut(&r) {
+            res.last_mono = Instant::now();
+            res.last_wall = SystemTime::now();
+        }
+    }
+
+    /// The vault's idle setting changed on the web (arrives with a sync).
+    pub fn set_auto_lock(&self, r: VaultRef, minutes: u32) {
+        if let Some(res) = self.lock_inner().vaults.get_mut(&r) {
+            res.idle = idle_for(minutes);
+        }
+    }
+
+    /// Lock one vault: its key is dropped (zeroed). Also invalidates any
+    /// unlock of it still in flight. True if it was unlocked.
+    pub fn lock(&self, r: VaultRef, reason: LockReason) -> bool {
+        let was = {
+            let mut inner = self.lock_inner();
+            inner.bump(r);
+            inner.vaults.remove(&r).is_some()
+        };
+        if was {
+            self.emit([KeyringChange::Locked { vault: r, reason }]);
+        }
+        was
+    }
+
+    /// Lock everything (screen lock, sleep, quit, sign-out) and invalidate
+    /// every unlock in flight.
+    pub fn lock_all(&self, reason: LockReason) -> Vec<VaultRef> {
+        let mut refs: Vec<VaultRef> = {
+            let mut inner = self.lock_inner();
+            inner.era += 1;
+            inner.vaults.drain().map(|(r, _)| r).collect()
+        };
+        refs.sort();
+        self.emit(refs.iter().map(|&vault| KeyringChange::Locked { vault, reason }));
+        refs
+    }
+
+    /// Lock every vault idle past its timeout. Call periodically.
+    pub fn lock_idle(&self) -> Vec<VaultRef> {
+        self.lock_idle_at(Instant::now(), SystemTime::now())
+    }
+
+    fn lock_idle_at(&self, mono: Instant, wall: SystemTime) -> Vec<VaultRef> {
+        let mut refs: Vec<VaultRef> = {
+            let mut inner = self.lock_inner();
+            let expired: Vec<VaultRef> = inner
+                .vaults
+                .iter()
+                .filter(|(_, res)| res.expired(mono, wall))
+                .map(|(r, _)| *r)
+                .collect();
+            for r in &expired {
+                inner.bump(*r);
+                inner.vaults.remove(r);
+            }
+            expired
+        };
+        refs.sort();
+        self.emit(refs.iter().map(|&vault| KeyringChange::Locked {
+            vault,
+            reason: LockReason::Idle,
+        }));
+        refs
+    }
+
+    /// Fresh state arrived (list refresh, sync): lock if the resident key no
+    /// longer opens its verifier. Returns true when it locked.
+    pub fn check_verifier(&self, r: VaultRef, verifier: &str) -> bool {
+        let stale = self
+            .with_key(r, |key| private::check_verifier(key, verifier).is_err())
+            .unwrap_or(false);
+        stale && self.lock(r, LockReason::KeyChanged)
+    }
+}
+
+fn build_index(key: &Key32, r: VaultRef, state: &VaultState, rows: &[ApiSecret]) -> VaultIndex {
+    match Opener::new(key, r, state) {
+        Ok(opener) => index::build(&opener, rows),
+        // Membership keys that don't open: nothing is readable.
+        Err(_) => VaultIndex {
+            items: Vec::new(),
+            skipped: rows.len(),
+        },
+    }
+}
+
+fn state_kind(state: &VaultState) -> VaultKind {
+    if state.team.is_some() || state.kind.as_deref() == Some("team") {
+        VaultKind::Team
+    } else {
+        VaultKind::Private
+    }
+}
+
+/// Refuse states that can't be unlocked on this device.
+fn usable(state: &VaultState) -> Result<(), UnlockError> {
+    if let Some(team) = &state.team {
+        if team.member.status != "active" {
+            return Err(UnlockError::MembershipPending);
+        }
+    }
+    Ok(())
+}
+
+fn kdf_params(state: &VaultState) -> KdfParams {
+    let p = &state.kdf.params;
+    KdfParams {
+        algo: p.algo.clone(),
+        ops: p.ops,
+        mem: p.mem,
+        alg: p.alg,
+    }
+}
+
+/// Passphrase → key (Argon2id with the vault's stored params: slow, run it
+/// off the UI thread). The passphrase is the UTF-8 the person typed, with
+/// no normalisation (web rule).
+pub fn derive_with_passphrase(state: &VaultState, passphrase: &[u8]) -> Result<Key32, UnlockError> {
+    usable(state)?;
+    private::unlock_with_passphrase(
+        passphrase,
+        &state.kdf.salt,
+        &kdf_params(state),
+        &state.mk_wrapped_by_passphrase,
+        &state.verifier,
+    )
+    .map_err(|e| match e {
+        CryptoError::Decrypt | CryptoError::Verifier => UnlockError::PassphraseIncorrect,
+        CryptoError::KdfParams | CryptoError::Encoding => UnlockError::BadState,
+        _ => UnlockError::Crypto,
+    })
+}
+
+/// The PRF salt and credential ids to ask the authenticator for: one tap
+/// over every linked passkey, the vault's single salt (web rule).
+pub fn passkey_request(state: &VaultState) -> Result<(String, Vec<String>), UnlockError> {
+    usable(state)?;
+    let first = state.wrappers.first().ok_or(UnlockError::PasskeyNoneLinked)?;
+    Ok((
+        first.prf_salt.clone(),
+        state.wrappers.iter().map(|w| w.credential_id.clone()).collect(),
+    ))
+}
+
+/// PRF output from the passkey `credential_id` answered with → key.
+pub fn derive_with_prf(state: &VaultState, credential_id: &str, prf_output: &[u8]) -> Result<Key32, UnlockError> {
+    usable(state)?;
+    let wrapper = state
+        .wrappers
+        .iter()
+        .find(|w| w.credential_id == credential_id)
+        .ok_or(UnlockError::PasskeyNotLinked)?;
+    private::unlock_with_prf(prf_output, &wrapper.mk_wrapped_by_passkey, &state.verifier).map_err(|e| match e {
+        CryptoError::Verifier => UnlockError::VerifierMismatch,
+        _ => UnlockError::Crypto,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use murmurvault_client::types::{KdfDto, KdfParamsDto, PasskeyWrapper};
+    use murmurvault_core::aead;
+    use rand_core::OsRng;
+
+    use super::*;
+
+    /// A vault whose MK is wrapped under passphrase "correct horse" with
+    /// the cheapest params the KDF accepts, and under a fake PRF output.
+    fn fixture(r: VaultRef) -> (VaultState, Key32, Vec<u8>) {
+        let mk = Key32::generate(&mut OsRng);
+        let params = KdfParams {
+            algo: "argon2id".into(),
+            ops: 1,
+            mem: 8192,
+            alg: murmurvault_core::kdf::ALG_ARGON2ID13,
+        };
+        let salt = [7u8; 16];
+        let kek = murmurvault_core::kdf::derive_kek(b"correct horse", &salt, &params).unwrap();
+        let wrapped = aead::wrap(&mut OsRng, &kek, mk.expose(), None);
+        let verifier = aead::wrap(&mut OsRng, &mk, private::VERIFIER_PLAINTEXT.as_bytes(), None);
+        let prf = vec![9u8; 32];
+        let prf_kek =
+            murmurvault_core::kdf::derive_kek_from_prf(&prf, murmurvault_core::kdf::PrfPurpose::MasterKey).unwrap();
+        let by_passkey = aead::wrap(&mut OsRng, &prf_kek, mk.expose(), None);
+        let state = VaultState {
+            id: r.id,
+            kind: (r.kind == VaultKind::Team).then(|| "team".into()),
+            name: Some("Work".into()),
+            position: 0,
+            top_enabled: false,
+            top_secrets_total: 0,
+            auto_lock_minutes: 5,
+            top_window_seconds: 180,
+            top_window_expires_at: None,
+            mk_wrapped_by_passphrase: wrapped,
+            verifier,
+            kdf: KdfDto {
+                salt: murmurvault_core::encoding::to_b64(&salt),
+                params: KdfParamsDto {
+                    algo: params.algo,
+                    ops: params.ops,
+                    mem: params.mem,
+                    alg: params.alg,
+                },
+            },
+            wrappers: vec![PasskeyWrapper {
+                id: 1,
+                credential_id: "cred-a".into(),
+                name: "Mac".into(),
+                prf_salt: "salt".into(),
+                mk_wrapped_by_passkey: by_passkey,
+                tk_wrapped_by_passkey: None,
+                has_top_key: false,
+            }],
+            team: None,
+        };
+        (state, mk, prf)
+    }
+
+    fn copy(k: &Key32) -> Key32 {
+        Key32::from_bytes(*k.expose())
+    }
+
+    #[test]
+    fn passphrase_and_passkey_unlock_the_same_key() {
+        let r = VaultRef::private(3);
+        let (state, mk, prf) = fixture(r);
+        assert_eq!(derive_with_passphrase(&state, b"correct horse").unwrap(), mk);
+        assert_eq!(
+            derive_with_passphrase(&state, b"wrong").unwrap_err(),
+            UnlockError::PassphraseIncorrect
+        );
+        assert_eq!(derive_with_prf(&state, "cred-a", &prf).unwrap(), mk);
+        assert_eq!(
+            derive_with_prf(&state, "cred-x", &prf).unwrap_err(),
+            UnlockError::PasskeyNotLinked
+        );
+        let (salt, ids) = passkey_request(&state).unwrap();
+        assert_eq!((salt.as_str(), ids), ("salt", vec!["cred-a".to_string()]));
+    }
+
+    #[test]
+    fn many_vaults_unlock_at_once_and_lock_separately() {
+        let k = Keyring::new();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let log = changes.clone();
+        k.set_on_change(move |c| log.lock().unwrap().push(c));
+        let (a, b) = (VaultRef::private(1), VaultRef::team(1));
+        let (sa, ka, _) = fixture(a);
+        let (sb, kb, _) = fixture(b);
+        k.adopt(k.begin(a), &sa, ka, &[]).unwrap();
+        k.adopt(k.begin(b), &sb, kb, &[]).unwrap();
+        assert_eq!(k.unlocked(), vec![a, b]);
+        assert!(k.lock(a, LockReason::Manual));
+        assert!(!k.is_unlocked(a));
+        assert!(k.with_key(b, |_| ()).is_some());
+        assert_eq!(k.lock_all(LockReason::ScreenLocked), vec![b]);
+        assert!(k.unlocked().is_empty());
+        assert_eq!(
+            changes.lock().unwrap().last(),
+            Some(&KeyringChange::Locked {
+                vault: b,
+                reason: LockReason::ScreenLocked
+            })
+        );
+    }
+
+    #[test]
+    fn a_lock_during_an_unlock_wins() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        let ticket = k.begin(r);
+        k.lock(r, LockReason::Manual);
+        assert_eq!(
+            k.adopt(ticket, &state, copy(&mk), &[]).unwrap_err(),
+            UnlockError::Superseded
+        );
+        let ticket = k.begin(r);
+        k.lock_all(LockReason::SignedOut);
+        assert_eq!(
+            k.adopt(ticket, &state, copy(&mk), &[]).unwrap_err(),
+            UnlockError::Superseded
+        );
+        // Another vault's lock doesn't disturb this unlock.
+        let ticket = k.begin(r);
+        k.lock(VaultRef::team(1), LockReason::Manual);
+        k.adopt(ticket, &state, mk, &[]).unwrap();
+    }
+
+    #[test]
+    fn adopt_checks_the_verifier_and_the_vault() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (state, _, _) = fixture(r);
+        let wrong = Key32::generate(&mut OsRng);
+        assert_eq!(
+            k.adopt(k.begin(r), &state, wrong, &[]).unwrap_err(),
+            UnlockError::VerifierMismatch
+        );
+        let (_, mk, _) = fixture(r);
+        let other = VaultRef::team(1);
+        assert_eq!(
+            k.adopt(k.begin(other), &state, mk, &[]).unwrap_err(),
+            UnlockError::BadState
+        );
+    }
+
+    #[test]
+    fn idle_vaults_lock_on_either_clock() {
+        let k = Keyring::new();
+        let (a, b) = (VaultRef::private(1), VaultRef::private(2));
+        let (sa, ka, _) = fixture(a);
+        let (mut sb, kb, _) = fixture(b);
+        sb.auto_lock_minutes = 30;
+        k.adopt(k.begin(a), &sa, ka, &[]).unwrap();
+        k.adopt(k.begin(b), &sb, kb, &[]).unwrap();
+        let (mono, wall) = (Instant::now(), SystemTime::now());
+        assert!(k.lock_idle_at(mono, wall).is_empty());
+        // Six minutes of wall clock (e.g. asleep): A's 5-minute timer is up.
+        assert_eq!(k.lock_idle_at(mono, wall + Duration::from_secs(360)), vec![a]);
+        // Monotonic time alone also counts.
+        assert_eq!(k.lock_idle_at(mono + Duration::from_secs(1801), wall), vec![b]);
+    }
+
+    #[test]
+    fn a_changed_verifier_locks() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        k.adopt(k.begin(r), &state, mk, &[]).unwrap();
+        assert!(!k.check_verifier(r, &state.verifier));
+        let (other, _, _) = fixture(r);
+        assert!(k.check_verifier(r, &other.verifier));
+        assert!(!k.is_unlocked(r));
+    }
+
+    #[test]
+    fn pending_memberships_never_unlock() {
+        let r = VaultRef::team(1);
+        let (mut state, _, _) = fixture(r);
+        let team: murmurvault_client::types::TeamDetails = serde_json::from_value(serde_json::json!({
+            "keyVersion": 1, "rekeyRequired": false, "ownerName": "O",
+            "member": {"id": 1, "role": "member", "scope": "vault", "permission": "view", "status": "pending",
+              "identitySeedWrapped": null, "boxPublicKey": null, "signPublicKey": null, "topPublicKey": null,
+              "topPublicKeySignature": null, "vaultKeySealed": null, "vaultTopKeySealed": null},
+            "can": {"create": false, "edit": false, "delete": false, "manageAccess": false}
+        }))
+        .unwrap();
+        state.team = Some(team);
+        assert_eq!(
+            derive_with_passphrase(&state, b"correct horse").unwrap_err(),
+            UnlockError::MembershipPending
+        );
+    }
+
+    fn row(mk: &Key32, id: u64, tier: &str, json: serde_json::Value) -> ApiSecret {
+        let uid = format!("uid{id}");
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let payload = if tier == "soft" {
+            let c = private::seal_soft_json(&mut OsRng, mk, &uid, &bytes);
+            serde_json::json!({"ct": c.ct, "nonce": c.nonce})
+        } else {
+            let c = private::seal_top_json(&mut OsRng, mk, &uid, &bytes);
+            serde_json::json!({"meta": {"ct": c.ct, "nonce": c.nonce}, "hasValue": true})
+        };
+        serde_json::from_value(serde_json::json!({
+            "id": id, "uid": uid, "tier": tier, "payload": payload, "createdAt": null, "updatedAt": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_index_decrypts_names_and_dies_with_the_lock() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        let rows = vec![
+            row(
+                &mk,
+                1,
+                "soft",
+                serde_json::json!({"name": "Bank Łódź", "type": "login",
+                "fields": {"username": "ada", "password": "hunter2", "url": "https://Bank.example/login"}}),
+            ),
+            row(
+                &mk,
+                2,
+                "top",
+                serde_json::json!({"name": "Root CA", "type": "secure_note"}),
+            ),
+            row(
+                &mk,
+                3,
+                "soft",
+                serde_json::json!({"name": "Odd", "type": "wallet", "fields": {}}),
+            ),
+            row(
+                &Key32::generate(&mut OsRng),
+                4,
+                "soft",
+                serde_json::json!({"name": "Foreign", "type": "login", "fields": {}}),
+            ),
+        ];
+        assert_eq!(k.reindex(r, &state, &rows), None, "locked: nothing to build");
+        k.adopt(k.begin(r), &state, copy(&mk), &rows).unwrap();
+        assert_eq!(
+            k.with_index(r, |i| (i.items.len(), i.skipped)),
+            Some((2, 2)),
+            "built on unlock"
+        );
+        assert_eq!(k.reindex(r, &state, &rows[..1]), Some((1, 0)));
+        assert_eq!(k.reindex(r, &state, &rows), Some((2, 2)));
+        let hits = k.search("lodz", 10);
+        assert_eq!(hits.len(), 1);
+        let item = &hits[0].1;
+        assert_eq!(item.username.as_ref().unwrap().expose(), "ada");
+        assert_eq!(item.url_host.as_ref().unwrap().expose(), "bank.example");
+        assert_eq!(k.search("bank.example", 10).len(), 1);
+        assert_eq!(k.search("ROOT", 10)[0].1.tier, crate::index::Tier::Top);
+        let rec = k.open_soft(r, &state, &rows[0]).unwrap().unwrap();
+        assert_eq!(rec.fields["password"].expose(), "hunter2");
+        k.lock(r, LockReason::Manual);
+        assert!(k.search("", 10).is_empty());
+        assert!(k.with_index(r, |_| ()).is_none());
+        assert!(k.open_soft(r, &state, &rows[0]).is_none());
+    }
+}

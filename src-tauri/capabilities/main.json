@@ -23,6 +23,13 @@
     "allow-open-web",
     "allow-vaults-list",
     "allow-vaults-refresh",
-    "allow-vault-sync"
+    "allow-vault-sync",
+    "allow-vault-unlock-passphrase",
+    "allow-vault-lock",
+    "allow-vault-lock-all",
+    "allow-vault-touch",
+    "allow-vaults-unlocked",
+    "allow-vault-items",
+    "allow-vault-search"
   ]
 }

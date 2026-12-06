@@ -40,13 +40,17 @@ zeroize = "1.8"
 sha2 = "0.11.3"
 base64 = "0.22.1"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
+tokio = { version = "1.54.1", features = ["time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # In-app updates only on macOS; Windows updates come from the Microsoft Store.
 tauri-plugin-updater = "2.14.1"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWindow", "NSResponder", "NSPasteboard", "NSPasteboardItem", "NSWorkspace"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSData", "NSArray", "NSError", "NSObject", "NSDictionary", "NSURL"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSData", "NSArray", "NSError", "NSObject", "NSDictionary", "NSURL", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "block2"] }
+block2 = "0.6.2"
+# Core dumps off (plan Q18).
+libc = "0.2.191"
 security-framework-sys = { version = "2.17.0", features = ["OSX_10_15"] }
 core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"
@@ -59,11 +63,15 @@ windows = { version = "0.62.2", features = [
   "Security_Cryptography",
   "Storage_Streams",
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_Networking_WindowsWebServices",
   "Win32_Storage_Packaging_Appx",
   "Win32_System_Com",
   "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
   "Win32_System_Memory",
+  "Win32_System_Power",
+  "Win32_System_RemoteDesktop",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
