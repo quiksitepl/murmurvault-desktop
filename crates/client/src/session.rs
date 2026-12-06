@@ -376,6 +376,19 @@ impl Session {
         (inner.generation == generation && inner.status.state == State::SignedIn).then(write)
     }
 
+    /// [`Session::with_generation`] for access to decrypted vault data:
+    /// also refused while the account is frozen (423, pending deletion) or
+    /// this app version must be updated (426). Those flags are set under
+    /// the same lock, so nothing reads or unlocks after either lands.
+    pub fn with_access<T>(&self, generation: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let inner = self.lock();
+        let open = inner.generation == generation
+            && inner.status.state == State::SignedIn
+            && inner.status.frozen_until.is_none()
+            && !inner.status.upgrade_required;
+        open.then(f)
+    }
+
     pub fn status(&self) -> Status {
         self.lock().status.clone()
     }
@@ -1079,13 +1092,18 @@ mod tests {
         let (s, _) = session(&server);
         s.store.save("t").unwrap();
         s.boot();
+        let generation = s.generation();
+        assert_eq!(s.with_access(generation, || 1), Some(1));
         s.refresh_me().await.unwrap_err();
         assert_eq!(s.status().frozen_until.as_deref(), Some("2027-01-02T00:00:00Z"));
+        assert_eq!(s.with_access(generation, || 1), None, "frozen: no vault access");
+        assert_eq!(s.with_generation(generation, || 1), Some(1));
         s.refresh_me().await.unwrap_err();
         assert!(s.status().upgrade_required);
         s.refresh_me().await.unwrap();
         assert!(s.status().frozen_until.is_none());
         assert_eq!(s.status().state, State::SignedIn);
+        assert_eq!(s.with_access(generation, || 1), None, "outdated app: no vault access");
     }
 
     #[tokio::test]

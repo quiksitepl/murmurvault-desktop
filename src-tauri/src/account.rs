@@ -103,6 +103,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     let handle = app.clone();
     session.set_on_change(move |status| {
         let _ = handle.emit(SESSION_EVENT, status);
+        crate::unlock::on_session_change(&handle, status);
     });
     #[cfg(feature = "probe")]
     if std::env::var_os("MURMURVAULT_PROBE_TOKEN_STORE").is_some() {

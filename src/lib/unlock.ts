@@ -3,7 +3,17 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { VaultRef } from "./vaults";
 
 export type LockReason =
-  "manual" | "idle" | "screenLocked" | "sleep" | "sessionSwitch" | "quit" | "signedOut" | "keyChanged" | "removed";
+  | "manual"
+  | "idle"
+  | "screenLocked"
+  | "sleep"
+  | "sessionSwitch"
+  | "quit"
+  | "signedOut"
+  | "keyChanged"
+  | "removed"
+  | "restricted"
+  | "lockWatchStopped";
 
 export type KeyringChange =
   { what: "unlocked"; vault: VaultRef } | { what: "locked"; vault: VaultRef; reason: LockReason };

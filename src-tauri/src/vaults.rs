@@ -4,10 +4,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use murmurvault_client::types::{ApiTeamVault, ApiVault, TeamCan, VaultKind, VaultRef};
 use murmurvault_client::Session;
+use murmurvault_vault::keyring::Changes;
 use murmurvault_vault::sync::Change;
 use murmurvault_vault::{ApiRemote, Cache, Keyring, LockReason, SyncError, Syncer};
 use serde::Serialize;
@@ -29,6 +30,20 @@ pub struct Vaults {
     pub(crate) session: Arc<Session>,
     store: Arc<CacheStore>,
     last_focus_refresh: AtomicI64,
+    /// Locks made by the sign-out wiper under the session lock, announced
+    /// once it is released ([`crate::unlock::on_session_change`]).
+    held_locks: Arc<Mutex<Changes>>,
+}
+
+impl Vaults {
+    pub(crate) fn take_held_locks(&self) -> Changes {
+        std::mem::take(
+            &mut *self
+                .held_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }
 
 impl From<SyncError> for CommandError {
@@ -156,8 +171,13 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     // Sign-out, 401: every key goes with the account data. Keys first (the
     // wipers run in order), so they go at once and lock as `signedOut`.
     let wipe = keyring.clone();
+    let held_locks: Arc<Mutex<Changes>> = Arc::default();
+    let held = held_locks.clone();
     session.add_wiper("keyring", move || {
-        wipe.lock_all(LockReason::SignedOut);
+        let changes = wipe.lock_all_quiet(LockReason::SignedOut);
+        held.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(changes);
         Ok(())
     });
     let wipe = store.clone();
@@ -182,6 +202,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         session,
         store,
         last_focus_refresh: AtomicI64::new(0),
+        held_locks,
     });
     crate::unlock::start_timers(app);
     Ok(())

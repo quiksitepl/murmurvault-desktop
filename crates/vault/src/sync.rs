@@ -404,7 +404,11 @@ impl<R: Remote> Syncer<R> {
                 // Vaults with a newer committed change keep it: this list
                 // is older for them.
                 let skip = self.newer_than(ticket);
-                let write = self.cache.write_lists(owner, vaults, team, &skip)?;
+                let write = self.cache.write_lists(owner, vaults, team, &skip).inspect_err(|_| {
+                    // The answer still stands: what it took away goes
+                    // (keys evicted, no unlock) until a write reconciles it.
+                    self.cache.deny_lists(vaults, team);
+                })?;
                 // Only after the commit: a failed write records nothing.
                 self.record(ticket, write.written);
                 // Narrowed access is a barrier as of now: a sync that
@@ -427,7 +431,7 @@ impl<R: Remote> Syncer<R> {
     fn team_off(&self, generation: u64) -> Result<()> {
         let removed = self
             .under(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
-                let removed = self.cache.drop_team()?;
+                let removed = self.cache.drop_team().inspect_err(|_| self.cache.deny_team())?;
                 self.record(self.ticket(), removed.iter().copied());
                 Ok(removed)
             })
@@ -473,8 +477,10 @@ impl<R: Remote> Syncer<R> {
     fn forget(&self, generation: u64, r: VaultRef) -> Result<()> {
         let removed = self
             .under(generation, || -> std::result::Result<bool, CacheError> {
-                let removed = self.cache.remove_vault(r)?;
+                // A barrier even if the removal isn't written: no sync
+                // already out may bring the vault back.
                 self.record(self.ticket(), [r]);
+                let removed = self.cache.remove_vault(r).inspect_err(|_| self.cache.deny_vault(r))?;
                 Ok(removed)
             })
             .ok_or(SyncError::SessionChanged)??;
@@ -970,6 +976,26 @@ mod tests {
             s.newer_than(old_sync).contains(&r),
             "no sync already out brings it back"
         );
+    }
+
+    #[tokio::test]
+    async fn a_revocation_the_cache_cannot_write_still_hides_the_vault() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![vault(1, 0)]), Ok(vec![vault(1, 0)])];
+        *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)]), Ok(vec![])];
+        *fake.syncs.lock().unwrap() = vec![Err(not_found())];
+        let (s, _) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        s.cache().fail_deletes("team_vaults");
+        s.cache().fail_deletes("vaults");
+        // The team list drops vault 4; the private vault answers 404.
+        assert!(s.refresh_lists().await.is_err());
+        assert!(s.sync(VaultRef::private(1)).await.is_err());
+        let lists = s.lists().unwrap();
+        assert!(lists.team_vaults.is_empty());
+        assert!(lists.vaults.is_empty());
+        assert!(s.cache().snapshot(VaultRef::team(4)).unwrap().is_none());
+        assert!(s.cache().snapshot(VaultRef::private(1)).unwrap().is_none());
     }
 
     #[tokio::test]

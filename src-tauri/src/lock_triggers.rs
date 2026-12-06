@@ -1,8 +1,10 @@
 //! OS events that lock every vault (plan Q14): screen lock, system sleep,
 //! user switch. Quit is handled where the app exits (`lib.rs`).
 //!
-//! - macOS: `com.apple.screenIsLocked` (distributed), and the workspace's
-//!   `WillSleep` and `SessionDidResignActive` (fast user switching).
+//! - macOS: `com.apple.screenIsLocked` (distributed, delivered immediately
+//!   even while the app is in the background, when AppKit suspends normal
+//!   distributed delivery), and the workspace's `WillSleep` and
+//!   `SessionDidResignActive` (fast user switching).
 //! - Windows: a hidden window on its own thread registered for session
 //!   notifications (`WTS_SESSION_LOCK`, console/remote disconnect, logoff)
 //!   and suspend (`PBT_APMSUSPEND`). Session notifications can't be
@@ -37,10 +39,62 @@ mod imp {
 
     use block2::RcBlock;
     use murmurvault_vault::LockReason;
+    use objc2::rc::Retained;
+    use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass};
     use objc2_app_kit::{NSWorkspace, NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification};
-    use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSString};
+    use objc2_foundation::{
+        NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationSuspensionBehavior,
+        NSObject, NSObjectProtocol, NSString,
+    };
 
     use super::OnLock;
+
+    struct ScreenLockIvars {
+        on_lock: Arc<OnLock>,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; no Drop impl.
+        #[unsafe(super = NSObject)]
+        #[ivars = ScreenLockIvars]
+        struct ScreenLockObserver;
+
+        unsafe impl NSObjectProtocol for ScreenLockObserver {}
+
+        impl ScreenLockObserver {
+            #[unsafe(method(screenLocked:))]
+            fn screen_locked(&self, _notification: &NSNotification) {
+                (self.ivars().on_lock)(LockReason::ScreenLocked);
+            }
+        }
+    );
+
+    /// The screen lock comes from another process. AppKit suspends
+    /// distributed delivery while the app is inactive (in the tray, most of
+    /// the time) and a block observer would only hear of the lock once the
+    /// app is activated again, so this one is registered with
+    /// `DeliverImmediately`, which only the selector form takes.
+    fn observe_screen_lock(on_lock: &Arc<OnLock>) {
+        let observer = ScreenLockObserver::alloc().set_ivars(ScreenLockIvars {
+            on_lock: on_lock.clone(),
+        });
+        // SAFETY: NSObject's init.
+        let observer: Retained<ScreenLockObserver> = unsafe { msg_send![super(observer), init] };
+        let name = NSString::from_str("com.apple.screenIsLocked");
+        // SAFETY: the selector exists on the observer with the expected
+        // signature (one NSNotification argument).
+        unsafe {
+            NSDistributedNotificationCenter::defaultCenter().addObserver_selector_name_object_suspensionBehavior(
+                &observer,
+                sel!(screenLocked:),
+                Some(&name),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
+        }
+        // The center doesn't retain observers: this one lives for the process.
+        std::mem::forget(observer);
+    }
 
     fn observe(center: &NSNotificationCenter, name: &NSString, on_lock: &Arc<OnLock>, reason: LockReason) {
         let on_lock = on_lock.clone();
@@ -58,13 +112,7 @@ mod imp {
 
     pub fn watch(on_lock: OnLock) {
         let on_lock = Arc::new(on_lock);
-        let distributed = NSDistributedNotificationCenter::defaultCenter();
-        observe(
-            &distributed,
-            &NSString::from_str("com.apple.screenIsLocked"),
-            &on_lock,
-            LockReason::ScreenLocked,
-        );
+        observe_screen_lock(&on_lock);
         let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
         // SAFETY: AppKit's exported notification-name constants.
         let (sleep, resign) = unsafe {
@@ -172,6 +220,15 @@ mod imp {
         }
     }
 
+    /// The message loop ended: nothing would lock on a screen lock any
+    /// more. Unlocks are refused from now on and every vault locks (which
+    /// also supersedes unlocks in flight).
+    fn stopped() {
+        READY.store(false, Ordering::Release);
+        note("loop_ended", FAILURES.load(Ordering::Acquire));
+        fire(LockReason::LockWatchStopped);
+    }
+
     fn fire(reason: LockReason) {
         if let Some(cb) = ON_LOCK.get() {
             cb(reason);
@@ -243,10 +300,18 @@ mod imp {
                     note("suspend_registration_failed", 1);
                 }
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                loop {
+                    // 0: WM_QUIT; -1: error (invalid arguments, nothing to
+                    // retry). Either way the watcher is gone.
+                    match GetMessageW(&mut msg, None, 0, 0).0 {
+                        0 | -1 => break,
+                        _ => {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
                 }
+                stopped();
             }
         });
     }

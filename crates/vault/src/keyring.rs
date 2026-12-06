@@ -87,6 +87,12 @@ pub enum LockReason {
     KeyChanged,
     /// The server stopped listing the vault.
     Removed,
+    /// The account was frozen (pending deletion) or this app version must
+    /// be updated: no vault stays open until that is resolved.
+    Restricted,
+    /// The OS lock watcher stopped (Windows): a screen lock would go
+    /// unnoticed, so nothing stays unlocked.
+    LockWatchStopped,
 }
 
 /// A change for the UI.
@@ -435,14 +441,38 @@ impl Keyring {
     /// The vault's access narrowed (the cache dropped its rows): lock it and
     /// supersede any unlock of it in flight. For the cache, under its lock.
     pub fn invalidate_quiet(&self, r: VaultRef) -> Changes {
+        self.evict_quiet(r, LockReason::KeyChanged)
+    }
+
+    /// Lock the vault for `reason` and supersede any unlock of it in
+    /// flight, announcing nothing yet. For callers holding the session or
+    /// cache lock.
+    pub fn evict_quiet(&self, r: VaultRef, reason: LockReason) -> Changes {
         let (was, mut changes) = self.live_quiet(|inner| inner.evict(r));
         if was {
-            changes.push(KeyringChange::Locked {
-                vault: r,
-                reason: LockReason::KeyChanged,
-            });
+            changes.push(KeyringChange::Locked { vault: r, reason });
         }
         changes
+    }
+
+    /// [`Self::lock_all`] for a caller holding the session lock (sign-out
+    /// wipers): the changes are announced by the caller once it lets go.
+    pub fn lock_all_quiet(&self, reason: LockReason) -> Changes {
+        let mut refs: Vec<VaultRef> = {
+            let mut inner = self.lock_inner();
+            inner.era += 1;
+            inner.vaults.drain().map(|(r, _)| r).collect()
+        };
+        refs.sort();
+        refs.into_iter()
+            .map(|vault| KeyringChange::Locked { vault, reason })
+            .collect()
+    }
+
+    /// Whether an unlock that took `ticket` may still be adopted (nothing
+    /// locked the vault since). Checked before queued slow work starts.
+    pub fn is_current(&self, ticket: Ticket) -> bool {
+        self.lock_inner().epoch(ticket.vault) == ticket.epoch
     }
 
     /// Read the vault's index. `None` when locked or not built yet.
@@ -510,13 +540,15 @@ impl Keyring {
     /// Lock everything (screen lock, sleep, quit, sign-out) and invalidate
     /// every unlock in flight.
     pub fn lock_all(&self, reason: LockReason) -> Vec<VaultRef> {
-        let mut refs: Vec<VaultRef> = {
-            let mut inner = self.lock_inner();
-            inner.era += 1;
-            inner.vaults.drain().map(|(r, _)| r).collect()
-        };
-        refs.sort();
-        self.emit(refs.iter().map(|&vault| KeyringChange::Locked { vault, reason }));
+        let changes = self.lock_all_quiet(reason);
+        let refs = changes
+            .iter()
+            .filter_map(|c| match c {
+                KeyringChange::Locked { vault, .. } => Some(*vault),
+                KeyringChange::Unlocked { .. } => None,
+            })
+            .collect();
+        self.emit(changes);
         refs
     }
 
@@ -861,6 +893,19 @@ pub(crate) mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn a_ticket_stops_being_current_once_the_vault_locks() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let t = k.begin(r);
+        assert!(k.is_current(t));
+        k.lock(r, LockReason::Manual);
+        assert!(!k.is_current(t));
+        let t = k.begin(r);
+        assert!(k.lock_all_quiet(LockReason::SignedOut).is_empty());
+        assert!(!k.is_current(t), "lock all supersedes every unlock in flight");
     }
 
     #[test]

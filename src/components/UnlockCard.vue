@@ -98,8 +98,14 @@ const lock = async () => {
   await reload();
 };
 
-const search = async () => {
+/** Re-run the search (after a lock or sync too: no activity of its own). */
+/** Typing in the search box is activity in the open vault. */
+const typed = () => {
   touch(selected.value);
+  void search();
+};
+
+const search = async () => {
   const mine = ++searches;
   const found = query.value.trim() ? await vaultSearch(query.value).catch(() => []) : [];
   if (mine === searches) hits.value = found;
@@ -171,7 +177,7 @@ onBeforeUnmount(() => unlisteners.forEach((u) => u()));
       </template>
     </div>
     <div class="mt-3 flex gap-2">
-      <input v-model="query" data-test="unlock-search" placeholder="Search unlocked vaults" @input="search" />
+      <input v-model="query" data-test="unlock-search" placeholder="Search unlocked vaults" @input="typed" />
       <button @click="vaultLockAll().then(reload)">Lock all</button>
     </div>
     <ul data-test="unlock-hits">

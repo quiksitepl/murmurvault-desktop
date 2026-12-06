@@ -144,6 +144,35 @@ describe("UnlockCard", () => {
     expect(w.find("[data-test=unlock-hits]").text()).not.toContain("GitHub");
   });
 
+  it("restarts the idle timer on typing, never on a background sync", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      backend();
+      const w = mount(UnlockCard);
+      await flushPromises();
+      await w.get("[data-test=unlock-select]").trigger("click");
+      await flushPromises();
+      await w.get("[data-test=unlock-passphrase]").setValue("right");
+      await w.get("form").trigger("submit");
+      await flushPromises();
+      const touches = () => invoke.mock.calls.filter(([c]) => c === "vault_touch").length;
+      const before = touches();
+      // Syncs every 5 min: none of them is activity.
+      for (let i = 0; i < 3; i++) {
+        vi.setSystemTime(Date.now() + 5 * 60_000);
+        listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
+        await flushPromises();
+      }
+      expect(touches()).toBe(before);
+      vi.setSystemTime(Date.now() + 60_000);
+      await w.get("[data-test=unlock-search]").setValue("git");
+      await flushPromises();
+      expect(touches()).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows why a vault locked", async () => {
     backend();
     const w = mount(UnlockCard);
