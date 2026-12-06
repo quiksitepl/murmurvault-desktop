@@ -586,6 +586,13 @@ impl Drop for InFlight {
     }
 }
 
+/// Whether the clipboard can hold `text` whole. Windows `CF_UNICODETEXT`
+/// ends at the first NUL: readers would paste a prefix. Checked before the
+/// clipboard is taken, so a copy bound to fail leaves it alone.
+pub fn can_hold(text: &str) -> bool {
+    !cfg!(windows) || !text.contains('\0')
+}
+
 /// Take the clipboard for a sensitive copy, with no app lock held (this is
 /// the part that may wait). Never done without a worker to clear it, nor
 /// once quit has started.
@@ -755,17 +762,18 @@ fn outstanding_in(slot: &Option<Pending>) -> Option<u64> {
         .or_else(|| in_flight().iter().max().copied())
 }
 
-/// Quit was asked for: from now on no copy is admitted (until a clear for
-/// quit gives up, [`clear_for_quit`]). What is left to clear, if anything:
-/// the id of the write still pending or of the latest copy in progress.
+/// Quit was asked for: from now on no copy is admitted (until the quit
+/// attempt is over, [`reopen_after_quit`]). What is left to clear, if
+/// anything: the id of the write still pending or of the latest copy in
+/// progress.
 pub fn close_for_quit() -> Option<u64> {
     let slot = pending();
     QUITTING.store(true, Ordering::SeqCst);
     outstanding_in(&slot)
 }
 
-/// Quit won't happen after all (its clear couldn't even start): copies
-/// are admitted again.
+/// The quit attempt is over without quitting (its clear failed or couldn't
+/// start): copies are admitted again. Called by whoever owns the attempt.
 pub fn reopen_after_quit() {
     let _slot = pending();
     QUITTING.store(false, Ordering::SeqCst);
@@ -782,9 +790,9 @@ const QUIT_WAIT: Duration = Duration::from_secs(10);
 /// blocks (another app's delayed rendering can take 30 s) never holds the
 /// warning back. Called off the main thread while the event loop still
 /// runs: on Windows `EmptyClipboard` waits for our window (the clipboard
-/// owner) to handle `WM_DESTROYCLIPBOARD`. On failure, copies are admitted
-/// again and the result is the id of the write still pending, or of the
-/// latest copy still in progress.
+/// owner) to handle `WM_DESTROYCLIPBOARD`. On failure, the id of the write
+/// still pending, or of the latest copy still in progress; copies stay
+/// refused until the quit attempt is over ([`reopen_after_quit`]).
 pub fn clear_for_quit() -> Result<(), u64> {
     let deadline = Instant::now() + QUIT_WAIT;
     let mut slot = pending();
@@ -804,7 +812,6 @@ pub fn clear_for_quit() -> Result<(), u64> {
             None => {}
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
-            QUITTING.store(false, Ordering::SeqCst);
             return Err(outstanding_in(&slot).unwrap_or(0));
         };
         slot = CHANGED

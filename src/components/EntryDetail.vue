@@ -87,11 +87,22 @@ const toggle = async (key: string) => {
 let copies = 0;
 
 const copy = async (key: string) => {
+  const unlock = entry.value?.unlock;
+  if (unlock == null) return;
   error.value = null;
+  // The last confirmation is about the previous value: never let it stand for this copy.
+  notice.value = null;
   clearTimeout(noticeTimer);
   const mine = ++copies;
   try {
-    const { clearAfterSecs } = await vaultEntryCopy(props.vault, props.item.id, props.item.revision, key);
+    const { clearAfterSecs } = await vaultEntryCopy(
+      props.vault,
+      props.item.id,
+      props.item.revision,
+      unlock,
+      key,
+      () => alive,
+    );
     if (!alive || mine !== copies) return;
     notice.value =
       clearAfterSecs > 0

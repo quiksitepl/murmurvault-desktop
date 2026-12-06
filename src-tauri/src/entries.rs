@@ -137,6 +137,9 @@ pub struct EntryView {
     pub kind: String,
     pub name: String,
     pub revision: String,
+    /// The unlock these fields were read under (soft entries): a copy asked
+    /// from this view happens only under that same unlock.
+    pub unlock: Option<u64>,
     /// Soft entries only; a top entry's fields stay sealed.
     pub fields: Vec<FieldView>,
 }
@@ -166,10 +169,11 @@ pub fn vault_entry(
             kind: item.kind.clone(),
             name: item.name.expose().to_string(),
             revision,
+            unlock: None,
             fields: Vec::new(),
         });
     }
-    let record = with_record(&vaults, vault, id, &revision, |record, _| Ok(record))?;
+    let (record, unlock) = with_record(&vaults, vault, id, &revision, |record, unlock| Ok((record, unlock)))?;
     let fields = fields_of(&record.kind)
         .iter()
         .map(|&(key, secret)| {
@@ -192,6 +196,7 @@ pub fn vault_entry(
         kind: record.kind.clone(),
         name: record.name.expose().to_string(),
         revision,
+        unlock: Some(unlock),
         fields,
     })
 }
@@ -221,16 +226,19 @@ pub struct Copied {
 /// Copy one field to the clipboard as sensitive, without the value
 /// passing through the webview. `E_NOTHING_TO_COPY` for an empty field.
 ///
+/// `unlock` is the one the entry view was read under (`EntryView::unlock`):
+/// a copy asked from a view of an earlier unlock never happens, even if the
+/// vault was unlocked again since and the row is unchanged.
+///
 /// Off the main thread (`async`), in three steps:
 /// 1. Under the session, cache and keyring locks, the row is checked (still
-///    unlocked, same revision, field not empty) and the unlock noted. A copy
-///    that can't happen leaves the clipboard alone.
+///    under `unlock`, same revision, field not empty, a value the clipboard
+///    can hold). A copy that can't happen leaves the clipboard alone.
 /// 2. With no lock held, the clipboard is taken. That may wait for the
 ///    previous owner (`WM_DESTROYCLIPBOARD` on Windows) and for a clear in
 ///    progress.
 /// 3. Under the locks again, the row is read fresh and must still be under
-///    the noted unlock: a lock (and any re-unlock) during the wait ends the
-///    copy. The value is written, published and recorded, tied to that
+///    `unlock`: a lock (and any re-unlock) during the wait ends the copy. The value is written, published and recorded, tied to that
 ///    unlock, so a lock of it either comes first (nothing published) or
 ///    finds the record and clears the write (`clipboard::clear_from`).
 ///
@@ -243,13 +251,21 @@ pub fn vault_entry_copy<R: Runtime>(
     vault: VaultRef,
     id: u64,
     revision: String,
+    unlock: u64,
     field: String,
 ) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
-    let unlock = with_record(&vaults, vault, id, &revision, |record, unlock| {
+    with_record(&vaults, vault, id, &revision, |record, now| {
+        if now != unlock {
+            // The view asking is from an earlier unlock.
+            return Err(CommandError::from(UnlockError::Superseded));
+        }
         let (value, _) = self::field(&record, &field)?;
-        value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
-        Ok(unlock)
+        let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
+        if !crate::clipboard::can_hold(value.expose()) {
+            return Err(error("E_CLIPBOARD"));
+        }
+        Ok(())
     })?;
     let mut copy = crate::clipboard::stage(window.as_ref()).map_err(|_| error("E_CLIPBOARD"))?;
     let published = with_record(&vaults, vault, id, &revision, |record, now| {

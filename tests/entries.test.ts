@@ -27,6 +27,7 @@ const login: Entry = {
   type: "login",
   name: "GitHub",
   revision: "r1",
+  unlock: 5,
   fields: [
     { key: "username", secret: false, empty: false, value: "ada" },
     { key: "password", secret: true, empty: false, value: null },
@@ -87,7 +88,7 @@ describe("EntryDetail", () => {
     await flushPromises();
     await w.get("[data-test=copy-password]").trigger("click");
     await flushPromises();
-    expect(calls("vault_entry_copy")).toEqual([{ vault, id: 7, revision: "r1", field: "password" }]);
+    expect(calls("vault_entry_copy")).toEqual([{ vault, id: 7, revision: "r1", unlock: 5, field: "password" }]);
     expect(calls("vault_entry_reveal")).toEqual([]);
     expect(w.get("[data-test=notice]").text()).toBe(
       "Copied. MurmurVault will try to clear it from the clipboard in 30 s unless you copy something else.",
@@ -163,6 +164,38 @@ describe("EntryDetail", () => {
     await flushPromises();
     expect(w.find("[data-test=entry-error]").exists()).toBe(false);
     expect(w.get("[data-test=notice]").text()).toContain("Copied.");
+  });
+
+  it("never runs a queued copy once its view is gone", async () => {
+    backend();
+    const first = mountDetail();
+    await flushPromises();
+    let answer: (v: unknown) => void = () => {};
+    invoke.mockImplementation(() => new Promise((ok) => (answer = ok)));
+    await first.get("[data-test=copy-password]").trigger("click");
+    await first.get("[data-test=copy-username]").trigger("click");
+    // The view goes (vault locked) while the username copy waits its turn.
+    first.unmount();
+    answer({ clearAfterSecs: 30 });
+    await flushPromises();
+    expect(calls("vault_entry_copy").map((a) => a.field)).toEqual(["password"]);
+  });
+
+  it("drops the previous confirmation as soon as another copy starts", async () => {
+    backend();
+    const w = mountDetail();
+    await flushPromises();
+    await w.get("[data-test=copy-password]").trigger("click");
+    await flushPromises();
+    expect(w.find("[data-test=notice]").exists()).toBe(true);
+    let answer: (v: unknown) => void = () => {};
+    invoke.mockImplementation(() => new Promise((ok) => (answer = ok)));
+    await w.get("[data-test=copy-username]").trigger("click");
+    await flushPromises();
+    expect(w.find("[data-test=notice]").exists()).toBe(false);
+    // Settled, so the shared copy queue moves on for later tests.
+    answer({ clearAfterSecs: 30 });
+    await flushPromises();
   });
 
   it("a late reveal never undoes Hide", async () => {

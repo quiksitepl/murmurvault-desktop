@@ -12,8 +12,7 @@
 //! macOS Cmd+Q and restarts end the process without an exit request; the
 //! exit hook clears there ([`clipboard::clear_pending_now`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauri::{AppHandle, Emitter, ExitRequestApi, Runtime};
 
@@ -21,62 +20,77 @@ use crate::{clipboard, shell, unlock};
 
 pub const CLEAR_FAILED_EVENT: &str = "clipboard-clear-failed";
 
-/// The write the user was told couldn't be cleared: the next quit with
-/// that same write pending goes through, once.
-static WARNED: Mutex<Option<u64>> = Mutex::new(None);
-/// A clear for quit is in progress (until its warning is shown); further
-/// requests just wait for it.
-static CLEARING: AtomicBool = AtomicBool::new(false);
+/// One quit attempt at a time. Its owner (the request that started it, or
+/// its worker) ends it under this lock: the warning, the flag and copy
+/// admission change together, so a quit asked meanwhile either waits for
+/// the attempt or sees it over, never half.
+struct Attempt {
+    /// A clear for quit is in progress (until its warning is shown);
+    /// further requests just wait for it.
+    clearing: bool,
+    /// The write the user was told couldn't be cleared: the next quit with
+    /// that same write pending goes through, once.
+    warned: Option<u64>,
+}
 
-fn warned() -> std::sync::MutexGuard<'static, Option<u64>> {
-    WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+static ATTEMPT: Mutex<Attempt> = Mutex::new(Attempt {
+    clearing: false,
+    warned: None,
+});
+
+fn attempt() -> MutexGuard<'static, Attempt> {
+    ATTEMPT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The attempt failed: the user is told, then (the warning is out, and not
+/// under the lock: showing the window may involve the main thread) the
+/// attempt ends: the write is named, and copies are admitted again.
+fn give_up<R: Runtime>(app: &AppHandle<R>, failed: u64) {
+    shell::show_main(app);
+    let _ = app.emit(CLEAR_FAILED_EVENT, ());
+    let mut state = attempt();
+    // Only now may a quit leave a value, and only the one the warning is
+    // about: a copy made since is cleared as usual.
+    state.warned = Some(failed);
+    state.clearing = false;
+    clipboard::reopen_after_quit();
 }
 
 pub fn requested<R: Runtime>(app: &AppHandle<R>, api: &ExitRequestApi, code: Option<i32>) {
     unlock::lock_all(app, murmurvault_vault::LockReason::Quit);
+    let mut state = attempt();
     // No copy starts from here on, and one still in progress counts: its
     // write may already be out.
     let Some(id) = clipboard::close_for_quit() else {
         return;
     };
-    if CLEARING.load(Ordering::SeqCst) {
+    if state.clearing {
         api.prevent_exit();
         return;
     }
-    {
-        let mut warned = warned();
-        if *warned == Some(id) {
-            // Told about this very value; quitting again leaves it.
-            *warned = None;
-            return;
-        }
-    }
-    api.prevent_exit();
-    if CLEARING.swap(true, Ordering::SeqCst) {
+    if state.warned == Some(id) {
+        // Told about this very value; quitting again leaves it.
+        state.warned = None;
         return;
     }
+    api.prevent_exit();
+    state.clearing = true;
     let handle = app.clone();
-    let worker = std::thread::Builder::new().name("quit-clear".into()).spawn(move || {
-        let Err(failed) = clipboard::clear_for_quit() else {
-            CLEARING.store(false, Ordering::SeqCst);
-            handle.exit(code.unwrap_or(0));
-            return;
-        };
-        shell::show_main(&handle);
-        let _ = handle.emit(CLEAR_FAILED_EVENT, ());
-        // Only now (the warning is out) may a quit leave a value, and only
-        // the one the warning is about: a copy made since is cleared as usual.
-        *warned() = Some(failed);
-        CLEARING.store(false, Ordering::SeqCst);
-    });
+    let worker =
+        std::thread::Builder::new()
+            .name("quit-clear".into())
+            .spawn(move || match clipboard::clear_for_quit() {
+                Ok(()) => {
+                    attempt().clearing = false;
+                    handle.exit(code.unwrap_or(0));
+                }
+                Err(failed) => give_up(&handle, failed),
+            });
+    drop(state);
     if worker.is_err() {
         // No worker to clear off the main thread: stay up and say so, like a
         // clear that failed. Quitting again leaves this value (the exit hook
         // still tries once).
-        shell::show_main(app);
-        let _ = app.emit(CLEAR_FAILED_EVENT, ());
-        *warned() = Some(id);
-        CLEARING.store(false, Ordering::SeqCst);
-        clipboard::reopen_after_quit();
+        give_up(app, id);
     }
 }

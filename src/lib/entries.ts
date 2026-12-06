@@ -18,6 +18,8 @@ export type Entry = {
   name: string;
   /** The revision (`Item.revision`) these fields belong to. */
   revision: string;
+  /** The unlock they were read under (soft entries): copies from this view need that same unlock. */
+  unlock: number | null;
   /** Empty for a top entry: its values stay sealed. */
   fields: EntryField[];
 };
@@ -41,14 +43,22 @@ let copyAsks = 0;
 /**
  * Copy a field as sensitive: Rust decrypts and writes the clipboard; the value never comes here.
  * Copies run one at a time, in click order, across every entry view: the clipboard ends up with
- * the latest click's value. A copy still waiting when a newer one is asked for never runs
- * (`E_SUPERSEDED`).
+ * the latest click's value. A copy still waiting when a newer one is asked for, or when `wanted`
+ * says its view is gone, never runs (`E_SUPERSEDED`). `unlock` is the entry view's
+ * (`Entry.unlock`): Rust refuses the copy under any other unlock.
  */
-export const vaultEntryCopy = (vault: VaultRef, id: number, revision: string, field: string): Promise<Copied> => {
+export const vaultEntryCopy = (
+  vault: VaultRef,
+  id: number,
+  revision: string,
+  unlock: number,
+  field: string,
+  wanted: () => boolean = () => true,
+): Promise<Copied> => {
   const mine = ++copyAsks;
   const run = copyQueue.then(() => {
-    if (mine !== copyAsks) throw { code: "E_SUPERSEDED", status: 0, message: null };
-    return invoke<Copied>("vault_entry_copy", { vault, id, revision, field });
+    if (mine !== copyAsks || !wanted()) throw { code: "E_SUPERSEDED", status: 0, message: null };
+    return invoke<Copied>("vault_entry_copy", { vault, id, revision, unlock, field });
   });
   copyQueue = run.catch(() => undefined);
   return run;
