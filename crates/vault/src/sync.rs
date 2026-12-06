@@ -23,10 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use murmurvault_client::types::{ApiTeamVault, ApiVault, VaultKind, VaultRef, VaultSync};
-use murmurvault_client::{ApiError, Session};
+use murmurvault_client::{ApiError, ErrorCode, Session};
 use serde::Serialize;
 
-use crate::cache::{Cache, CacheError};
+use crate::cache::{Cache, CacheError, TeamList};
 
 /// Why a list refresh or a sync didn't land.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,28 +354,33 @@ impl<R: Remote> Syncer<R> {
         let owner = self.owner(generation).ok_or(SyncError::SessionChanged)?;
         let ticket = self.ticket();
         let (vaults, team) = tokio::join!(self.remote.vaults(generation), self.remote.team_vaults(generation));
-        let team = match team {
-            Ok(list) => Some(list),
-            Err(e) if e.status == 404 => None,
-            Err(e) => return Err(self.failed(generation, e)),
+        let team = match &team {
+            Ok(list) => Ok(TeamList::Rows(list)),
+            Err(e) if e.status == 404 => Ok(TeamList::Off),
+            Err(e) => Err(e.clone()),
         };
-        let vaults = match vaults {
-            Ok(list) => list,
-            Err(e) => {
-                // The team answer stands on its own: apply it (removals,
-                // narrowed access, or team vaults off) rather than keep
-                // showing what it revoked, then report the private error.
-                match team {
-                    None => self.team_off(generation)?,
-                    Some(team) => {
-                        self.commit_lists(generation, ticket, &owner, None, Some(&team))?;
-                    }
-                }
-                return Err(self.failed(generation, e));
+        // Each half stands on its own: whichever answer arrived is applied
+        // (removals, narrowed access, team vaults off) rather than keep
+        // showing what it revoked; then the other half's error is reported.
+        match (vaults, team) {
+            (Ok(vaults), Ok(team)) => {
+                self.commit_lists(generation, ticket, &owner, Some(&vaults), team)?;
+                Ok(true)
             }
-        };
-        self.commit_lists(generation, ticket, &owner, Some(&vaults), team.as_deref())?;
-        Ok(true)
+            (Ok(vaults), Err(e)) => {
+                self.commit_lists(generation, ticket, &owner, Some(&vaults), TeamList::Keep)?;
+                Err(self.failed(generation, e))
+            }
+            (Err(e), Ok(TeamList::Off)) => {
+                self.team_off(generation)?;
+                Err(self.failed(generation, e))
+            }
+            (Err(e), Ok(team)) => {
+                self.commit_lists(generation, ticket, &owner, None, team)?;
+                Err(self.failed(generation, e))
+            }
+            (Err(e), Err(_)) => Err(self.failed(generation, e)),
+        }
     }
 
     /// Write a list answer under the session at `generation`, record its
@@ -386,7 +391,7 @@ impl<R: Remote> Syncer<R> {
         ticket: u64,
         owner: &str,
         vaults: Option<&[ApiVault]>,
-        team: Option<&[ApiTeamVault]>,
+        team: TeamList<'_>,
     ) -> Result<()> {
         let removed = self
             .session
@@ -521,28 +526,45 @@ impl<R: Remote> Syncer<R> {
                     other => other.map_err(|e| self.failed(generation, e))?,
                 };
                 if sync.vault.id != r.id {
-                    return Err(ApiError::new(murmurvault_client::ErrorCode::BadResponse).into());
+                    return Err(ApiError::new(ErrorCode::BadResponse).into());
                 }
                 self.commit_sync(generation, ticket, r, || self.cache.apply_sync(&sync, now))
             }
             VaultKind::Team => {
-                // Always a full sync: the server's cursor follows entry
-                // updates only, so a grant of an older entry or a changed
-                // access scope (new key seal/wrap on old rows) would never
-                // arrive as a delta.
-                let sync = match self.remote.team_sync(generation, r.id, None).await {
-                    Err(e) if not_found(&e) => {
-                        self.forget(generation, r)?;
-                        return Err(e.into());
-                    }
-                    other => other.map_err(|e| self.failed(generation, e))?,
-                };
-                if sync.vault.id != r.id {
-                    return Err(ApiError::new(murmurvault_client::ErrorCode::BadResponse).into());
-                }
+                let sync = self.team_full_sync(generation, r).await?;
                 self.commit_sync(generation, ticket, r, || self.cache.apply_team_sync(&sync, now))
             }
         }
+    }
+
+    /// A full team sync (always: the server's cursor follows entry updates
+    /// only, so a grant of an older entry or a changed access scope, a new
+    /// key seal/wrap on old rows, would never arrive as a delta), checked
+    /// for consistency and asked once more when it isn't.
+    ///
+    /// The server builds the rows and live ids in one transaction but the
+    /// membership's counts outside it; a grant removed in between yields a
+    /// revoked row next to the already-lowered count, and once committed
+    /// that count would stop later list refreshes from noticing the
+    /// change. An answer whose rows don't match its own counts is never
+    /// committed.
+    async fn team_full_sync(&self, generation: u64, r: VaultRef) -> Result<VaultSync<ApiTeamVault>> {
+        for _ in 0..2 {
+            let sync = match self.remote.team_sync(generation, r.id, None).await {
+                Err(e) if e.status == 404 => {
+                    self.forget(generation, r)?;
+                    return Err(e.into());
+                }
+                other => other.map_err(|e| self.failed(generation, e))?,
+            };
+            if sync.vault.id != r.id {
+                return Err(ApiError::new(ErrorCode::BadResponse).into());
+            }
+            if team_sync_consistent(&sync) {
+                return Ok(sync);
+            }
+        }
+        Err(ApiError::new(ErrorCode::BadResponse).into())
     }
 
     /// Apply a sync answer under the session lock, unless a newer change
@@ -569,6 +591,19 @@ impl<R: Remote> Syncer<R> {
             .ok_or(SyncError::SessionChanged)?
             .map_err(SyncError::from)
     }
+}
+
+/// A full team sync carries every visible row: the rows, the live ids and
+/// the membership's counts must all agree.
+fn team_sync_consistent(sync: &VaultSync<ApiTeamVault>) -> bool {
+    let rows: HashSet<u64> = sync.secrets.iter().map(|s| s.id).collect();
+    let live: HashSet<u64> = sync.live_ids.iter().copied().collect();
+    let top = sync.secrets.iter().filter(|s| s.tier == "top").count() as u64;
+    rows.len() == sync.secrets.len()
+        && live.len() == sync.live_ids.len()
+        && rows == live
+        && sync.live_ids.len() as u64 == sync.vault.secrets_total
+        && top == sync.vault.state.top_secrets_total
 }
 
 fn unix_now() -> i64 {
@@ -840,8 +875,13 @@ mod tests {
     #[tokio::test]
     async fn a_sync_older_than_a_membership_change_is_dropped_and_asked_again() {
         let fake = Arc::new(Fake::default());
+        let mut whole = team_vault(4);
+        whole.secrets_total = 3;
+        whole.state.top_secrets_total = 0;
         let mut narrowed = team_vault(4);
         narrowed.scope = "selected".into();
+        narrowed.secrets_total = 1;
+        narrowed.state.top_secrets_total = 0;
         *fake.vaults.lock().unwrap() = vec![Ok(vec![]), Ok(vec![])];
         *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)]), Ok(vec![narrowed.clone()])];
         let tsync = |v: ApiTeamVault, ids: Vec<u64>| VaultSync {
@@ -851,7 +891,7 @@ mod tests {
             cursor: Some("c".into()),
         };
         // First answer: the old (whole-vault) scope; second: selected only.
-        *fake.team_syncs.lock().unwrap() = vec![Ok(tsync(team_vault(4), vec![1, 2, 3])), Ok(tsync(narrowed, vec![2]))];
+        *fake.team_syncs.lock().unwrap() = vec![Ok(tsync(whole, vec![1, 2, 3])), Ok(tsync(narrowed, vec![2]))];
         let (s, _) = syncer(&fake);
         s.refresh_lists().await.unwrap();
         *fake.sync_delay.lock().unwrap() = Some(Duration::from_millis(100));
@@ -948,8 +988,11 @@ mod tests {
         let fake = Arc::new(Fake::default());
         *fake.vaults.lock().unwrap() = vec![Ok(vec![])];
         *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)])];
+        let mut v = team_vault(4);
+        v.secrets_total = 1;
+        v.state.top_secrets_total = 0;
         let tsync = |cursor: &str| VaultSync {
-            vault: team_vault(4),
+            vault: v.clone(),
             secrets: vec![soft(1, "a")],
             live_ids: vec![1],
             cursor: Some(cursor.into()),
@@ -1002,12 +1045,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_errors_other_than_team_404_write_nothing() {
+    async fn a_team_list_error_still_applies_the_private_list() {
         let fake = Arc::new(Fake::default());
-        *fake.vaults.lock().unwrap() = vec![Ok(vec![vault(1, 0)])];
-        *fake.team.lock().unwrap() = vec![Err(ApiError::with_status(ErrorCode::Server, 500))];
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![vault(1, 0)]), Ok(vec![])];
+        *fake.team.lock().unwrap() = vec![
+            Ok(vec![team_vault(4)]),
+            Err(ApiError::with_status(ErrorCode::Server, 500)),
+        ];
         let (s, _) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        // The private vault was deleted on the web; the team list fails.
         assert!(matches!(s.refresh_lists().await, Err(SyncError::Api(e)) if e.status == 500));
-        assert!(s.lists().unwrap().vaults.is_empty());
+        let lists = s.lists().unwrap();
+        assert!(lists.vaults.is_empty(), "the private answer landed");
+        assert_eq!(lists.team_vaults.len(), 1, "team vaults kept as they were");
+        assert!(lists.team_available);
+    }
+
+    #[tokio::test]
+    async fn a_team_sync_whose_rows_disagree_with_its_counts_is_never_committed() {
+        let fake = Arc::new(Fake::default());
+        let mut v = team_vault(4);
+        v.scope = "selected".into();
+        v.secrets_total = 1;
+        v.state.top_secrets_total = 0;
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![])];
+        *fake.team.lock().unwrap() = vec![Ok(vec![v.clone()])];
+        let tsync = |ids: Vec<u64>| VaultSync {
+            vault: v.clone(),
+            secrets: ids.iter().map(|&i| soft(i, "a")).collect(),
+            live_ids: ids,
+            cursor: Some("c".into()),
+        };
+        // Rows read before a grant was removed, count after: asked again.
+        *fake.team_syncs.lock().unwrap() = vec![
+            Ok(tsync(vec![1, 2])),
+            Ok(tsync(vec![2])),
+            Ok(tsync(vec![1, 2])),
+            Ok(tsync(vec![1, 2])),
+        ];
+        let (s, _) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        let r = VaultRef::team(4);
+        assert!(s.sync(r).await.unwrap());
+        let ids: Vec<u64> = s.cache().secrets(r).unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![2]);
+        // Twice inconsistent: an error, and the cache keeps what it had.
+        assert_eq!(s.sync(r).await.unwrap_err().code(), "E_BAD_RESPONSE");
+        let ids: Vec<u64> = s.cache().secrets(r).unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![2]);
     }
 }
