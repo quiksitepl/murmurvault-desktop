@@ -221,13 +221,14 @@ pub struct Copied {
 /// Copy one field to the clipboard as sensitive, without the value
 /// passing through the webview. `E_NOTHING_TO_COPY` for an empty field.
 ///
-/// Off the main thread (`async`), and the clipboard is written with no
-/// session, cache or keyring lock held: writing waits for the previous
-/// owner (`WM_DESTROYCLIPBOARD` on Windows) and for a clear in progress. The
-/// value is read under the locks, written, then the row is read again under
-/// them: still unlocked under the same unlock and at the same revision, the
-/// write is recorded there, tied to this unlock, so the lock that ends it
-/// clears it (`clipboard::clear_from`). Otherwise it is cleared at once.
+/// Off the main thread (`async`). The clipboard is taken first, with no
+/// session, cache or keyring lock held: that may wait for the previous
+/// owner (`WM_DESTROYCLIPBOARD` on Windows) and for a clear in progress.
+/// Then, under the locks, the row is read fresh (still unlocked, same
+/// revision) and the value written and recorded, tied to this unlock: a
+/// lock of it either comes first (nothing written) or finds the record and
+/// clears the write (`clipboard::clear_from`). Last, outside the locks, the
+/// write is published (Windows: the clipboard closed).
 #[tauri::command(async)]
 pub fn vault_entry_copy<R: Runtime>(
     app: AppHandle<R>,
@@ -238,27 +239,19 @@ pub fn vault_entry_copy<R: Runtime>(
     field: String,
 ) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
-    let (text, unlock) = with_record(&vaults, vault, id, &revision, |record, unlock| {
+    let mut copy = crate::clipboard::stage(window.as_ref()).map_err(|_| error("E_CLIPBOARD"))?;
+    // Any failure from here drops `copy`: the clipboard is emptied again.
+    with_record(&vaults, vault, id, &revision, |record, unlock| {
         let (value, _) = self::field(&record, &field)?;
         let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
-        Ok((SecretString::new(value.expose().to_string()), unlock))
+        copy.fill(
+            SecretString::new(value.expose().to_string()),
+            CLIPBOARD_CLEAR_SECS,
+            Some((vault, unlock)),
+        )
+        .map_err(|_| error("E_CLIPBOARD"))
     })?;
-    let written = crate::clipboard::write(window.as_ref(), text).map_err(|_| error("E_CLIPBOARD"))?;
-    let mut written = Some(written);
-    let kept = with_record(&vaults, vault, id, &revision, |_, now| {
-        if now != unlock {
-            // Locked and unlocked again meanwhile: not this unlock's copy.
-            return Err(CommandError::from(UnlockError::Superseded));
-        }
-        if let Some(w) = written.take() {
-            w.keep(CLIPBOARD_CLEAR_SECS, Some((vault, unlock)));
-        }
-        Ok(())
-    });
-    if let Some(w) = written.take() {
-        w.discard();
-    }
-    kept?;
+    copy.finish().map_err(|_| error("E_CLIPBOARD"))?;
     Ok(Copied {
         clear_after_secs: CLIPBOARD_CLEAR_SECS,
     })

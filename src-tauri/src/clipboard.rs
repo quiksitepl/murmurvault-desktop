@@ -77,21 +77,49 @@ mod imp {
     /// Our write: the pasteboard change count it carries.
     pub type Mark = isize;
 
-    pub fn write<R: Runtime>(_window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
-        // Off the main thread there's no pool draining AppKit's autoreleased
-        // objects: one per call, so a long-lived thread never accumulates
-        // them.
-        let change_count = objc2::rc::autoreleasepool(|_| pasteboard_write(text.expose()))?;
-        drop(text);
-        Ok((
-            change_count,
-            json!({
-                "markers": [CONCEALED, TRANSIENT],
-                "current_host_only": true,
-                "change_count": change_count,
-                "clear_is_best_effort": true,
-            }),
-        ))
+    /// A write in the making. Nothing to take beforehand on macOS: the
+    /// pasteboard is written by [`Staged::fill`]. Dropped filled but not
+    /// finished, the write is cleared again.
+    pub struct Staged {
+        change_count: Option<isize>,
+    }
+
+    pub fn stage<R: Runtime>(_window: Option<&WebviewWindow<R>>) -> Result<Staged, String> {
+        Ok(Staged { change_count: None })
+    }
+
+    impl Staged {
+        /// Write the pasteboard (published now). The mark to clear it by.
+        pub fn fill(&mut self, text: SecretString) -> Result<Mark, String> {
+            // Off the main thread there's no pool draining AppKit's
+            // autoreleased objects: one per call, so a long-lived thread
+            // never accumulates them.
+            let change_count = objc2::rc::autoreleasepool(|_| pasteboard_write(text.expose()))?;
+            drop(text);
+            self.change_count = Some(change_count);
+            Ok(change_count)
+        }
+
+        pub fn finish(mut self) -> Result<(Mark, Value), String> {
+            let change_count = self.change_count.take().ok_or("E_NOT_FILLED")?;
+            Ok((
+                change_count,
+                json!({
+                    "markers": [CONCEALED, TRANSIENT],
+                    "current_host_only": true,
+                    "change_count": change_count,
+                    "clear_is_best_effort": true,
+                }),
+            ))
+        }
+    }
+
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            if let Some(ours) = self.change_count.take() {
+                objc2::rc::autoreleasepool(|_| clear_if_still_ours(&NSPasteboard::generalPasteboard(), ours));
+            }
+        }
     }
 
     /// Clear if nobody wrote since our own write (plan Q16).
@@ -297,62 +325,113 @@ mod imp {
         }
     }
 
-    pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
-        // CF_UNICODETEXT ends at the first NUL: readers would paste a prefix.
-        if text.expose().contains('\0') {
-            return Err("E_CLIPBOARD_NUL".into());
-        }
+    /// The clipboard opened by this thread and emptied (ours now), not yet
+    /// released. Taking it is what may wait (`EmptyClipboard` waits for the
+    /// previous owner to handle `WM_DESTROYCLIPBOARD`), so it is done before
+    /// any lock is held; nobody else can read or write it until
+    /// [`Staged::finish`] closes it. Dropped unfinished, it is emptied and
+    /// closed: nothing half-written, and nothing published by a drop.
+    pub struct Staged {
+        hwnd: Option<HWND>,
+        open: bool,
+        nonce: Option<[u8; 16]>,
+    }
+
+    pub fn stage<R: Runtime>(window: Option<&WebviewWindow<R>>) -> Result<Staged, String> {
         let hwnd = window.map(hwnd_of).transpose()?;
-        // Zeroed on every path out, an OpenClipboard failure included. Sized
-        // up front (UTF-16 never has more units than UTF-8 has bytes), so it
-        // never grows and leaves a copy behind in a freed block.
-        let mut wide: Zeroizing<Vec<u16>> = Zeroizing::new(Vec::with_capacity(text.expose().len() + 1));
-        wide.extend(text.expose().encode_utf16());
-        wide.push(0);
-        let mut nonce = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
-        // SAFETY: plain Win32 clipboard sequence, closed on every path below.
+        // SAFETY: plain Win32 clipboard call; closed by `finish` or `drop`.
         unsafe { OpenClipboard(hwnd) }.map_err(|e| format!("E_OPEN_CLIPBOARD {e}"))?;
-        let outcome = (|| {
-            // SAFETY: clipboard is open.
-            unsafe { EmptyClipboard() }.map_err(|e| format!("E_EMPTY {e}"))?;
-            // Markers first: a monitor that reacts to the first format must
-            // already see the exclusions. Any data marks the content as excluded
-            // from clipboard monitors; DWORD 0 = not in Win+V history / not
-            // synced to the cloud clipboard.
-            set_format(register("ExcludeClipboardContentFromMonitorProcessing"), &[0])?;
-            set_format(register("CanIncludeInClipboardHistory"), &0u32.to_le_bytes())?;
-            set_format(register("CanUploadToCloudClipboard"), &0u32.to_le_bytes())?;
-            set_format(register(COPY_MARKER), &nonce)?;
-            // SAFETY: wide is a valid u16 buffer; viewed as bytes for the copy.
-            let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-            set_format(CF_UNICODETEXT, bytes)
-        })();
-        if outcome.is_err() {
-            // Never leave text without its markers (or markers half-written).
-            // SAFETY: clipboard is still open.
-            let _ = unsafe { EmptyClipboard() };
+        let staged = Staged {
+            hwnd,
+            open: true,
+            nonce: None,
+        };
+        // SAFETY: clipboard is open (a failure closes it on drop).
+        unsafe { EmptyClipboard() }.map_err(|e| format!("E_EMPTY {e}"))?;
+        Ok(staged)
+    }
+
+    impl Staged {
+        /// Write the value and its markers. Still invisible to other apps:
+        /// the clipboard stays open until [`Staged::finish`]. A provisional
+        /// mark (the sequence number is known only after the close).
+        pub fn fill(&mut self, text: SecretString) -> Result<Mark, String> {
+            // CF_UNICODETEXT ends at the first NUL: readers would paste a prefix.
+            if text.expose().contains('\0') {
+                return Err("E_CLIPBOARD_NUL".into());
+            }
+            // Zeroed on every path out. Sized up front (UTF-16 never has more
+            // units than UTF-8 has bytes), so it never grows and leaves a copy
+            // behind in a freed block.
+            let mut wide: Zeroizing<Vec<u16>> = Zeroizing::new(Vec::with_capacity(text.expose().len() + 1));
+            wide.extend(text.expose().encode_utf16());
+            wide.push(0);
+            drop(text);
+            let mut nonce = [0u8; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+            let outcome = (|| {
+                // Markers first: a monitor that reacts to the first format must
+                // already see the exclusions. Any data marks the content as
+                // excluded from clipboard monitors; DWORD 0 = not in Win+V
+                // history / not synced to the cloud clipboard.
+                set_format(register("ExcludeClipboardContentFromMonitorProcessing"), &[0])?;
+                set_format(register("CanIncludeInClipboardHistory"), &0u32.to_le_bytes())?;
+                set_format(register("CanUploadToCloudClipboard"), &0u32.to_le_bytes())?;
+                set_format(register(COPY_MARKER), &nonce)?;
+                // SAFETY: wide is a valid u16 buffer; viewed as bytes for the copy.
+                let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+                set_format(CF_UNICODETEXT, bytes)
+            })();
+            if outcome.is_err() {
+                // Never leave text without its markers (or markers half-written).
+                // SAFETY: clipboard is still open.
+                let _ = unsafe { EmptyClipboard() };
+            }
+            drop(wide);
+            outcome?;
+            self.nonce = Some(nonce);
+            Ok(Mark {
+                sequence: 0,
+                owner: self.hwnd.map(|h| h.0 as isize),
+                nonce,
+            })
         }
-        // SAFETY: we opened it.
-        let _ = unsafe { CloseClipboard() };
-        drop(wide);
-        drop(text);
-        outcome?;
-        // Read after the close, not inside the session: CloseClipboard adds the
-        // synthesized formats (CF_TEXT, CF_OEMTEXT, CF_LOCALE) and each one bumps
-        // the number (+3 on Win11 26300), so a number read while open never
-        // matches later and the clear never ran. The owner check in
-        // clear_if_still_there covers a copy by another app between close and read.
-        // SAFETY: plain query.
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        let owner = hwnd.map(|h| h.0 as isize);
-        Ok((
-            Mark { sequence, owner, nonce },
-            json!({
-                "formats": ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0", "CF_UNICODETEXT"],
-                "sequence": sequence,
-            }),
-        ))
+
+        /// Close the clipboard: the value is published.
+        pub fn finish(mut self) -> Result<(Mark, Value), String> {
+            let nonce = self.nonce.ok_or("E_NOT_FILLED")?;
+            self.open = false;
+            // SAFETY: we opened it.
+            let _ = unsafe { CloseClipboard() };
+            // Read after the close, not inside the session: CloseClipboard adds
+            // the synthesized formats (CF_TEXT, CF_OEMTEXT, CF_LOCALE) and each
+            // one bumps the number (+3 on Win11 26300), so a number read while
+            // open never matches later and the clear never ran. The owner check
+            // in clear_if_still_there covers a copy by another app between
+            // close and read.
+            // SAFETY: plain query.
+            let sequence = unsafe { GetClipboardSequenceNumber() };
+            let owner = self.hwnd.map(|h| h.0 as isize);
+            Ok((
+                Mark { sequence, owner, nonce },
+                json!({
+                    "formats": ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0", "CF_UNICODETEXT"],
+                    "sequence": sequence,
+                }),
+            ))
+        }
+    }
+
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            if self.open {
+                // SAFETY: still open by this thread.
+                unsafe {
+                    let _ = EmptyClipboard();
+                    let _ = CloseClipboard();
+                }
+            }
+        }
     }
 }
 
@@ -364,8 +443,20 @@ mod imp {
 
     pub type Mark = ();
 
-    pub fn write<R: Runtime>(_: Option<&WebviewWindow<R>>, _: SecretString) -> Result<(Mark, Value), String> {
+    pub struct Staged;
+
+    pub fn stage<R: Runtime>(_: Option<&WebviewWindow<R>>) -> Result<Staged, String> {
         Err("E_UNSUPPORTED".into())
+    }
+
+    impl Staged {
+        pub fn fill(&mut self, _: SecretString) -> Result<Mark, String> {
+            Err("E_UNSUPPORTED".into())
+        }
+
+        pub fn finish(self) -> Result<(Mark, Value), String> {
+            Err("E_UNSUPPORTED".into())
+        }
     }
 
     pub fn clear(_: &Mark) -> bool {
@@ -377,7 +468,7 @@ mod imp {
     }
 }
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -406,7 +497,7 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 /// for, and quit when the write is gone.
 static CHANGED: Condvar = Condvar::new();
 /// Held for the length of an OS clear and of a copy (the write and its
-/// record, see [`Written`]), so neither interleaves with the other. Taken
+/// record, see [`SensitiveCopy`]), so neither interleaves with the other. Taken
 /// before the session, cache and keyring locks (a copy records its write
 /// under them) and before `PENDING`, never while holding any of them.
 static CLEARING: Mutex<()> = Mutex::new(());
@@ -446,76 +537,145 @@ fn try_clearing() -> Option<MutexGuard<'static, ()>> {
     }
 }
 
-/// A sensitive write on the clipboard, not yet recorded. It holds
-/// `CLEARING`, so no clear (of the previous write, which could check before
-/// this write and empty after it) runs until it is kept or discarded.
-/// Created and finished on one thread, off the main thread: a write waits
-/// for the previous clipboard owner (`WM_DESTROYCLIPBOARD` on Windows) and
-/// for a clear in progress, which may itself wait for the main thread.
-pub struct Written {
-    mark: imp::Mark,
-    info: Value,
+/// A sensitive copy in progress: the clipboard taken ([`stage`]), the value
+/// written and recorded ([`SensitiveCopy::fill`]), then published
+/// ([`SensitiveCopy::finish`]). Holds `CLEARING` throughout, so no clear (of the
+/// previous write, which could check before this write and empty after it)
+/// runs meanwhile, and counts as in flight, so quit waits for it. Dropped
+/// unfinished, the write is emptied again and its record removed. Created
+/// and finished on one thread, off the main thread: taking the clipboard
+/// waits for its previous owner (`WM_DESTROYCLIPBOARD` on Windows) and for a
+/// clear in progress, which may itself wait for the main thread.
+pub struct SensitiveCopy {
+    staged: Option<imp::Staged>,
+    /// The record [`SensitiveCopy::fill`] made, completed by [`SensitiveCopy::finish`].
+    recorded: Option<u64>,
+    clear_after_secs: u64,
+    // Dropped in this order, after `Drop::drop`: the record is gone (or
+    // complete) before quit stops waiting, and before a clear may run.
+    _in_flight: InFlight,
     _clearing: MutexGuard<'static, ()>,
 }
 
-/// Write `text` as sensitive. Keep the result ([`Written::keep`]) to have
-/// it cleared later, or discard it ([`Written::discard`]) if it must not
-/// stay. Never written without a worker to clear it.
-pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<Written, String> {
+/// Quit started: no new copy is admitted.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+/// Copies admitted and not yet over. Changed only under `PENDING` (with
+/// `CHANGED` signalled), so quit, waiting there, sees every change.
+static COPYING: AtomicUsize = AtomicUsize::new(0);
+
+/// One admitted copy, until dropped.
+struct InFlight(());
+
+impl InFlight {
+    fn enter() -> Result<Self, String> {
+        let _slot = pending();
+        if QUITTING.load(Ordering::SeqCst) {
+            return Err("E_QUITTING".into());
+        }
+        COPYING.fetch_add(1, Ordering::SeqCst);
+        Ok(InFlight(()))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let _slot = pending();
+        COPYING.fetch_sub(1, Ordering::SeqCst);
+        CHANGED.notify_all();
+    }
+}
+
+/// Take the clipboard for a sensitive copy, with no app lock held (this is
+/// the part that may wait). Never done without a worker to clear it, nor
+/// once quit has started.
+pub fn stage<R: Runtime>(window: Option<&WebviewWindow<R>>) -> Result<SensitiveCopy, String> {
     if !worker_running() {
         return Err("E_SPAWN".into());
     }
+    let in_flight = InFlight::enter()?;
     let clearing = clearing();
-    let (mark, info) = imp::write(window, text)?;
-    Ok(Written {
-        mark,
-        info,
+    let staged = imp::stage(window)?;
+    Ok(SensitiveCopy {
+        staged: Some(staged),
+        recorded: None,
+        clear_after_secs: 0,
+        _in_flight: in_flight,
         _clearing: clearing,
     })
 }
 
-impl Written {
-    /// Record the write: cleared after `clear_after_secs` (0: no timer) if
-    /// the clipboard still holds it, and, for a value from `vault` (copied
-    /// under the given unlock), when that unlock ends. Replaces any earlier
-    /// pending write: that one is no longer on the clipboard.
-    pub fn keep(self, clear_after_secs: u64, vault: Option<(VaultRef, u64)>) -> Value {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        *pending() = (clear_after_secs != 0).then(|| Pending {
-            id,
-            vault,
-            mark: self.mark,
-            due: Instant::now().checked_add(Duration::from_secs(clear_after_secs)),
-            tries: 0,
-        });
-        CHANGED.notify_all();
-        let mut info = self.info;
-        if let Value::Object(map) = &mut info {
-            map.insert("clear_after_secs".into(), clear_after_secs.into());
+impl SensitiveCopy {
+    /// Write `text` and record it: cleared after `clear_after_secs` (0: no
+    /// timer, no record) if the clipboard still holds it, and, for a value
+    /// from `vault` (copied under the given unlock), when that unlock ends.
+    /// Meant to run under the locks the value was read under, so a lock of
+    /// that unlock comes either before (nothing copied) or after (it finds
+    /// this record). Replaces any earlier pending write: that one is no
+    /// longer on the clipboard. Never waits on the clipboard's previous
+    /// owner (that was [`stage`]).
+    pub fn fill(
+        &mut self,
+        text: SecretString,
+        clear_after_secs: u64,
+        vault: Option<(VaultRef, u64)>,
+    ) -> Result<(), String> {
+        let staged = self.staged.as_mut().ok_or("E_COPY_OVER")?;
+        if self.recorded.is_some() {
+            return Err("E_COPY_FILLED".into());
         }
-        info
+        let mark = staged.fill(text)?;
+        self.clear_after_secs = clear_after_secs;
+        if clear_after_secs != 0 {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            // Not cleared before `finish` completes the mark: the worker
+            // needs `CLEARING`, held by this copy.
+            *pending() = Some(Pending {
+                id,
+                vault,
+                mark,
+                due: Instant::now().checked_add(Duration::from_secs(clear_after_secs)),
+                tries: 0,
+            });
+            CHANGED.notify_all();
+            self.recorded = Some(id);
+        }
+        Ok(())
     }
 
-    /// The write must not stay (its vault locked while it was written):
-    /// cleared now, or, if the clipboard can't be cleared right now, by the
-    /// worker as soon as it can.
-    pub fn discard(self) {
-        if imp::clear(&self.mark) {
-            return;
+    /// Publish the write (Windows: close the clipboard) and complete its
+    /// record.
+    pub fn finish(mut self) -> Result<Value, String> {
+        let staged = self.staged.take().ok_or("E_COPY_OVER")?;
+        let (mark, mut info) = staged.finish()?;
+        if let Some(id) = self.recorded.take() {
+            if let Some(p) = pending().as_mut().filter(|p| p.id == id) {
+                p.mark = mark;
+            }
         }
-        *pending() = Some(Pending {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            vault: None,
-            mark: self.mark,
-            due: Some(Instant::now()),
-            tries: 0,
-        });
-        CHANGED.notify_all();
+        if let Value::Object(map) = &mut info {
+            map.insert("clear_after_secs".into(), self.clear_after_secs.into());
+        }
+        Ok(info)
     }
 }
 
-/// [`write`] and [`Written::keep`] in one step, for a value not tied to a
-/// vault's unlock (probe builds' copy command).
+impl Drop for SensitiveCopy {
+    fn drop(&mut self) {
+        // Unfinished: the write is emptied (nothing published by a drop),
+        // then its record goes.
+        drop(self.staged.take());
+        if let Some(id) = self.recorded.take() {
+            let mut slot = pending();
+            if slot.as_ref().is_some_and(|p| p.id == id) {
+                *slot = None;
+                CHANGED.notify_all();
+            }
+        }
+    }
+}
+
+/// The three steps in one, for a value not tied to a vault's unlock (probe
+/// builds' copy command).
 #[cfg(feature = "probe")]
 pub fn copy_from<R: Runtime>(
     window: Option<&WebviewWindow<R>>,
@@ -523,7 +683,9 @@ pub fn copy_from<R: Runtime>(
     clear_after_secs: u64,
     vault: Option<(VaultRef, u64)>,
 ) -> Result<Value, String> {
-    Ok(write(window, text)?.keep(clear_after_secs, vault))
+    let mut copy = stage(window)?;
+    copy.fill(text, clear_after_secs, vault)?;
+    copy.finish()
 }
 
 /// Start the clearing worker once; false if it can't run.
@@ -617,39 +779,50 @@ pub fn clear_from(vault: VaultRef, still_unlocked: impl FnOnce(u64) -> bool) {
     }
 }
 
-/// The sensitive write still due to be cleared, if any.
-pub fn pending_id() -> Option<u64> {
-    pending().as_ref().map(|p| p.id)
+/// What quit must clear: the sensitive write still due to be cleared (its
+/// id), or else a copy in progress (0), if any.
+pub fn outstanding() -> Option<u64> {
+    let slot = pending();
+    slot.as_ref()
+        .map(|p| p.id)
+        .or_else(|| (COPYING.load(Ordering::SeqCst) != 0).then_some(0))
 }
 
 /// How long quit waits for the clear before the user is told.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Quit: clear whatever sensitive write is still pending, waiting at most
-/// [`QUIT_WAIT`]. The worker does the clearing (made due now, its retries
-/// start over); this only waits for the record to go, so a clipboard call
-/// that blocks (another app's delayed rendering can take 30 s) never holds
-/// the warning back. Called off the main thread while the event loop still
+/// [`QUIT_WAIT`]. No new copy is admitted from now on, and a copy in
+/// progress is waited for (its write is recorded, or emptied again, before
+/// it ends). The worker does the clearing (made due now, its retries start
+/// over); this only waits for the record to go, so a clipboard call that
+/// blocks (another app's delayed rendering can take 30 s) never holds the
+/// warning back. Called off the main thread while the event loop still
 /// runs: on Windows `EmptyClipboard` waits for our window (the clipboard
-/// owner) to handle `WM_DESTROYCLIPBOARD`. On failure, the id of the write
-/// still pending.
+/// owner) to handle `WM_DESTROYCLIPBOARD`. On failure, copies are admitted
+/// again and the result is what [`outstanding`] would say: the id of the
+/// write still pending, or 0 for a copy still in progress.
 pub fn clear_for_quit() -> Result<(), u64> {
     let deadline = Instant::now() + QUIT_WAIT;
     let mut slot = pending();
+    QUITTING.store(true, Ordering::SeqCst);
     let mut hurried = None;
     loop {
-        let Some(p) = slot.as_mut() else {
-            return Ok(());
-        };
-        if hurried != Some(p.id) {
-            // Each write once (a copy made meanwhile included).
-            hurried = Some(p.id);
-            p.due = Some(Instant::now());
-            p.tries = 0;
-            CHANGED.notify_all();
+        match slot.as_mut() {
+            Some(p) if hurried != Some(p.id) => {
+                // Each write once (one recorded meanwhile included).
+                hurried = Some(p.id);
+                p.due = Some(Instant::now());
+                p.tries = 0;
+                CHANGED.notify_all();
+            }
+            Some(_) => {}
+            None if COPYING.load(Ordering::SeqCst) == 0 => return Ok(()),
+            None => {}
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
-            return Err(p.id);
+            QUITTING.store(false, Ordering::SeqCst);
+            return Err(slot.as_ref().map_or(0, |p| p.id));
         };
         slot = CHANGED
             .wait_timeout(slot, left)
@@ -758,6 +931,7 @@ mod tests {
         *pending() = None;
         CHANGED.notify_all();
         assert_eq!(quit.join().unwrap(), Ok(()));
+        QUITTING.store(false, Ordering::SeqCst);
     }
 
     #[test]
@@ -765,5 +939,41 @@ mod tests {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         *pending() = None;
         assert_eq!(clear_for_quit(), Ok(()));
+        QUITTING.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn quit_waits_for_a_copy_in_progress_and_admits_no_new_one() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        *pending() = None;
+        let copy = InFlight::enter().unwrap();
+        // Nothing recorded yet, but the write may already be out.
+        assert_eq!(outstanding(), Some(0));
+        let quit = std::thread::spawn(clear_for_quit);
+        for _ in 0..200 {
+            if QUITTING.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(InFlight::enter().is_err(), "no copy is admitted once quit started");
+        // The copy records its write, then ends; quit hurries that write.
+        record(11, None, Instant::now().checked_add(Duration::from_secs(60)));
+        drop(copy);
+        let mut hurried = false;
+        for _ in 0..200 {
+            if due_of(11).is_some_and(|d| d <= Instant::now()) {
+                hurried = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hurried, "quit makes the copy's write due now");
+        assert!(!quit.is_finished(), "quit waits while the write is pending");
+        *pending() = None;
+        CHANGED.notify_all();
+        assert_eq!(quit.join().unwrap(), Ok(()));
+        QUITTING.store(false, Ordering::SeqCst);
+        assert_eq!(outstanding(), None);
     }
 }

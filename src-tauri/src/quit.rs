@@ -34,7 +34,8 @@ fn warned() -> std::sync::MutexGuard<'static, Option<u64>> {
 
 pub fn requested<R: Runtime>(app: &AppHandle<R>, api: &ExitRequestApi, code: Option<i32>) {
     unlock::lock_all(app, murmurvault_vault::LockReason::Quit);
-    let Some(id) = clipboard::pending_id() else {
+    // A copy still in progress counts: its write may already be out.
+    let Some(id) = clipboard::outstanding() else {
         return;
     };
     if CLEARING.load(Ordering::SeqCst) {

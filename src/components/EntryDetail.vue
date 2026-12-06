@@ -83,12 +83,16 @@ const toggle = async (key: string) => {
   }
 };
 
+/** Copies overlap: only the latest one's outcome is shown (it is what the clipboard holds). */
+let copies = 0;
+
 const copy = async (key: string) => {
   error.value = null;
   clearTimeout(noticeTimer);
+  const mine = ++copies;
   try {
     const { clearAfterSecs } = await vaultEntryCopy(props.vault, props.item.id, props.item.revision, key);
-    if (!alive) return;
+    if (!alive || mine !== copies) return;
     notice.value =
       clearAfterSecs > 0
         ? t("Copied. MurmurVault will try to clear it from the clipboard in :count s unless you copy something else.", {
@@ -97,7 +101,7 @@ const copy = async (key: string) => {
         : t("Copied.");
     noticeTimer = setTimeout(() => (notice.value = null), 4000);
   } catch (e) {
-    if (!alive) return;
+    if (!alive || mine !== copies) return;
     notice.value = null;
     error.value = changed(e) ? t("This entry changed. Try again.") : errorMessage(e);
   }
