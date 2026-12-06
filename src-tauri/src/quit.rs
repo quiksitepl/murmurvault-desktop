@@ -68,9 +68,12 @@ pub fn requested<R: Runtime>(app: &AppHandle<R>, api: &ExitRequestApi, code: Opt
         CLEARING.store(false, Ordering::SeqCst);
     });
     if worker.is_err() {
-        // No worker: let this exit go (the exit hook still tries once).
+        // No worker to clear off the main thread: stay up and say so, like a
+        // clear that failed. Quitting again leaves this value (the exit hook
+        // still tries once).
+        shell::show_main(app);
+        let _ = app.emit(CLEAR_FAILED_EVENT, ());
         *warned() = Some(id);
         CLEARING.store(false, Ordering::SeqCst);
-        app.exit(code.unwrap_or(0));
     }
 }

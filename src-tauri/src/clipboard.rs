@@ -101,16 +101,19 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::OnceLock;
+
     use murmurvault_core::record::SecretString;
     use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
     use tauri::{Runtime, WebviewWindow};
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
-        RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
     use zeroize::Zeroizing;
 
     const CF_UNICODETEXT: u32 = 13;
@@ -168,29 +171,90 @@ mod imp {
         unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) }
     }
 
-    /// Empties the clipboard if it still holds our write (same sequence number).
-    /// Opening first makes the compare and the empty atomic against other
-    /// writers, who cannot write while we hold it open.
+    /// Key for the text digests below, random per process: a digest kept in
+    /// memory tells nothing about the value without it.
+    fn digest_key() -> &'static [u8; 32] {
+        static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        KEY.get_or_init(|| {
+            let mut key = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+            key
+        })
+    }
+
+    /// Keyed digest of UTF-16 text (without its terminator).
+    fn digest(units: &[u16]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"murmurvault-desktop/clipboard-text\0");
+        h.update(digest_key());
+        // SAFETY: the same memory viewed as bytes (little-endian on Windows).
+        h.update(unsafe { std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2) });
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&h.finalize());
+        out
+    }
+
+    /// Whether the open clipboard's text has `expected` as its digest,
+    /// read in place (never copied). `None` when there is text but it
+    /// couldn't be read: unknown.
     ///
-    /// `owner`: our window, when the copy had one. Checked together with the
-    /// sequence number, so a copy by another app is never wiped.
+    /// # Safety
+    /// The clipboard must be open by this thread.
+    unsafe fn text_matches(expected: &[u8; 32]) -> Option<bool> {
+        // SAFETY: the caller holds the clipboard open; the block is locked
+        // for the read and only read within its size.
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+                return Some(false);
+            }
+            let handle = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+            let size = GlobalSize(handle);
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(ptr, size / 2);
+            let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            let same = digest(&units[..len]) == *expected;
+            let _ = GlobalUnlock(handle);
+            Some(same)
+        }
+    }
+
+    /// Empties the clipboard if it still holds our value. Opening first makes
+    /// the check and the empty atomic against other writers, who cannot write
+    /// while we hold it open.
+    ///
+    /// Same sequence number (and our window still the owner, when the copy
+    /// had one): nothing changed. Otherwise the sequence alone proves
+    /// nothing (another app may add a format without emptying the
+    /// clipboard): the current text is compared, by keyed digest, with the
+    /// value we wrote. A different text, or none, means ours is gone; the
+    /// same text is cleared whoever put it there.
     ///
     /// `Busy` when the clipboard couldn't be opened (another app holds it
-    /// open) and `Failed` when emptying it failed: the caller retries both.
-    fn clear_if_unchanged(sequence: u32, owner: Option<isize>) -> Outcome {
+    /// open) and `Failed` when emptying it, or reading the text, failed: the
+    /// caller retries both.
+    fn clear_if_still_there(mark: &Mark) -> Outcome {
         // SAFETY: plain clipboard calls; closed on every path that opened it.
         unsafe {
             if OpenClipboard(None).is_err() {
                 return Outcome::Busy;
             }
-            let still_ours = GetClipboardSequenceNumber() == sequence
-                && owner.is_none_or(|o| GetClipboardOwner().is_ok_and(|h| h.0 as isize == o));
-            let outcome = if !still_ours {
-                Outcome::Replaced
-            } else if EmptyClipboard().is_ok() {
-                Outcome::Cleared
+            let unchanged = GetClipboardSequenceNumber() == mark.sequence
+                && mark
+                    .owner
+                    .is_none_or(|o| GetClipboardOwner().is_ok_and(|h| h.0 as isize == o));
+            let still_there = if unchanged {
+                Some(true)
             } else {
-                Outcome::Failed
+                text_matches(&mark.digest)
+            };
+            let outcome = match still_there {
+                Some(false) => Outcome::Replaced,
+                None => Outcome::Failed,
+                Some(true) if EmptyClipboard().is_ok() => Outcome::Cleared,
+                Some(true) => Outcome::Failed,
             };
             let _ = CloseClipboard();
             outcome
@@ -199,21 +263,27 @@ mod imp {
 
     enum Outcome {
         Cleared,
-        /// Something else was copied since: nothing of ours left to clear.
+        /// Our value is no longer there: nothing left to clear.
         Replaced,
         Busy,
         Failed,
     }
 
-    /// Our write: the sequence number after it, and our window if any.
-    pub type Mark = (u32, Option<isize>);
+    /// Our write: the sequence number after it, our window if any, and the
+    /// keyed digest of the text.
+    #[derive(Clone, Copy, Default)]
+    pub struct Mark {
+        sequence: u32,
+        owner: Option<isize>,
+        digest: [u8; 32],
+    }
 
-    /// Clear if nobody copied anything since (plan Q16): one attempt, which
-    /// never sleeps. False when another app held the clipboard open or
+    /// Clear if the clipboard still holds our value (plan Q16): one attempt,
+    /// which never sleeps. False when another app held the clipboard open or
     /// emptying it failed: the value may still be there, so the caller keeps
-    /// the record and tries again later, checking ownership afresh.
+    /// the record and tries again later, checking afresh.
     pub fn clear(mark: &Mark) -> bool {
-        match clear_if_unchanged(mark.0, mark.1) {
+        match clear_if_still_there(mark) {
             Outcome::Cleared | Outcome::Replaced => true,
             Outcome::Busy | Outcome::Failed => false,
         }
@@ -221,9 +291,13 @@ mod imp {
 
     pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
         let hwnd = window.map(hwnd_of).transpose()?;
-        // Zeroed on every path out, an OpenClipboard failure included.
-        let wide: Zeroizing<Vec<u16>> =
-            Zeroizing::new(text.expose().encode_utf16().chain(std::iter::once(0)).collect());
+        // Zeroed on every path out, an OpenClipboard failure included. Sized
+        // up front (UTF-16 never has more units than UTF-8 has bytes), so it
+        // never grows and leaves a copy behind in a freed block.
+        let mut wide: Zeroizing<Vec<u16>> = Zeroizing::new(Vec::with_capacity(text.expose().len() + 1));
+        wide.extend(text.expose().encode_utf16());
+        wide.push(0);
+        let text_digest = digest(&wide[..wide.len() - 1]);
         // SAFETY: plain Win32 clipboard sequence, closed on every path below.
         unsafe { OpenClipboard(hwnd) }.map_err(|e| format!("E_OPEN_CLIPBOARD {e}"))?;
         let outcome = (|| {
@@ -254,12 +328,16 @@ mod imp {
         // synthesized formats (CF_TEXT, CF_OEMTEXT, CF_LOCALE) and each one bumps
         // the number (+3 on Win11 26300), so a number read while open never
         // matches later and the clear never ran. The owner check in
-        // clear_if_unchanged covers a copy by another app between close and read.
+        // clear_if_still_there covers a copy by another app between close and read.
         // SAFETY: plain query.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         let owner = hwnd.map(|h| h.0 as isize);
         Ok((
-            (sequence, owner),
+            Mark {
+                sequence,
+                owner,
+                digest: text_digest,
+            },
             json!({
                 "formats": ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0", "CF_UNICODETEXT"],
                 "sequence": sequence,
