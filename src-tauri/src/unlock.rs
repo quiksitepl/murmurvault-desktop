@@ -316,7 +316,7 @@ pub fn vault_items(vaults: State<'_, Vaults>, vault: VaultRef) -> Result<VaultIt
 /// cache connection: never between a commit and the keyring refresh that
 /// goes with it, never across a sign-out. Keyring events (idle locks) go out
 /// after both are released. `None` when signed out.
-fn decrypted_read<T>(vaults: &Vaults, f: impl FnOnce(&Keyring) -> T) -> Option<T> {
+pub(crate) fn decrypted_read<T>(vaults: &Vaults, f: impl FnOnce(&Keyring) -> T) -> Option<T> {
     let (generation, _) = vaults.session.credential()?;
     keyring::deferring(|| {
         vaults

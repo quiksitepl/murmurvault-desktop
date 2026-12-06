@@ -67,37 +67,44 @@ fn with_record<T>(
 ) -> Result<T, CommandError> {
     let locked = || CommandError::from(UnlockError::Superseded);
     let (generation, _) = vaults.session.credential().ok_or_else(locked)?;
-    vaults
-        .session
-        .with_generation(generation, || {
-            // State and row from one read, so the row is opened with the
-            // keys of its own revision.
-            let snap = vaults
-                .syncer
-                .cache()
-                .snapshot(vault)
-                .map_err(|_| error("E_CACHE"))?
-                .ok_or_else(locked)?;
-            let row = snap
-                .rows
-                .iter()
-                .find(|s| s.id == id)
-                .ok_or_else(|| error("E_NOT_FOUND"))?;
-            if row.updated_at.as_deref() != revision {
-                return Err(error("E_CHANGED"));
-            }
-            if row.tier != "soft" {
-                return Err(error("E_TOP_SECRET"));
-            }
-            let out = vaults
-                .keyring
-                .open_soft_with(vault, &snap.state, row, f)
-                .ok_or_else(locked)?
-                .map_err(|_| UnlockError::Crypto)??;
-            vaults.keyring.touch(vault);
-            Ok(out)
-        })
-        .unwrap_or_else(|| Err(locked()))
+    let read = |snap: Option<murmurvault_vault::cache::Snapshot>| {
+        // State and row from one read, under the cache lock: the row is
+        // opened with the keys of its own revision, and no commit (with
+        // its keyring refresh) lands in between.
+        let snap = snap.ok_or_else(locked)?;
+        let row = snap
+            .rows
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| error("E_NOT_FOUND"))?;
+        if row.updated_at.as_deref() != revision {
+            return Err(error("E_CHANGED"));
+        }
+        if row.tier != "soft" {
+            return Err(error("E_TOP_SECRET"));
+        }
+        let out = vaults
+            .keyring
+            .open_soft_with(vault, &snap.state, row, f)
+            .ok_or_else(locked)?
+            .map_err(|_| UnlockError::Crypto)??;
+        vaults.keyring.touch(vault);
+        Ok(out)
+    };
+    // Keyring events (an idle lock found on the way) go out once the
+    // session and cache locks are released.
+    murmurvault_vault::keyring::deferring(|| {
+        vaults
+            .session
+            .with_generation(generation, || {
+                vaults
+                    .syncer
+                    .cache()
+                    .with_snapshot(vault, read)
+                    .map_err(|_| error("E_CACHE"))?
+            })
+            .unwrap_or_else(|| Err(locked()))
+    })
 }
 
 /// The named field of a record, if the type has it.
@@ -142,11 +149,12 @@ pub fn vault_entry(
     id: u64,
     revision: Option<String>,
 ) -> Result<EntryView, CommandError> {
-    let item = vaults
-        .keyring
-        .with_index(vault, |idx| idx.items.iter().find(|i| i.id == id).cloned())
-        .ok_or(UnlockError::Superseded)?
-        .ok_or_else(|| error("E_NOT_FOUND"))?;
+    let item = crate::unlock::decrypted_read(&vaults, |keyring| {
+        keyring.with_index(vault, |idx| idx.items.iter().find(|i| i.id == id).cloned())
+    })
+    .flatten()
+    .ok_or(UnlockError::Superseded)?
+    .ok_or_else(|| error("E_NOT_FOUND"))?;
     if item.updated_at != revision {
         return Err(error("E_CHANGED"));
     }
