@@ -1,17 +1,29 @@
 # M0 spike report
 
-Status as of 2026-12-04. This pass covers everything that can be verified
-without Apple Developer approval. The Windows-native code is written and
-compiled in CI; the Windows runs themselves wait on
+Status as of 2026-12-06. The macOS half is complete, run with the Apple
+Developer account (team `M7HMFQSD57`). The Windows checklist run and its
+fixes are in PR #4; its results are recorded separately with
 [`m0-windows-checklist.md`](m0-windows-checklist.md).
 
-**Preliminary verdict: GO-with-changes.** Nothing seen so far blocks the plan.
-The crypto core matches the web byte for byte, and the Tauri shell, hotkeys
-and probes build on both OSes. The changes are listed [below](#changes-to-the-plan).
-The verdict turns into NO-GO only if the Windows run shows that Win11 native
-PRF does not work at all (that would trigger plan Q21's browser-hop fallback),
-or that Hello signatures are not deterministic (that would rework quick unlock
-from Q14).
+**macOS: GO.** Every macOS risk in the plan was exercised on real hardware and
+passed:
+
+- native passkey PRF is **byte-identical** to the browser for the same
+  credential and salt;
+- Secure Enclave quick unlock gives a stable key across restarts and
+  rebuilds, behind Touch ID, through the new HKDF-SHA256 KDF;
+- auto-type types exact Unicode into Terminal, TextEdit and Chrome and stops
+  on field and window changes with no characters leaking;
+- the Accessibility grant survives rebuilds of the signed dev build;
+- CI publishes a notarized, stapled, universal DMG, and v0.0.1-m0.1 updated
+  itself in place to v0.0.1-m0.2 and relaunched.
+
+**Overall: GO-with-changes.** The crypto core matches the web byte for byte.
+The changes are listed [below](#changes-to-the-plan) and in the M1 list. The
+verdict turns into NO-GO only if the Windows results show that Win11 native
+PRF does not work at all (that would trigger plan Q21's browser-hop
+fallback), or that Hello signatures are not deterministic (that would rework
+the Windows side of quick unlock from Q14).
 
 ## Verified
 
@@ -306,9 +318,20 @@ after download:
 - `feed-prerelease/latest.json` lists `darwin-aarch64` and `darwin-x86_64`
   pointing at the v0.0.1-m0.1 tarball, with the minisign signature.
 
-**Updater round trip (in progress):** v0.0.1-m0.2 is tagged on the commit
-that adds this section; the installed v0.0.1-m0.1 then checks the
-pre-release feed and installs it in place.
+**v0.0.1-m0.2** (run 47643415538): published the same way; the pre-release
+feed now offers 0.0.1-m0.2.
+
+**Updater round trip: pass.** In the installed v0.0.1-m0.1, **Check for
+update** offered 0.0.1-m0.2 and **Install update and relaunch** replaced the
+bundle in place and relaunched it (new pid, old one gone). Afterwards
+`/Applications/MurmurVault.app` is version `0.0.1-m0.2` (build `3`),
+`codesign --verify --deep --strict` passes and satisfies the designated
+requirement, `spctl` says *accepted, source=Notarized Developer ID*, the
+staple validates, it is still `x86_64 arm64`, and its cdhash
+(`466b1e1d…`) equals that of the app in the published
+`MurmurVault.app.tar.gz`. The two clicks were the person's: this agent's
+process has no Accessibility grant, and release builds have no scripted
+update hook by design.
 
 ## Pending: Windows run ([checklist](m0-windows-checklist.md))
 
@@ -437,8 +460,10 @@ These are suggestions; the Windows and Apple results may add more.
 
 - **PR #1** `spike/m0-crypto` → `main`: crypto core, golden vectors, CI.
   Merged.
-- **PR #2** `spike/m0` → `main`:
-  - the app shell, input crate and platform probes
-  - CI bundle jobs
-  - the MSIX manifest
-  - these docs
+- **PR #2** `spike/m0` → `main`: the app shell, input crate and platform
+  probes, CI bundle jobs, the MSIX manifest, these docs. Merged.
+- **PR #4** `spike/m0-win-fixes` → `main`: fixes from the Windows checklist
+  run. Merged.
+- **PR #3** `spike/m0-mac` → `main`: macOS signing, passkey PRF and Secure
+  Enclave probes, the quick-unlock KDF, the release workflow and updater,
+  the Chrome capture fix, and the macOS results above.
