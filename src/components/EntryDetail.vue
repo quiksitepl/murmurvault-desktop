@@ -91,7 +91,9 @@ const copy = async (key: string) => {
     if (!alive) return;
     notice.value =
       clearAfterSecs > 0
-        ? t("Copied. Cleared from the clipboard in :count s unless you copy something else.", { count: clearAfterSecs })
+        ? t("Copied. MurmurVault will try to clear it from the clipboard in :count s unless you copy something else.", {
+            count: clearAfterSecs,
+          })
         : t("Copied.");
     noticeTimer = setTimeout(() => (notice.value = null), 4000);
   } catch (e) {

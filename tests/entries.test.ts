@@ -90,7 +90,7 @@ describe("EntryDetail", () => {
     expect(calls("vault_entry_copy")).toEqual([{ vault, id: 7, revision: "r1", field: "password" }]);
     expect(calls("vault_entry_reveal")).toEqual([]);
     expect(w.get("[data-test=notice]").text()).toBe(
-      "Copied. Cleared from the clipboard in 30 s unless you copy something else.",
+      "Copied. MurmurVault will try to clear it from the clipboard in 30 s unless you copy something else.",
     );
   });
 

@@ -11,8 +11,9 @@
 //!   then the text.
 //!
 //! The latest sensitive write is tracked: its timer clears it, and so does
-//! a lock of the vault it came from (any lock, sign-out, quit), each time
-//! only if the clipboard still holds that write.
+//! a lock of the vault it came from (any lock, sign-out), each time only if
+//! the clipboard still holds that write. Quit clears it before the process
+//! goes, with the event loop still running (see [`clear_for_quit`]).
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -107,7 +108,7 @@ mod imp {
         RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use zeroize::Zeroize;
+    use zeroize::Zeroizing;
 
     const CF_UNICODETEXT: u32 = 13;
 
@@ -191,7 +192,9 @@ mod imp {
 
     pub fn write<R: Runtime>(window: Option<&WebviewWindow<R>>, text: SecretString) -> Result<(Mark, Value), String> {
         let hwnd = window.map(hwnd_of).transpose()?;
-        let mut wide: Vec<u16> = text.expose().encode_utf16().chain(std::iter::once(0)).collect();
+        // Zeroed on every path out, an OpenClipboard failure included.
+        let wide: Zeroizing<Vec<u16>> =
+            Zeroizing::new(text.expose().encode_utf16().chain(std::iter::once(0)).collect());
         // SAFETY: plain Win32 clipboard sequence, closed on every path below.
         unsafe { OpenClipboard(hwnd) }.map_err(|e| format!("E_OPEN_CLIPBOARD {e}"))?;
         let outcome = (|| {
@@ -215,7 +218,7 @@ mod imp {
         }
         // SAFETY: we opened it.
         let _ = unsafe { CloseClipboard() };
-        wide.zeroize();
+        drop(wide);
         drop(text);
         outcome?;
         // Read after the close, not inside the session: CloseClipboard adds the
@@ -353,18 +356,57 @@ fn expire_patiently(which: impl Fn(&Pending) -> bool) {
     }
 }
 
-/// A vault locked: clear a value copied from it. In the background, so the
-/// lock is announced (and the UI hides the vault) without waiting for the
-/// clipboard.
+/// A vault locked: clear the value copied from it during the unlock that
+/// just ended. The write is picked now, by its id, and every retry clears
+/// only that one: a copy made after the vault is unlocked again belongs to
+/// the new unlock. In the background, so the lock is announced (and the UI
+/// hides the vault) without waiting for the clipboard.
 pub fn clear_from(vault: VaultRef) {
-    let which = move |p: &Pending| p.vault == Some(vault);
+    let Some(id) = pending().as_ref().filter(|p| p.vault == Some(vault)).map(|p| p.id) else {
+        return;
+    };
+    let which = move |p: &Pending| p.id == id;
     if !in_background(move || expire_patiently(which)) {
         expire(which);
     }
 }
 
-/// Orderly exit: clear whatever sensitive write is still pending, after any
-/// clear already in progress.
-pub fn clear_pending() {
-    expire(|_| true);
+/// Whether a sensitive write is still due to be cleared.
+pub fn has_pending() -> bool {
+    pending().is_some()
+}
+
+/// Attempts at quit: about ten seconds before the user is told.
+const QUIT_ATTEMPTS: u32 = 5;
+
+/// Quit: clear whatever sensitive write is still pending, retrying while
+/// another app holds the clipboard open. Called off the main thread while
+/// the event loop still runs: on Windows `EmptyClipboard` waits for our
+/// window (the clipboard owner) to handle `WM_DESTROYCLIPBOARD`. False when
+/// it never got the clipboard.
+pub fn clear_for_quit() -> bool {
+    for attempt in 0..QUIT_ATTEMPTS {
+        if expire(|_| true) {
+            return true;
+        }
+        if attempt + 1 < QUIT_ATTEMPTS {
+            std::thread::sleep(RETRY_EVERY);
+        }
+    }
+    false
+}
+
+/// Last chance as the process ends (the main thread, event loop stopped):
+/// one try, and none at all while a background clear is in progress, which
+/// may be waiting for this very thread.
+pub fn clear_pending_now() {
+    let Ok(_clearing) = CLEARING.try_lock() else {
+        return;
+    };
+    let Some(mark) = pending().as_ref().map(|p| p.mark) else {
+        return;
+    };
+    if imp::clear(&mark) {
+        *pending() = None;
+    }
 }

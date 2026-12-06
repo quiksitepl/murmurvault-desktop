@@ -13,6 +13,7 @@ mod native;
 #[cfg(feature = "probe")]
 mod platform;
 mod probe_log;
+mod quit;
 mod selftest;
 mod shell;
 mod unlock;
@@ -286,12 +287,13 @@ pub fn run() {
         .expect("error while building MurmurVault")
         .run(|app, event| {
             match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } => quit::requested(app, &api, code),
                 // Quit locks every vault before the process goes (plan Q17).
+                // Exits that skip the request (restart) still lock, and get
+                // one last try at the clipboard.
                 tauri::RunEvent::Exit => {
                     unlock::lock_all(app, murmurvault_vault::LockReason::Quit);
-                    // Don't leave a copied secret behind for its timer, which
-                    // dies with the process.
-                    clipboard::clear_pending();
+                    clipboard::clear_pending_now();
                 }
                 // Dock icon clicked while the window is hidden to the tray.
                 #[cfg(target_os = "macos")]
