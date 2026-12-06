@@ -150,6 +150,16 @@ fn snapshot_for(vaults: &Vaults, generation: u64, owner: &str, r: VaultRef) -> R
         .unwrap_or_else(|| Err(locked()))
 }
 
+/// Refused while the OS lock watcher isn't up or the OS session isn't
+/// open (see [`crate::lock_triggers::ready`]).
+fn lock_watch() -> CommandError {
+    CommandError {
+        code: "E_LOCK_WATCH",
+        status: 0,
+        message: None,
+    }
+}
+
 enum Install {
     /// Installed; these keyring changes are announced once every lock is let go.
     Done(Changes),
@@ -173,9 +183,10 @@ enum Install {
 ///
 /// `E_LOCK_WATCH` while the OS lock triggers aren't registered (Windows,
 /// moments after sign-in): a key mustn't be resident that a screen lock
-/// couldn't remove. Also while the OS session is locked, asleep or switched
-/// away: an unlock asked before the lock but run after it never installs
-/// a key on a locked screen ([`crate::lock_triggers::ready`]).
+/// couldn't remove. Also while the OS says the screen is locked or another
+/// session is in front, asked again as the key goes in: an unlock asked
+/// before a lock but run after it never installs a key on a locked screen
+/// ([`crate::lock_triggers::ready`]).
 #[tauri::command]
 pub async fn vault_unlock_passphrase(
     vaults: State<'_, Vaults>,
@@ -187,11 +198,7 @@ pub async fn vault_unlock_passphrase(
     // everything, which supersedes the ticket.
     let ticket = keyring.begin(vault);
     if !crate::lock_triggers::ready() {
-        return Err(CommandError {
-            code: "E_LOCK_WATCH",
-            status: 0,
-            message: None,
-        });
+        return Err(lock_watch());
     }
     let _one = DERIVING.acquire().await.map_err(|_| locked())?;
     // Queued behind another unlock: give up if this one was superseded.
@@ -211,6 +218,11 @@ pub async fn vault_unlock_passphrase(
         })
         .await
         .map_err(|_| UnlockError::Crypto)?;
+        // Locked meanwhile: no more work (another derive, the index) for a
+        // key that can't go in.
+        if !keyring.is_current(ticket) {
+            return Err(locked());
+        }
         let installed = keyring::deferring(|| {
             vaults
                 .session
@@ -218,6 +230,11 @@ pub async fn vault_unlock_passphrase(
                     let cache = vaults.syncer.cache();
                     if cache.owner().ok().flatten().as_deref() != Some(owner.as_str()) {
                         return Err(locked());
+                    }
+                    // Asked again as the key goes in: the screen may have
+                    // locked during the derive, its notice not yet here.
+                    if !crate::lock_triggers::ready() {
+                        return Err(lock_watch());
                     }
                     cache
                         .with_snapshot(vault, |fresh| {
