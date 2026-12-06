@@ -27,6 +27,12 @@ unsafe impl Send for LockedKey {}
 // SAFETY: shared access only reads the key through `&Key32`.
 unsafe impl Sync for LockedKey {}
 
+impl std::fmt::Debug for LockedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LockedKey(..)")
+    }
+}
+
 impl LockedKey {
     /// Move `key` onto a fresh locked page. The original is zeroed as it
     /// drops here.

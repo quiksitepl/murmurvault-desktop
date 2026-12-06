@@ -26,7 +26,7 @@ pub struct Vaults {
     pub syncer: Arc<Syncer<ApiRemote>>,
     /// Resident keys of unlocked vaults (see `crate::unlock`).
     pub keyring: Arc<Keyring>,
-    session: Arc<Session>,
+    pub(crate) session: Arc<Session>,
     store: Arc<CacheStore>,
     last_focus_refresh: AtomicI64,
 }

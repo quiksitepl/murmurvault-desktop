@@ -5,7 +5,11 @@
 //!   `WillSleep` and `SessionDidResignActive` (fast user switching).
 //! - Windows: a hidden window on its own thread registered for session
 //!   notifications (`WTS_SESSION_LOCK`, console/remote disconnect, logoff)
-//!   and suspend (`PBT_APMSUSPEND`).
+//!   and suspend (`PBT_APMSUSPEND`). Session notifications can't be
+//!   registered before the Terminal Services service is up (an app started
+//!   at sign-in may get there first): a failed registration is retried
+//!   every 5 s, then every minute, for as long as the app runs; the idle
+//!   timers still lock vaults meanwhile.
 
 use murmurvault_vault::LockReason;
 use tauri::{AppHandle, Runtime};
@@ -64,6 +68,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::OnceLock;
 
     use murmurvault_vault::LockReason;
@@ -73,14 +78,57 @@ mod imp {
     use windows::Win32::System::Power::RegisterSuspendResumeNotification;
     use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage,
-        DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMSUSPEND, WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
-        WNDCLASSW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, RegisterClassW, SetTimer,
+        TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMSUSPEND, WINDOW_EX_STYLE, WM_POWERBROADCAST,
+        WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT,
+        WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
     };
 
     use super::OnLock;
 
     static ON_LOCK: OnceLock<OnLock> = OnceLock::new();
+
+    /// Timer that retries a failed session-notification registration.
+    const RETRY_TIMER: usize = 1;
+    /// Fast retries (5 s apart) before slowing to one a minute.
+    const FAST_RETRIES: u32 = 24;
+    static FAILURES: AtomicU32 = AtomicU32::new(0);
+
+    fn note(event: &str, failures: u32) {
+        #[cfg(feature = "probe")]
+        crate::probe_log::append(
+            "lock_triggers",
+            &serde_json::json!({ "event": event, "failures": failures }),
+        );
+        #[cfg(not(feature = "probe"))]
+        let _ = (event, failures);
+    }
+
+    /// Register for session notifications; on failure schedule a retry.
+    /// The timer stays armed (same id, so re-arming replaces it) until a
+    /// registration succeeds.
+    ///
+    /// SAFETY: `hwnd` is this thread's live window.
+    unsafe fn register_session(hwnd: HWND) {
+        // SAFETY: per the function contract.
+        let ok = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+        if ok {
+            let failures = FAILURES.swap(0, Ordering::AcqRel);
+            if failures > 0 {
+                // SAFETY: our window, our timer id.
+                let _ = unsafe { KillTimer(Some(hwnd), RETRY_TIMER) };
+                note("registered", failures);
+            }
+            return;
+        }
+        let failures = FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
+        let every = if failures <= FAST_RETRIES { 5_000 } else { 60_000 };
+        if failures == 1 || failures == FAST_RETRIES + 1 {
+            note("registration_failed", failures);
+        }
+        // SAFETY: our window; WM_TIMER comes back to `wndproc`.
+        unsafe { SetTimer(Some(hwnd), RETRY_TIMER, every, None) };
+    }
 
     fn fire(reason: LockReason) {
         if let Some(cb) = ON_LOCK.get() {
@@ -96,6 +144,8 @@ mod imp {
                 _ => {}
             },
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => fire(LockReason::Sleep),
+            // SAFETY: `hwnd` is the window this procedure serves.
+            WM_TIMER if wparam.0 == RETRY_TIMER => unsafe { register_session(hwnd) },
             _ => {}
         }
         // SAFETY: forwarding the message this procedure was given.
@@ -111,6 +161,7 @@ mod imp {
             // and its message loop live as long as the process.
             unsafe {
                 let Ok(module) = GetModuleHandleW(None) else {
+                    note("setup_failed", 1);
                     return;
                 };
                 let class = w!("MurmurVaultLockTriggers");
@@ -121,6 +172,7 @@ mod imp {
                     ..Default::default()
                 };
                 if RegisterClassW(&wc) == 0 {
+                    note("setup_failed", 1);
                     return;
                 }
                 // A hidden top-level window (never shown): message-only
@@ -139,10 +191,15 @@ mod imp {
                     Some(module.into()),
                     None,
                 ) else {
+                    note("setup_failed", 1);
                     return;
                 };
-                let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-                let _ = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE);
+                register_session(hwnd);
+                if RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE).is_err() {
+                    // Sleep then still locks through the idle timers (the
+                    // wall clock keeps counting while asleep).
+                    note("suspend_registration_failed", 1);
+                }
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
