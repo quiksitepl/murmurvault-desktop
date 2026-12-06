@@ -7,7 +7,8 @@
 //!   `SessionDidResignActive` (fast user switching).
 //! - Windows: a hidden window on its own thread registered for session
 //!   notifications (`WTS_SESSION_LOCK`, console/remote disconnect, logoff)
-//!   and suspend (`PBT_APMSUSPEND`). Session notifications can't be
+//!   and suspend / resume (`PBT_APMSUSPEND`, and `PBT_APMRESUMEAUTOMATIC`
+//!   for a critical suspend that skipped the first). Session notifications can't be
 //!   registered before the Terminal Services service is up (an app started
 //!   at sign-in may get there first): a failed registration is retried
 //!   every 5 s, then every minute, for as long as the app runs. Until it
@@ -139,9 +140,9 @@ mod imp {
     use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW, RegisterClassW,
-        SetTimer, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMSUSPEND, WINDOW_EX_STYLE,
-        WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT,
-        WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+        SetTimer, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+        WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
+        WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
     };
 
     use super::OnLock;
@@ -242,7 +243,11 @@ mod imp {
                 WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT | WTS_SESSION_LOGOFF => fire(LockReason::SessionSwitch),
                 _ => {}
             },
-            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => fire(LockReason::Sleep),
+            // Resume too: a critical suspend (battery, thermal) skips the
+            // suspend notice, so a key may still be resident on wake.
+            WM_POWERBROADCAST if matches!(wparam.0 as u32, PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC) => {
+                fire(LockReason::Sleep)
+            }
             // SAFETY: `hwnd` is the window this procedure serves.
             WM_TIMER if wparam.0 == RETRY_TIMER => unsafe { register_session(hwnd) },
             _ => {}

@@ -195,6 +195,9 @@ pub struct Syncer<R: Remote> {
     /// sync can't put back rows from an access scope a newer list ended.
     tickets: AtomicU64,
     written: Mutex<HashMap<VaultRef, u64>>,
+    /// Barrier tickets for a whole kind (a denial that couldn't tell which
+    /// vaults it covers): no sync older than it lands for that kind.
+    kind_barriers: Mutex<HashMap<VaultKind, u64>>,
 }
 
 impl<R: Remote> Syncer<R> {
@@ -209,6 +212,7 @@ impl<R: Remote> Syncer<R> {
             on_change: Mutex::new(None),
             tickets: AtomicU64::new(0),
             written: Mutex::new(HashMap::new()),
+            kind_barriers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -243,6 +247,29 @@ impl<R: Remote> Syncer<R> {
     /// commits it makes delivered only after the session lock is released.
     fn under<T>(&self, generation: u64, f: impl FnOnce() -> T) -> Option<T> {
         crate::keyring::deferring(|| self.session.with_generation(generation, f))
+    }
+
+    /// A denial is a barrier as of now for what it covers.
+    fn bar(&self, denial: crate::cache::Denial) {
+        let ticket = self.ticket();
+        self.record(ticket, denial.vaults);
+        let mut kinds = self.kind_barriers.lock().unwrap_or_else(|p| p.into_inner());
+        for kind in denial.kinds {
+            let t = kinds.entry(kind).or_insert(0);
+            *t = (*t).max(ticket);
+        }
+    }
+
+    /// Whether a change newer than `ticket` was committed for `r` (or a
+    /// denial barred its whole kind since).
+    fn barred(&self, ticket: u64, r: VaultRef) -> bool {
+        let kind_bar = self
+            .kind_barriers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&r.kind)
+            .is_some_and(|&t| t > ticket);
+        kind_bar || self.newer_than(ticket).contains(&r)
     }
 
     /// Take a ticket for a request about to go out.
@@ -408,8 +435,7 @@ impl<R: Remote> Syncer<R> {
                     // The answer still stands: what it took away goes (keys
                     // evicted, no unlock) until a write settles it, and no
                     // sync already out may settle it with older rows.
-                    let denied = self.cache.deny_lists(vaults, team);
-                    self.record(self.ticket(), denied);
+                    self.bar(self.cache.deny_lists(vaults, team));
                 })?;
                 // Only after the commit: a failed write records nothing.
                 self.record(ticket, write.written);
@@ -434,8 +460,7 @@ impl<R: Remote> Syncer<R> {
         let removed = self
             .under(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
                 let removed = self.cache.drop_team().inspect_err(|_| {
-                    let denied = self.cache.deny_team();
-                    self.record(self.ticket(), denied);
+                    self.bar(self.cache.deny_team());
                 })?;
                 self.record(self.ticket(), removed.iter().copied());
                 Ok(removed)
@@ -518,21 +543,25 @@ impl<R: Remote> Syncer<R> {
     /// committed while the request was out (nothing written).
     async fn sync_once(&self, generation: u64, r: VaultRef) -> Result<Option<bool>> {
         // Read under the flight's session: never another account's cursor.
+        // The ticket is taken in the same critical section as the cursor
+        // (list commits record their barriers under that lock too): a
+        // commit that drops the rows and cursor either comes first (we read
+        // no cursor) or bars this sync.
         let held = self
             .under(
                 generation,
-                || -> std::result::Result<Option<Option<String>>, CacheError> {
+                || -> std::result::Result<Option<(Option<String>, u64)>, CacheError> {
                     if !self.cache.has_vault(r)? {
                         return Ok(None);
                     }
-                    Ok(Some(self.cache.sync_info(r)?.and_then(|i| i.cursor)))
+                    let cursor = self.cache.sync_info(r)?.and_then(|i| i.cursor);
+                    Ok(Some((cursor, self.ticket())))
                 },
             )
             .ok_or(SyncError::SessionChanged)??;
-        let Some(cursor) = held else {
+        let Some((cursor, ticket)) = held else {
             return Ok(Some(false));
         };
-        let ticket = self.ticket();
         let now = unix_now();
         let not_found = |e: &ApiError| e.status == 404;
         match r.kind {
@@ -598,7 +627,7 @@ impl<R: Remote> Syncer<R> {
         apply: impl FnOnce() -> std::result::Result<bool, CacheError>,
     ) -> Result<Option<bool>> {
         self.under(generation, || -> std::result::Result<Option<bool>, CacheError> {
-            if self.newer_than(ticket).contains(&r) {
+            if self.barred(ticket, r) {
                 return Ok(None);
             }
             // An answer that couldn't be written may have revoked rows: the
@@ -1003,6 +1032,21 @@ mod tests {
         assert!(lists.vaults.is_empty());
         assert!(s.cache().snapshot(VaultRef::team(4)).unwrap().is_none());
         assert!(s.cache().snapshot(VaultRef::private(1)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_kind_wide_denial_bars_syncs_already_out() {
+        let fake = Arc::new(Fake::default());
+        let (s, _) = syncer(&fake);
+        let r = VaultRef::team(4);
+        let old = s.ticket();
+        s.bar(crate::cache::Denial {
+            vaults: Vec::new(),
+            kinds: vec![VaultKind::Team],
+        });
+        assert!(s.barred(old, r));
+        assert!(!s.barred(old, VaultRef::private(4)), "only that kind");
+        assert!(!s.barred(s.ticket(), r), "a sync sent after it lands");
     }
 
     #[tokio::test]

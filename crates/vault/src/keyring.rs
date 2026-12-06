@@ -455,6 +455,25 @@ impl Keyring {
         changes
     }
 
+    /// Lock every vault of `kind` and supersede every unlock in flight
+    /// (an era bump: other kinds' unlocks in flight are retried by their
+    /// caller). For a denial that can't tell which vaults it covers.
+    pub fn supersede_kind_quiet(&self, kind: VaultKind, reason: LockReason) -> Changes {
+        let mut refs: Vec<VaultRef> = {
+            let mut inner = self.lock_inner();
+            inner.era += 1;
+            let refs: Vec<VaultRef> = inner.vaults.keys().filter(|r| r.kind == kind).copied().collect();
+            for r in &refs {
+                inner.vaults.remove(r);
+            }
+            refs
+        };
+        refs.sort();
+        refs.into_iter()
+            .map(|vault| KeyringChange::Locked { vault, reason })
+            .collect()
+    }
+
     /// [`Self::lock_all`] for a caller holding the session lock (sign-out
     /// wipers): the changes are announced by the caller once it lets go.
     pub fn lock_all_quiet(&self, reason: LockReason) -> Changes {

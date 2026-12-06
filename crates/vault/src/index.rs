@@ -36,8 +36,10 @@ pub struct Item {
     pub url_host: Option<SecretString>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
-    /// Folded name for search, computed once.
+    /// Folded name and username for search, computed once (and wiped with
+    /// the item): searching never leaves folded copies on the heap.
     folded: SecretString,
+    folded_username: Option<SecretString>,
 }
 
 /// A vault's decrypted list.
@@ -155,6 +157,7 @@ impl<'a> Opener<'a> {
             uid: row.uid.clone(),
             tier,
             folded: SecretString::new(fold(name.expose())),
+            folded_username: username.as_ref().map(|u| SecretString::new(fold(u.expose()))),
             kind,
             name,
             username,
@@ -196,7 +199,9 @@ pub fn host_of(url: &str) -> Option<SecretString> {
 /// Case- and diacritic-insensitive folding (web `foldForSearch`): lower
 /// case, Latin letters with diacritics to their base letter (ł → l, ß → ss).
 pub fn fold(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+    // Room for the longest expansion up front: a reallocation would leave
+    // a partial copy of a secret behind.
+    let mut out = String::with_capacity(value.len() * 3);
     for c in value.chars().flat_map(char::to_lowercase) {
         match fold_char(c) {
             Some(s) => out.push_str(s),
@@ -248,9 +253,9 @@ impl Item {
         }
         self.folded.expose().contains(folded_query)
             || self
-                .username
+                .folded_username
                 .as_ref()
-                .is_some_and(|u| fold(u.expose()).contains(folded_query))
+                .is_some_and(|u| u.expose().contains(folded_query))
             || self
                 .url_host
                 .as_ref()

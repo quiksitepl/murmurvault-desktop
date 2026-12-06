@@ -108,11 +108,11 @@ impl CacheStore {
     }
 }
 
-/// Delete the cache file and its `-wal` / `-shm` companions. Ok only when
-/// none is left.
+/// Delete the cache file and its `-wal` / `-shm` / `-denied` companions.
+/// Ok only when none is left.
 fn remove_cache_files(path: &Path) -> Result<(), ()> {
     let mut ok = true;
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", "-denied"] {
         let mut p = path.as_os_str().to_owned();
         p.push(suffix);
         match std::fs::remove_file(&p) {

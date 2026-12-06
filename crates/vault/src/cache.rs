@@ -75,6 +75,9 @@ pub struct Cache {
     /// Server denials the cache couldn't write (see [`Denied`]). Taken
     /// only while holding `conn`.
     denied: Mutex<Denied>,
+    /// Where `denied` is kept between runs (next to the cache file); `None`
+    /// in memory.
+    denied_path: Option<std::path::PathBuf>,
 }
 
 /// Vaults whose cached state or rows may still hold what the server took
@@ -84,20 +87,92 @@ pub struct Cache {
 /// keys evicted. A vault stays here until a committed write discards its
 /// old rows and cursor (a list write invalidates it, or removes it) or
 /// replaces them (a sync of it commits): re-listing alone never brings
-/// back rows from before. In memory only: after a restart the cache is as
-/// it was before the failed write, and the first list refresh decides.
-#[derive(Debug, Default)]
+/// back rows from before. Kept in a small file next to the cache (written
+/// outside the SQLite transaction that failed), so a restart, even offline,
+/// still hides them; a file that can't be read hides every vault until a
+/// list write commits.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 struct Denied {
     tainted: HashSet<VaultRef>,
     /// Every vault of the kind: the cache couldn't even be read to tell
     /// which ones the answer took away.
     private_all: bool,
     team_all: bool,
+    /// Vaults a committed sync settled while their kind is denied as a
+    /// whole.
+    exempt: HashSet<VaultRef>,
 }
 
 impl Denied {
     fn denies(&self, r: VaultRef) -> bool {
-        self.tainted.contains(&r) || *self.all(r.kind)
+        self.tainted.contains(&r) || (*self.all(r.kind) && !self.exempt.contains(&r))
+    }
+
+    fn deny_kind(&mut self, kind: VaultKind) {
+        *self.all_mut(kind) = true;
+        self.exempt.retain(|r| r.kind != kind);
+    }
+
+    fn settle_kind(&mut self, kind: VaultKind) {
+        *self.all_mut(kind) = false;
+        self.exempt.retain(|r| r.kind != kind);
+    }
+
+    /// A committed sync of `r` replaced its rows.
+    fn settle_vault(&mut self, r: VaultRef) {
+        self.tainted.remove(&r);
+        if *self.all(r.kind) {
+            self.exempt.insert(r);
+        }
+    }
+
+    fn load(path: &Path) -> Self {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| Self {
+                // Unreadable: nothing is known to be safe.
+                private_all: true,
+                team_all: true,
+                ..Self::default()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Self {
+                private_all: true,
+                team_all: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Best effort: a disk that refuses even this leaves the denial for
+    /// this run only.
+    fn save(&self, path: &Path) {
+        if *self == Self::default() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let Ok(json) = serde_json::to_vec(self) else { return };
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        let written = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&tmp).and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(&json)?;
+                f.sync_all()
+            })
+        };
+        if written.is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     fn all(&self, kind: VaultKind) -> &bool {
@@ -199,6 +274,14 @@ pub enum TeamList<'a> {
     Keep,
 }
 
+/// What a denial covers, for the syncer's barriers.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Denial {
+    pub vaults: Vec<VaultRef>,
+    /// Kinds denied as a whole (the cache couldn't be read).
+    pub kinds: Vec<VaultKind>,
+}
+
 /// What a list write did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ListWrite {
@@ -237,14 +320,23 @@ impl Cache {
             }
         }
         let conn = Connection::open(path).map_err(|_| CacheError::Open)?;
-        Self::init(conn)
+        Self::init(conn, Some(Self::denied_path_of(path)))
+    }
+
+    /// The denial file next to the cache at `path` (`<file>-denied`, beside
+    /// `-wal` and `-shm`).
+    pub fn denied_path_of(path: &Path) -> std::path::PathBuf {
+        let mut p = path.as_os_str().to_owned();
+        p.push("-denied");
+        p.into()
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory().map_err(|_| CacheError::Open)?)
+        Self::init(Connection::open_in_memory().map_err(|_| CacheError::Open)?, None)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(conn: Connection, denied_path: Option<std::path::PathBuf>) -> Result<Self> {
+        let denied = Mutex::new(denied_path.as_deref().map(Denied::load).unwrap_or_default());
         conn.execute_batch(
             "PRAGMA secure_delete = ON;
              PRAGMA journal_mode = WAL;
@@ -305,7 +397,8 @@ impl Cache {
                     purge_pending: std::sync::atomic::AtomicBool::new(false),
                     revision: std::sync::atomic::AtomicU64::new(0),
                     keyring: std::sync::OnceLock::new(),
-                    denied: Mutex::new(Denied::default()),
+                    denied,
+                    denied_path,
                 };
                 cache.clear()?;
                 cache.lock()?.execute(
@@ -320,7 +413,8 @@ impl Cache {
             purge_pending: std::sync::atomic::AtomicBool::new(false),
             revision: std::sync::atomic::AtomicU64::new(0),
             keyring: std::sync::OnceLock::new(),
-            denied: Mutex::new(Denied::default()),
+            denied,
+            denied_path,
         })
     }
 
@@ -414,6 +508,19 @@ impl Cache {
         self.denied.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Change the denials and keep the file in step. Under the connection.
+    fn settle<T>(&self, f: impl FnOnce(&mut Denied) -> T) -> T {
+        let mut d = self.denied();
+        let before = d.clone();
+        let out = f(&mut d);
+        if *d != before {
+            if let Some(path) = &self.denied_path {
+                d.save(path);
+            }
+        }
+        out
+    }
+
     fn is_denied(&self, r: VaultRef) -> bool {
         self.denied().denies(r)
     }
@@ -422,19 +529,19 @@ impl Cache {
     /// dropped (vaults it no longer has, team memberships it narrowed)
     /// reads as gone ([`Denied`]). Returns the vaults it covers, for the
     /// caller's sync barrier.
-    pub fn deny_lists(&self, private: Option<&[ApiVault]>, team: TeamList<'_>) -> Vec<VaultRef> {
+    pub fn deny_lists(&self, private: Option<&[ApiVault]>, team: TeamList<'_>) -> Denial {
         self.deny(|conn, d| {
-            let mut out = Vec::new();
+            let mut out = Denial::default();
             if let Some(list) = private {
                 let answer = list.iter().filter_map(|v| Some((v.id, serde_json::to_string(v).ok()?)));
-                out.extend(Self::taint_against(conn, d, VaultKind::Private, answer.collect()));
+                Self::taint_against(conn, d, VaultKind::Private, answer.collect(), &mut out);
             }
             match team {
                 TeamList::Rows(rows) => {
                     let answer = rows.iter().filter_map(|v| Some((v.id, serde_json::to_string(v).ok()?)));
-                    out.extend(Self::taint_against(conn, d, VaultKind::Team, answer.collect()));
+                    Self::taint_against(conn, d, VaultKind::Team, answer.collect(), &mut out);
                 }
-                TeamList::Off => out.extend(Self::taint_against(conn, d, VaultKind::Team, Default::default())),
+                TeamList::Off => Self::taint_against(conn, d, VaultKind::Team, Default::default(), &mut out),
                 TeamList::Keep => {}
             }
             out
@@ -442,14 +549,20 @@ impl Cache {
     }
 
     /// Team vaults went off but the drop couldn't be written.
-    pub fn deny_team(&self) -> Vec<VaultRef> {
+    pub fn deny_team(&self) -> Denial {
         self.deny_lists(None, TeamList::Off)
     }
 
     /// An answer about one vault couldn't be written (a 404, a sync that
     /// may have revoked rows): it reads as gone until a write settles it.
     pub fn deny_vault(&self, r: VaultRef) {
-        self.deny(|_, d| d.tainted.insert(r));
+        self.deny(|_, d| {
+            d.tainted.insert(r);
+            Denial {
+                vaults: vec![r],
+                kinds: Vec::new(),
+            }
+        });
     }
 
     /// Taint the cached vaults of `kind` that `answer` (id → resource
@@ -460,7 +573,8 @@ impl Cache {
         d: &mut Denied,
         kind: VaultKind,
         answer: std::collections::HashMap<u64, String>,
-    ) -> Vec<VaultRef> {
+        out: &mut Denial,
+    ) {
         let (vaults, _) = tables(kind);
         let existing = (|| -> Result<Vec<(u64, String)>> {
             let mut stmt = conn.prepare(&format!("SELECT id, resource FROM {vaults}"))?;
@@ -468,10 +582,10 @@ impl Cache {
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })();
         let Ok(existing) = existing else {
-            *d.all_mut(kind) = true;
-            return Vec::new();
+            d.deny_kind(kind);
+            out.kinds.push(kind);
+            return;
         };
-        let mut out = Vec::new();
         for (id, old) in existing {
             let taken = match answer.get(&id) {
                 None => true,
@@ -480,26 +594,27 @@ impl Cache {
             if taken {
                 let r = VaultRef { kind, id };
                 d.tainted.insert(r);
-                out.push(r);
+                out.vaults.push(r);
             }
         }
-        out
     }
 
-    /// Record a denial and evict the keys it covers, under the connection
-    /// (taken even if poisoned: this must not fail open), so no unlock
-    /// installs from a snapshot read before it. Unlocks in flight are
-    /// refused at install: the vault has no snapshot any more.
-    fn deny<T>(&self, f: impl FnOnce(&Connection, &mut Denied) -> T) -> T {
+    /// Record a denial, keep it on disk, and evict the keys it covers,
+    /// under the connection (taken even if poisoned: this must not fail
+    /// open), so no unlock installs from a snapshot read before it. Every
+    /// unlock of a denied vault still in flight is superseded, resident or
+    /// not, so none outlives the denial even if a sync settles it first.
+    fn deny(&self, f: impl FnOnce(&Connection, &mut Denied) -> Denial) -> Denial {
         let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut denied = self.denied();
-        let out = f(&conn, &mut denied);
+        let out = self.settle(|d| f(&conn, d));
         let Some(keyring) = self.keyring.get() else { return out };
-        let (refs, mut changes) = keyring.unlocked_quiet();
-        for r in refs.into_iter().filter(|r| denied.denies(*r)) {
-            changes.extend(keyring.evict_quiet(r, crate::LockReason::Removed));
+        let mut changes = Vec::new();
+        for r in &out.vaults {
+            changes.extend(keyring.evict_quiet(*r, crate::LockReason::Removed));
         }
-        drop(denied);
+        for kind in &out.kinds {
+            changes.extend(keyring.supersede_kind_quiet(*kind, crate::LockReason::Removed));
+        }
         drop(conn);
         keyring.emit(changes);
         out
@@ -821,15 +936,14 @@ impl Cache {
             }
         }
         tx.commit()?;
-        {
-            let mut d = self.denied();
+        self.settle(|d| {
             for r in settled.iter().chain(&removed) {
                 d.tainted.remove(r);
             }
             for kind in covered {
-                *d.all_mut(kind) = false;
+                d.settle_kind(kind);
             }
-        }
+        });
         self.purge(&conn, true);
         self.publish(conn, Touched::All, &narrowed);
         Ok(ListWrite {
@@ -851,11 +965,10 @@ impl Cache {
             [],
         )?;
         tx.commit()?;
-        {
-            let mut d = self.denied();
-            d.team_all = false;
+        self.settle(|d| {
+            d.settle_kind(VaultKind::Team);
             d.tainted.retain(|r| r.kind != VaultKind::Team);
-        }
+        });
         self.purge(&conn, !removed.is_empty());
         self.publish(conn, Touched::All, &[]);
         Ok(removed)
@@ -913,7 +1026,10 @@ impl Cache {
         tx.execute(&format!("DELETE FROM {secrets} WHERE vault_id = ?1"), [r.id as i64])?;
         let n = tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [r.id as i64])?;
         tx.commit()?;
-        self.denied().tainted.remove(&r);
+        self.settle(|d| {
+            d.tainted.remove(&r);
+            d.exempt.remove(&r);
+        });
         self.purge(&conn, true);
         self.publish(conn, Touched::Vault(r), &[]);
         Ok(n > 0)
@@ -996,7 +1112,7 @@ impl Cache {
         tx.commit()?;
         // A committed sync replaces the vault's state and rows (live ids
         // drop whatever it no longer offers): it settles a denial.
-        self.denied().tainted.remove(&r);
+        self.settle(|d| d.settle_vault(r));
         self.purge(&conn, deleted);
         self.publish(conn, Touched::Vault(r), &[]);
         Ok(true)
@@ -1071,7 +1187,7 @@ impl Cache {
         }
         tx.execute("DELETE FROM meta WHERE key = 'team_available'", [])?;
         tx.commit()?;
-        *self.denied() = Denied::default();
+        self.settle(|d| *d = Denied::default());
         // Fold the WAL back so deleted pages don't linger in the -wal file.
         // A busy checkpoint (a reader holding an old snapshot) leaves them
         // there, so the wipe counts as failed and is retried.
@@ -1541,7 +1657,10 @@ pub(crate) mod tests {
             .is_err());
         assert_eq!(
             c.deny_lists(None, TeamList::Rows(std::slice::from_ref(&narrowed))),
-            vec![r]
+            Denial {
+                vaults: vec![r],
+                kinds: Vec::new()
+            }
         );
         assert!(!k.is_unlocked(r), "the key goes");
         assert!(c.snapshot(r).unwrap().is_none(), "nothing to unlock from");
@@ -1614,6 +1733,92 @@ pub(crate) mod tests {
         assert_eq!(c.device_pref("locale").unwrap().as_deref(), Some("pl"));
         c.set_device_pref("locale", None).unwrap();
         assert!(c.device_pref("locale").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_denial_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("mv-denied-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("cache.sqlite");
+        let denied = Cache::denied_path_of(&p);
+        let r = VaultRef::team(4);
+        {
+            let c = Cache::open(&p).unwrap();
+            c.bind_owner("o").unwrap();
+            c.write_lists(
+                "o",
+                None,
+                TeamList::Rows(&[team_vault(4), team_vault(5)]),
+                &HashSet::new(),
+            )
+            .unwrap();
+            c.deny_vault(r);
+        }
+        {
+            // Offline restart: still hidden.
+            let c = Cache::open(&p).unwrap();
+            assert!(c.snapshot(r).unwrap().is_none());
+            assert!(c.snapshot(VaultRef::team(5)).unwrap().is_some());
+        }
+        // A denial file that can't be read trusts nothing.
+        std::fs::write(&denied, b"not json").unwrap();
+        {
+            let c = Cache::open(&p).unwrap();
+            assert!(c.snapshot(VaultRef::team(5)).unwrap().is_none());
+            assert!(c.vaults().unwrap().is_empty() && c.team_vaults().unwrap().is_empty());
+            // A committed list settles it, and the file goes once nothing is denied.
+            c.write_lists("o", Some(&[]), TeamList::Rows(&[team_vault(5)]), &HashSet::new())
+                .unwrap();
+            assert!(c.snapshot(VaultRef::team(5)).unwrap().is_some());
+            assert!(!denied.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kind_wide_denial_supersedes_unlocks_and_a_sync_settles_its_vault() {
+        use crate::keyring::tests::fixture;
+
+        let c = Cache::open_in_memory().unwrap();
+        let k = std::sync::Arc::new(Keyring::new());
+        c.attach_keyring(k.clone());
+        c.bind_owner("o").unwrap();
+        c.write_lists(
+            "o",
+            None,
+            TeamList::Rows(&[team_vault(4), team_vault(5)]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        let r = VaultRef::team(4);
+        let (state, mk, _) = fixture(r);
+        let pending = k.begin(r);
+        // The cache couldn't tell which team vaults an answer took away.
+        c.deny(|_, d| {
+            d.deny_kind(VaultKind::Team);
+            Denial {
+                vaults: Vec::new(),
+                kinds: vec![VaultKind::Team],
+            }
+        });
+        assert!(c.snapshot(r).unwrap().is_none());
+        assert!(c.team_vaults().unwrap().is_empty());
+        assert_eq!(
+            k.adopt(pending, &state, crate::locked::LockedKey::new(mk), &[], 1)
+                .unwrap_err(),
+            crate::UnlockError::Superseded,
+            "an unlock in flight of a vault not yet resident is superseded too"
+        );
+        // A sync of vault 4 that commits settles that vault only.
+        let fresh = VaultSync {
+            vault: team_vault(4),
+            secrets: vec![soft(1, "a")],
+            live_ids: vec![1],
+            cursor: None,
+        };
+        c.apply_team_sync(&fresh, 1).unwrap();
+        assert!(c.snapshot(r).unwrap().is_some());
+        assert!(c.snapshot(VaultRef::team(5)).unwrap().is_none());
     }
 
     #[test]
