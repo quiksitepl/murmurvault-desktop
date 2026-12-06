@@ -133,13 +133,18 @@ export function useVaultShell() {
     if (selectedItem.value && sameVault(selectedItem.value.vault, r)) selectedItem.value = null;
   };
 
-  /** Keep a valid selection: the previous one if it still exists, else the first vault. */
+  /**
+   * Keep a valid selection: the previous one if it still exists, else the
+   * first vault. True when it picked another vault (which then syncs, as a
+   * click would).
+   */
   const reselect = () => {
     const vaults = allVaults.value;
-    if (selected.value && vaults.some((v) => sameVault(v, selected.value!))) return;
+    if (selected.value && vaults.some((v) => sameVault(v, selected.value!))) return false;
     const first = vaults[0];
     selected.value = first ? { kind: first.kind, id: first.id } : null;
     selectedItem.value = null;
+    return selected.value !== null;
   };
 
   const reload = async () => {
@@ -149,7 +154,7 @@ export function useVaultShell() {
       if (!alive || !fresh()) return;
       lists.value = l;
       unlocked.value = u;
-      reselect();
+      if (reselect()) void sync();
     } catch (e) {
       show(e);
     }
@@ -252,8 +257,8 @@ export function useVaultShell() {
         if (selected.value && sameVault(r, selected.value)) void loadItems();
       }),
     );
+    // The first list selects a vault, which syncs it.
     await reload();
-    void sync();
   });
   onBeforeUnmount(() => {
     alive = false;

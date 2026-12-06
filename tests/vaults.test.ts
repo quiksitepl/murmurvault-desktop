@@ -119,6 +119,9 @@ describe("VaultShell lists", () => {
     listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
     await flushPromises();
     expect(w.get("[data-test=vault-title]").text()).toBe("Shared");
+    // The vault picked in its place syncs, as a click would.
+    const syncs = invoke.mock.calls.filter(([cmd]) => cmd === "vault_sync").map(([, a]) => a);
+    expect(syncs).toContainEqual({ vault: { kind: "team", id: 1 } });
   });
 
   it("syncs a vault selected while another vault's sync is still out", async () => {
