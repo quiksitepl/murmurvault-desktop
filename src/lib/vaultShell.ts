@@ -160,6 +160,8 @@ export function useVaultShell() {
       const accepted = wasPending && !!current.value && current.value.team?.status !== "pending";
       if (reselect() || accepted) void sync();
     } catch (e) {
+      // A newer reload answered meanwhile: its outcome stands.
+      if (!alive || !fresh()) return;
       show(e);
     }
     await Promise.all([loadItems(), runSearch()]);

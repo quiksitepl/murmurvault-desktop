@@ -110,6 +110,23 @@ describe("VaultShell lists", () => {
     expect(w.find("[data-test=no-vaults]").exists()).toBe(true);
   });
 
+  it("never shows the failure of a list read a newer one overtook", async () => {
+    backend(() => lists());
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    let failFirst: (e: unknown) => void = () => {};
+    let n = 0;
+    backend(() =>
+      n++ === 0 ? new Promise<VaultLists>((_, reject) => (failFirst = reject)) : Promise.resolve(lists()),
+    );
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
+    await flushPromises();
+    failFirst({ code: "E_NETWORK", status: 0, message: null });
+    await flushPromises();
+    expect(w.find("[data-test=error]").exists()).toBe(false);
+  });
+
   it("selects the next vault when the selected one goes away", async () => {
     backend(() => lists());
     const w = mount(VaultShell, { props: { status, probe: false } });
