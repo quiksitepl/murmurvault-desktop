@@ -41,23 +41,42 @@ impl From<SyncError> for CommandError {
     }
 }
 
-/// The cache directory: owner-only on Unix, so the SQLite file and its
-/// `-wal` / `-shm` companions are never readable by other local users
-/// whatever the umask. (Windows: the per-user Local AppData ACL.)
-fn private_dir(dir: &Path) {
-    let _ = std::fs::create_dir_all(dir);
+/// The cache directory: owner-only on Unix, created that way (not
+/// tightened afterwards) and checked, so the SQLite file and its `-wal` /
+/// `-shm` companions are never readable by other local users whatever the
+/// umask. False when it can't be made private. (Windows: the per-user
+/// Local AppData ACL.)
+fn private_dir(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .is_err()
+        {
+            return false;
+        }
+        // An existing directory keeps its mode: tighten, then check.
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).is_ok()
     }
 }
 
 /// The cache file for this server, owner-only. A file that won't open
-/// (corrupt, schema from a broken build) is deleted and recreated: it only
-/// ever holds what the server can send again. If even that fails, an
-/// in-memory cache keeps the app usable online.
-fn open_cache(path: &Path) -> Cache {
+/// (corrupt, schema from a broken build, wrong mode) is deleted and
+/// recreated: it only ever holds what the server can send again. If even
+/// that fails, or the directory can't be made private, an in-memory cache
+/// keeps the app usable online.
+fn open_cache(dir: &Path, path: &Path) -> Cache {
+    if !private_dir(dir) {
+        return Cache::open_in_memory().expect("in-memory SQLite");
+    }
     if let Ok(cache) = Cache::open(path) {
         return cache;
     }
@@ -71,27 +90,23 @@ fn open_cache(path: &Path) -> Cache {
         .expect("in-memory SQLite")
 }
 
-/// After [`crate::account::init`]: open the cache, register its wipe, and
-/// refresh the lists in the background when signed in.
+/// After [`crate::account::init`], before [`crate::account::boot`]: open
+/// the cache and register its wipe, so a wipe pending from the last run
+/// clears it at boot.
 pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
-    let session: Arc<Session> = app.state::<Account>().session.clone();
-    let slot = session.api().env().slot();
+    let account = app.state::<Account>();
+    let session: Arc<Session> = account.session.clone();
+    // Per server and credential backend, like the wipe marker.
+    let slot = account.local_slot.clone();
     let dir = app
         .path()
         .app_local_data_dir()
         .map_err(|_| CommandError::from(murmurvault_client::ErrorCode::Wipe))?
         .join("cache");
-    private_dir(&dir);
-    let cache = Arc::new(open_cache(&dir.join(format!("vaults@{slot}.sqlite"))));
+    let cache = Arc::new(open_cache(&dir, &dir.join(format!("vaults@{slot}.sqlite"))));
 
     let wipe = cache.clone();
     session.add_wiper("cache", move || wipe.clear().map_err(|_| ()));
-    let status = session.status();
-    if status.state == murmurvault_client::session::State::SignedOut && !status.wipe_pending {
-        // Signed out with rows left (the token vanished from the keychain,
-        // or a build without the wiper): never show them to the next account.
-        let _ = cache.clear();
-    }
 
     let syncer = Arc::new(Syncer::new(session.clone(), cache, ApiRemote(session.clone())));
     let handle = app.clone();
@@ -99,14 +114,27 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         let _ = handle.emit(VAULTS_EVENT, change);
     });
     app.manage(Vaults {
-        syncer: syncer.clone(),
-        session: session.clone(),
+        syncer,
+        session,
         last_focus_refresh: AtomicI64::new(0),
     });
-    if session.is_signed_in() {
-        refresh_in_background(app);
-    }
     Ok(())
+}
+
+/// After [`crate::account::boot`]: refresh the lists when signed in. When
+/// signed out with rows left (the token vanished from the keychain, a
+/// build without the wiper), clear them so the next account never sees
+/// them; a pending wipe already did, or will on the next sign-in attempt.
+pub fn after_boot<R: Runtime>(app: &AppHandle<R>) {
+    let Some(vaults) = app.try_state::<Vaults>() else {
+        return;
+    };
+    let status = vaults.session.status();
+    if status.state == murmurvault_client::session::State::SignedIn {
+        refresh_in_background(app);
+    } else if !status.wipe_pending {
+        let _ = vaults.syncer.cache().clear();
+    }
 }
 
 /// Refresh the lists without waiting (launch, sign-in, focus). Failures
@@ -218,7 +246,22 @@ fn team_summary(v: &ApiTeamVault, synced_at: Option<i64>) -> VaultSummary {
     }
 }
 
+/// The cached lists, read under the session lock while signed in: never
+/// rows of an account that just signed out (empty lists instead).
 fn lists(vaults: &Vaults) -> Result<VaultLists, CommandError> {
+    let session = &vaults.session;
+    session
+        .with_generation(session.generation(), || read_lists(vaults))
+        .unwrap_or_else(|| {
+            Ok(VaultLists {
+                vaults: Vec::new(),
+                team_vaults: Vec::new(),
+                team_available: false,
+            })
+        })
+}
+
+fn read_lists(vaults: &Vaults) -> Result<VaultLists, CommandError> {
     let syncer = &vaults.syncer;
     let lists = syncer.lists()?;
     let synced = |r: VaultRef| syncer.cache().sync_info(r).ok().flatten().and_then(|i| i.synced_at);

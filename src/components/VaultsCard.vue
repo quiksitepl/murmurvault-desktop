@@ -1,21 +1,28 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from "vue";
-import { isCommandError } from "../lib/session";
+import { isCommandError, onSessionChanged } from "../lib/session";
 import { onVaultsChanged, type VaultLists, type VaultRef, vaultSync, vaultsList, vaultsRefresh } from "../lib/vaults";
 
 // M1 debug card: cached lists + manual refresh/sync until the vault UI
 // replaces it.
 const lists = ref<VaultLists | null>(null);
 const error = ref<string | null>(null);
-let unlisten: (() => void) | null = null;
+const unlisteners: Array<() => void> = [];
+// Bumped on every session change: an answer to a request sent before it
+// belongs to the previous account and is dropped.
+let epoch = 0;
 
 const act = async (fn: () => Promise<unknown>) => {
+  const mine = epoch;
   error.value = null;
   try {
     await fn();
-    lists.value = await vaultsList();
+    const next = await vaultsList();
+    if (mine === epoch) lists.value = next;
   } catch (e) {
-    error.value = isCommandError(e) ? `${e.code}${e.status ? ` (HTTP ${e.status})` : ""}` : String(e);
+    if (mine === epoch) {
+      error.value = isCommandError(e) ? `${e.code}${e.status ? ` (HTTP ${e.status})` : ""}` : String(e);
+    }
   }
 };
 
@@ -23,10 +30,18 @@ const synced = (at: number | null) => (at ? new Date(at * 1000).toLocaleTimeStri
 const sync = (r: VaultRef) => act(() => vaultSync({ kind: r.kind, id: r.id }));
 
 onMounted(async () => {
-  unlisten = await onVaultsChanged(() => void act(async () => {}));
+  unlisteners.push(await onVaultsChanged(() => void act(async () => {})));
+  unlisteners.push(
+    await onSessionChanged((status) => {
+      epoch += 1;
+      lists.value = null;
+      error.value = null;
+      if (status.state === "signedIn") void act(async () => {});
+    }),
+  );
   await act(async () => {});
 });
-onBeforeUnmount(() => unlisten?.());
+onBeforeUnmount(() => unlisteners.forEach((u) => u()));
 </script>
 
 <template>

@@ -132,8 +132,13 @@ pub fn run() {
                     std::process::exit(0);
                 }
             }
+            // Session first, then every store that registers a wiper, and
+            // only then boot: a wipe left pending by the last run must reach
+            // the cache too.
             account::init(app.handle()).map_err(|e| format!("session init failed: {}", e.code))?;
             vaults::init(app.handle()).map_err(|e| format!("vault cache init failed: {}", e.code))?;
+            account::boot(app.handle());
+            vaults::after_boot(app.handle());
             hotkeys::register_defaults(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());

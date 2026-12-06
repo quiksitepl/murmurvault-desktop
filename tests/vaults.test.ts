@@ -81,4 +81,29 @@ describe("VaultsCard", () => {
     expect(invoke).toHaveBeenCalledWith("vault_sync", { vault: { kind: "team", id: 1 } });
     expect(w.get("[data-test=vaults-error]").text()).toBe("E_NOT_FOUND (HTTP 404)");
   });
+
+  it("drops the previous account's lists on a session change, including late answers", async () => {
+    invoke.mockResolvedValue(lists());
+    const w = mount(VaultsCard);
+    await flushPromises();
+    expect(w.findAll("[data-test=vault-row]")).toHaveLength(1);
+
+    // A refresh sent before sign-out answers after it.
+    let answer: (v: VaultLists) => void = () => {};
+    invoke.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
+    listeners.get("session-changed")?.({ payload: { state: "signedOut", revision: 3 } });
+    await flushPromises();
+    expect(w.findAll("[data-test=vault-row]")).toHaveLength(0);
+    answer(lists());
+    await flushPromises();
+    expect(w.findAll("[data-test=vault-row]")).toHaveLength(0);
+
+    // Signing in again loads the new account's lists.
+    invoke.mockResolvedValue(lists({ vaults: [row({ id: 9, name: "Other" })], teamVaults: [] }));
+    listeners.get("session-changed")?.({ payload: { state: "signedIn", revision: 4 } });
+    await flushPromises();
+    expect(w.text()).toContain("Other");
+    expect(w.text()).not.toContain("Personal");
+  });
 });

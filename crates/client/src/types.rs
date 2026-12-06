@@ -105,13 +105,39 @@ impl VaultRef {
     }
 }
 
-/// KDF parameters as the web stores them per vault.
+/// KDF parameters as the web stores them per vault. The server validates
+/// them with Laravel's `integer` rule, which also passes numeric strings,
+/// and stores the array as sent: accept both shapes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KdfParamsDto {
     pub algo: String,
+    #[serde(deserialize_with = "lenient_u64")]
     pub ops: u64,
+    #[serde(deserialize_with = "lenient_u64")]
     pub mem: u64,
+    #[serde(deserialize_with = "lenient_u32")]
     pub alg: u32,
+}
+
+/// A JSON number, or a string of ASCII digits.
+fn lenient_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum N {
+        Num(u64),
+        Str(String),
+    }
+    match N::deserialize(d)? {
+        N::Num(n) => Ok(n),
+        N::Str(s) if !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().map_err(serde::de::Error::custom)
+        }
+        N::Str(_) => Err(serde::de::Error::custom("not an integer")),
+    }
+}
+
+fn lenient_u32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    u32::try_from(lenient_u64(d)?).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +382,15 @@ mod resource_tests {
         }))
         .unwrap();
         assert!(sync.cursor.is_none());
+    }
+
+    #[test]
+    fn kdf_numbers_may_arrive_as_strings() {
+        let p: KdfParamsDto =
+            serde_json::from_str(r#"{"algo":"argon2id13","ops":"3","mem":"268435456","alg":2}"#).unwrap();
+        assert_eq!((p.ops, p.mem, p.alg), (3, 268_435_456, 2));
+        assert!(serde_json::from_str::<KdfParamsDto>(r#"{"algo":"a","ops":"3x","mem":1,"alg":2}"#).is_err());
+        assert!(serde_json::from_str::<KdfParamsDto>(r#"{"algo":"a","ops":-1,"mem":1,"alg":2}"#).is_err());
     }
 
     #[test]

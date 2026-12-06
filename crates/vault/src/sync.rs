@@ -9,13 +9,15 @@
 //! - `GET …/sync?since=cursor` upserts changed rows, drops ids missing from
 //!   `live_ids` and stores the cursor verbatim. One sync per vault at a
 //!   time; a caller arriving while one runs waits for it and shares its
-//!   result. A 404 (vault deleted, access revoked) refreshes the lists,
-//!   which drop the vault.
+//!   result. A 404 (vault deleted, access revoked) drops the vault and its
+//!   rows at once. Team vaults always sync in full (see `sync_now`).
+//! - Answers are ordered by when their request went out: an older answer
+//!   never overwrites (or adds, or removes) a vault a newer one wrote.
 //! - Every cache write runs through [`Session::with_generation`]: an answer
 //!   that arrives after sign-out, a 401 wipe or a new sign-in is dropped
 //!   unseen, and can't interleave with the wipe.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -144,14 +146,14 @@ pub enum Change {
     Vault { vault: VaultRef },
 }
 
-type Hook<T> = Box<dyn Fn(T) + Send + Sync>;
+type Hook<T> = Arc<dyn Fn(T) + Send + Sync>;
 
-/// One vault's single-flight slot: the async lock serialises syncs, `done`
-/// counts finished ones and `last` keeps the latest result for callers that
-/// waited on it.
+/// One single-flight slot: the async lock serialises runs, `done` counts
+/// finished ones, and the lock keeps the latest result with the session
+/// generation it ran for, for callers that waited on it.
 #[derive(Default)]
 struct Slot {
-    run: tokio::sync::Mutex<Option<Result<bool>>>,
+    run: tokio::sync::Mutex<Option<(u64, Result<bool>)>>,
     done: AtomicU64,
 }
 
@@ -163,6 +165,14 @@ pub struct Syncer<R: Remote> {
     lists: Slot,
     on_removed: Mutex<Vec<Hook<VaultRef>>>,
     on_change: Mutex<Option<Hook<Change>>>,
+    /// Orders answers by when their request went out. Every request (list,
+    /// sync) takes the next ticket before it's sent; `written` keeps, per
+    /// vault, the ticket of the answer its cached resource (or its removal
+    /// after a 404) came from. An answer only writes a vault's resource, or
+    /// adds or removes the vault, when its ticket is newer: a slow list
+    /// can't undo a newer sync, nor bring back a vault a 404 dropped.
+    tickets: AtomicU64,
+    written: Mutex<HashMap<VaultRef, u64>>,
 }
 
 impl<R: Remote> Syncer<R> {
@@ -175,6 +185,8 @@ impl<R: Remote> Syncer<R> {
             lists: Slot::default(),
             on_removed: Mutex::new(Vec::new()),
             on_change: Mutex::new(None),
+            tickets: AtomicU64::new(0),
+            written: Mutex::new(HashMap::new()),
         }
     }
 
@@ -186,21 +198,42 @@ impl<R: Remote> Syncer<R> {
     /// listing, after its cached rows are gone.
     pub fn add_on_removed(&self, f: impl Fn(VaultRef) + Send + Sync + 'static) {
         if let Ok(mut hooks) = self.on_removed.lock() {
-            hooks.push(Box::new(f));
+            hooks.push(Arc::new(f));
         }
     }
 
     pub fn set_on_change(&self, f: impl Fn(Change) + Send + Sync + 'static) {
         if let Ok(mut slot) = self.on_change.lock() {
-            *slot = Some(Box::new(f));
+            *slot = Some(Arc::new(f));
         }
     }
 
     fn changed(&self, change: Change) {
-        if let Ok(cb) = self.on_change.lock() {
-            if let Some(cb) = cb.as_ref() {
-                cb(change);
-            }
+        // Called outside the registry lock, so a callback may register.
+        let cb = self.on_change.lock().ok().and_then(|cb| cb.clone());
+        if let Some(cb) = cb {
+            cb(change);
+        }
+    }
+
+    /// Take a ticket for a request about to go out.
+    fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Vaults whose cached state came from an answer newer than `ticket`.
+    fn newer_than(&self, ticket: u64) -> HashSet<VaultRef> {
+        let written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+        written.iter().filter(|(_, &t)| t > ticket).map(|(r, _)| *r).collect()
+    }
+
+    /// Record that `refs` now hold the answer of `ticket`. Call inside the
+    /// cache commit (under the session lock).
+    fn record(&self, ticket: u64, refs: impl IntoIterator<Item = VaultRef>) {
+        let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+        for r in refs {
+            let t = written.entry(r).or_insert(0);
+            *t = (*t).max(ticket);
         }
     }
 
@@ -216,21 +249,25 @@ impl<R: Remote> Syncer<R> {
 
     /// Run `work` once for every caller that arrives before it finishes:
     /// a caller that had to wait gets the result of the run that held the
-    /// lock instead of starting another.
-    async fn single_flight<F, Fut>(slot: &Slot, work: F) -> Result<bool>
+    /// lock instead of starting another, if that run was for the same
+    /// session (generation).
+    async fn single_flight<F, Fut>(&self, slot: &Slot, work: F) -> Result<bool>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<bool>>,
     {
+        let generation = self.session.generation();
         let seen = slot.done.load(Ordering::Acquire);
         let mut last = slot.run.lock().await;
         if slot.done.load(Ordering::Acquire) != seen {
-            if let Some(result) = last.as_ref() {
-                return result.clone();
+            if let Some((g, result)) = last.as_ref() {
+                if *g == generation {
+                    return result.clone();
+                }
             }
         }
         let result = work().await;
-        *last = Some(result.clone());
+        *last = Some((generation, result.clone()));
         slot.done.fetch_add(1, Ordering::AcqRel);
         result
     }
@@ -238,11 +275,12 @@ impl<R: Remote> Syncer<R> {
     /// Refresh both lists from the server into the cache. Returns true when
     /// the lists landed.
     pub async fn refresh_lists(&self) -> Result<bool> {
-        Self::single_flight(&self.lists, || self.refresh_lists_now()).await
+        self.single_flight(&self.lists, || self.refresh_lists_now()).await
     }
 
     async fn refresh_lists_now(&self) -> Result<bool> {
         let generation = self.session.generation();
+        let ticket = self.ticket();
         let (vaults, team) = tokio::join!(self.remote.vaults(), self.remote.team_vaults());
         let vaults = vaults?;
         let team = match team {
@@ -253,9 +291,21 @@ impl<R: Remote> Syncer<R> {
         let removed = self
             .session
             .with_generation(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
-                let mut removed = self.cache.write_vaults(&vaults)?;
-                removed.extend(self.cache.write_team_vaults(team.as_deref().unwrap_or_default())?);
+                // Vaults holding a newer answer (a sync, a 404) keep it:
+                // this list is older for them.
+                let skip = self.newer_than(ticket);
+                let mut removed = self.cache.write_vaults(&vaults, &skip)?;
+                removed.extend(
+                    self.cache
+                        .write_team_vaults(team.as_deref().unwrap_or_default(), &skip)?,
+                );
                 self.cache.set_team_available(team.is_some())?;
+                let listed = vaults
+                    .iter()
+                    .map(|v| VaultRef::private(v.id))
+                    .chain(team.iter().flatten().map(|v| VaultRef::team(v.id)))
+                    .filter(|r| !skip.contains(r));
+                self.record(ticket, listed.chain(removed.iter().copied()).collect::<Vec<_>>());
                 Ok(removed)
             })
             .ok_or(SyncError::SessionChanged)??;
@@ -273,11 +323,11 @@ impl<R: Remote> Syncer<R> {
                 slots.remove(r);
             }
         }
-        if let Ok(hooks) = self.on_removed.lock() {
-            for r in refs {
-                for hook in hooks.iter() {
-                    hook(*r);
-                }
+        // Snapshot, then call outside the registry lock.
+        let hooks: Vec<Hook<VaultRef>> = self.on_removed.lock().map(|h| h.clone()).unwrap_or_default();
+        for r in refs {
+            for hook in &hooks {
+                hook(*r);
             }
         }
     }
@@ -291,12 +341,29 @@ impl<R: Remote> Syncer<R> {
     /// (removed meanwhile): only a list refresh adds vaults.
     pub async fn sync(&self, r: VaultRef) -> Result<bool> {
         let slot = self.slot(r);
-        let result = Self::single_flight(&slot, || self.sync_now(r)).await;
-        if matches!(&result, Err(SyncError::Api(e)) if e.status == 404) {
-            // Deleted or access ended: the lists know, and drop it.
-            let _ = self.refresh_lists().await;
+        self.single_flight(&slot, || self.sync_now(r)).await
+    }
+
+    /// The vault is gone for this account (404: deleted, access ended):
+    /// drop it and its rows now, for the session the 404 answered, rather
+    /// than waiting for a list refresh that may fail.
+    fn forget(&self, generation: u64, ticket: u64, r: VaultRef) -> Result<()> {
+        let removed = self
+            .session
+            .with_generation(generation, || -> std::result::Result<bool, CacheError> {
+                if self.newer_than(ticket).contains(&r) {
+                    return Ok(false);
+                }
+                let removed = self.cache.remove_vault(r)?;
+                self.record(ticket, [r]);
+                Ok(removed)
+            })
+            .ok_or(SyncError::SessionChanged)??;
+        if removed {
+            self.removed(&[r]);
+            self.changed(Change::Lists);
         }
-        result
+        Ok(())
     }
 
     async fn sync_now(&self, r: VaultRef) -> Result<bool> {
@@ -304,24 +371,54 @@ impl<R: Remote> Syncer<R> {
             return Ok(false);
         }
         let generation = self.session.generation();
-        let since = self.cache.sync_info(r)?.and_then(|i| i.cursor);
+        let ticket = self.ticket();
         let now = unix_now();
+        let not_found = |e: &ApiError| e.status == 404;
         let applied = match r.kind {
             VaultKind::Private => {
-                let sync = self.remote.sync(r.id, since).await?;
+                let since = self.cache.sync_info(r)?.and_then(|i| i.cursor);
+                let sync = match self.remote.sync(r.id, since).await {
+                    Err(e) if not_found(&e) => {
+                        self.forget(generation, ticket, r)?;
+                        return Err(e.into());
+                    }
+                    other => other?,
+                };
                 if sync.vault.id != r.id {
                     return Err(ApiError::new(murmurvault_client::ErrorCode::BadResponse).into());
                 }
-                self.session
-                    .with_generation(generation, || self.cache.apply_sync(&sync, now))
+                self.session.with_generation(generation, || {
+                    let fresh = !self.newer_than(ticket).contains(&r);
+                    let applied = self.cache.apply_sync(&sync, now, fresh);
+                    if fresh {
+                        self.record(ticket, [r]);
+                    }
+                    applied
+                })
             }
             VaultKind::Team => {
-                let sync = self.remote.team_sync(r.id, since).await?;
+                // Always a full sync: the server's cursor follows entry
+                // updates only, so a grant of an older entry or a changed
+                // access scope (new key seal/wrap on old rows) would never
+                // arrive as a delta.
+                let sync = match self.remote.team_sync(r.id, None).await {
+                    Err(e) if not_found(&e) => {
+                        self.forget(generation, ticket, r)?;
+                        return Err(e.into());
+                    }
+                    other => other?,
+                };
                 if sync.vault.id != r.id {
                     return Err(ApiError::new(murmurvault_client::ErrorCode::BadResponse).into());
                 }
-                self.session
-                    .with_generation(generation, || self.cache.apply_team_sync(&sync, now))
+                self.session.with_generation(generation, || {
+                    let fresh = !self.newer_than(ticket).contains(&r);
+                    let applied = self.cache.apply_team_sync(&sync, now, fresh);
+                    if fresh {
+                        self.record(ticket, [r]);
+                    }
+                    applied
+                })
             }
         }
         .ok_or(SyncError::SessionChanged)??;
@@ -363,6 +460,8 @@ mod tests {
         since: Mutex<Vec<Option<String>>>,
         calls: AtomicUsize,
         delay: Mutex<Option<Duration>>,
+        /// Extra wait for list answers only.
+        list_delay: Mutex<Option<Duration>>,
     }
 
     fn next<T>(q: &Mutex<Vec<std::result::Result<T, ApiError>>>) -> std::result::Result<T, ApiError> {
@@ -387,6 +486,10 @@ mod tests {
     impl Remote for Arc<Fake> {
         async fn vaults(&self) -> std::result::Result<Vec<ApiVault>, ApiError> {
             self.pause().await;
+            let extra = *self.list_delay.lock().unwrap();
+            if let Some(d) = extra {
+                tokio::time::sleep(d).await;
+            }
             next(&self.vaults)
         }
         async fn team_vaults(&self) -> std::result::Result<Vec<ApiTeamVault>, ApiError> {
@@ -534,10 +637,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_404_sync_refreshes_the_lists_which_drop_the_vault() {
+    async fn a_404_sync_drops_the_vault_at_once() {
         let fake = Arc::new(Fake::default());
-        *fake.vaults.lock().unwrap() = vec![Ok(vec![]), Ok(vec![])];
-        *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)]), Ok(vec![])];
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![])];
+        *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)])];
         *fake.team_syncs.lock().unwrap() = vec![Err(not_found())];
         let (s, _) = syncer(&fake);
         let removed = Arc::new(Mutex::new(Vec::new()));
@@ -548,8 +651,77 @@ mod tests {
         assert!(matches!(s.sync(r).await, Err(SyncError::Api(e)) if e.status == 404));
         assert!(s.lists().unwrap().team_vaults.is_empty());
         assert_eq!(*removed.lock().unwrap(), vec![r]);
-        // Nothing left to sync.
+        // Nothing left to sync, and no list refresh was needed.
         assert_eq!(s.sync(r).await, Ok(false));
+        assert!(fake.vaults.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slow_list_does_not_undo_a_newer_answer() {
+        let fake = Arc::new(Fake::default());
+        let mut renamed = vault(1, 0);
+        renamed.display_name = "Renamed".into();
+        // Second list: sent before the syncs, answers after them, and still
+        // has vault 2 (since deleted) and vault 1's old name.
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![vault(1, 0), vault(2, 1)]), Ok(vec![vault(1, 0), vault(2, 1)])];
+        *fake.team.lock().unwrap() = vec![Err(not_found()), Err(not_found())];
+        *fake.syncs.lock().unwrap() = vec![Ok(vsync(renamed, vec![], vec![], "c1")), Err(not_found())];
+        let (s, _) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        *fake.list_delay.lock().unwrap() = Some(Duration::from_millis(100));
+        let (listed, _) = tokio::join!(s.refresh_lists(), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(s.sync(VaultRef::private(1)).await.unwrap());
+            assert!(s.sync(VaultRef::private(2)).await.is_err());
+        });
+        assert!(listed.unwrap());
+        let names: Vec<_> = s.lists().unwrap().vaults.into_iter().map(|v| v.display_name).collect();
+        assert_eq!(names, vec!["Renamed"]);
+    }
+
+    #[tokio::test]
+    async fn team_vaults_always_sync_in_full() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![])];
+        *fake.team.lock().unwrap() = vec![Ok(vec![team_vault(4)])];
+        let tsync = |cursor: &str| VaultSync {
+            vault: team_vault(4),
+            secrets: vec![soft(1, "a")],
+            live_ids: vec![1],
+            cursor: Some(cursor.into()),
+        };
+        *fake.team_syncs.lock().unwrap() = vec![Ok(tsync("c1")), Ok(tsync("c2"))];
+        let (s, _) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        let r = VaultRef::team(4);
+        assert!(s.sync(r).await.unwrap());
+        assert!(s.sync(r).await.unwrap());
+        assert_eq!(*fake.since.lock().unwrap(), vec![None, None]);
+        assert_eq!(s.cache().secrets(r).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_waiter_from_a_newer_session_runs_its_own_sync() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![vault(1, 0)])];
+        *fake.team.lock().unwrap() = vec![Err(not_found())];
+        *fake.syncs.lock().unwrap() = vec![
+            Ok(vsync(vault(1, 0), vec![soft(1, "a")], vec![1], "c1")),
+            Ok(vsync(vault(1, 0), vec![soft(2, "b")], vec![2], "c2")),
+        ];
+        let (s, session) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        *fake.delay.lock().unwrap() = Some(Duration::from_millis(80));
+        let r = VaultRef::private(1);
+        let (first, second) = tokio::join!(s.sync(r), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            session.boot();
+            s.sync(r).await
+        });
+        assert_eq!(first, Err(SyncError::SessionChanged));
+        assert_eq!(second, Ok(true));
+        let ids: Vec<u64> = s.cache().secrets(r).unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![2]);
     }
 
     #[tokio::test]

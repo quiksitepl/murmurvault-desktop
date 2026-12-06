@@ -18,7 +18,6 @@ pub const LOCALES: [&str; 3] = ["en", "pl", "de"];
 
 pub struct Account {
     pub session: Arc<Session>,
-    #[allow(dead_code)] // read by the vault cache (next PR)
     /// Names this device's files for this server and credential backend
     /// (wipe marker; the cache in a later PR): the server slot, plus a
     /// suffix for a debug build on the login keychain, so builds with
@@ -109,21 +108,25 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     if std::env::var_os("MURMURVAULT_PROBE_TOKEN_STORE").is_some() {
         crate::probe_log::append("token_store", &probe_token_store(&app.config().identifier));
     }
+    app.manage(Account { session, local_slot });
+    Ok(())
+}
+
+/// Second half of start-up, after every wiper is registered
+/// ([`crate::vaults::init`]): load the token, finish a pending wipe, and
+/// refresh the profile when signed in.
+pub fn boot<R: Runtime>(app: &AppHandle<R>) {
+    let session = app.state::<Account>().session.clone();
     let status = session.boot();
     crate::probe_log::append(
         "session_boot",
         &serde_json::json!({ "state": status.state, "server": status.server }),
     );
-    app.manage(Account {
-        session: session.clone(),
-        local_slot,
-    });
     if status.state == murmurvault_client::session::State::SignedIn {
         tauri::async_runtime::spawn(async move {
             let _ = session.refresh_me().await;
         });
     }
-    Ok(())
 }
 
 /// Probe builds: a save/load/delete round trip through the real OS store
