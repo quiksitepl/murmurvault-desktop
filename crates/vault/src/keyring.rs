@@ -651,19 +651,20 @@ fn kdf_params(state: &VaultState) -> KdfParams {
 /// no normalisation (web rule).
 pub fn derive_with_passphrase(state: &VaultState, passphrase: &[u8]) -> Result<LockedKey, UnlockError> {
     usable(state)?;
-    private::unlock_with_passphrase(
+    let derived = private::unlock_with_passphrase(
         passphrase,
         &state.kdf.salt,
         &kdf_params(state),
         &state.mk_wrapped_by_passphrase,
         &state.verifier,
-    )
-    .map(LockedKey::new)
-    .map_err(|e| match e {
-        CryptoError::Decrypt | CryptoError::Verifier => UnlockError::PassphraseIncorrect,
-        CryptoError::KdfParams | CryptoError::Encoding => UnlockError::BadState,
-        _ => UnlockError::Crypto,
-    })
+    );
+    // Copied from where it lies, then zeroed there (`derived` drops in place).
+    match &derived {
+        Ok(key) => Ok(LockedKey::copy_of(key)),
+        Err(CryptoError::Decrypt | CryptoError::Verifier) => Err(UnlockError::PassphraseIncorrect),
+        Err(CryptoError::KdfParams | CryptoError::Encoding) => Err(UnlockError::BadState),
+        Err(_) => Err(UnlockError::Crypto),
+    }
 }
 
 /// The PRF salt and credential ids to ask the authenticator for: one tap
@@ -685,12 +686,13 @@ pub fn derive_with_prf(state: &VaultState, credential_id: &str, prf_output: &[u8
         .iter()
         .find(|w| w.credential_id == credential_id)
         .ok_or(UnlockError::PasskeyNotLinked)?;
-    private::unlock_with_prf(prf_output, &wrapper.mk_wrapped_by_passkey, &state.verifier)
-        .map(LockedKey::new)
-        .map_err(|e| match e {
-            CryptoError::Verifier => UnlockError::VerifierMismatch,
-            _ => UnlockError::Crypto,
-        })
+    let derived = private::unlock_with_prf(prf_output, &wrapper.mk_wrapped_by_passkey, &state.verifier);
+    // As in `derive_with_passphrase`.
+    match &derived {
+        Ok(key) => Ok(LockedKey::copy_of(key)),
+        Err(CryptoError::Verifier) => Err(UnlockError::VerifierMismatch),
+        Err(_) => Err(UnlockError::Crypto),
+    }
 }
 
 #[cfg(test)]
