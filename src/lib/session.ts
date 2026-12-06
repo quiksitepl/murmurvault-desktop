@@ -13,14 +13,23 @@ export type Me = {
   features: string[];
 };
 
+/**
+ * Events and command results can arrive out of order: keep `current` unless
+ * `next` is at least as new.
+ */
+export const newerStatus = (current: SessionStatus | null, next: SessionStatus): SessionStatus =>
+  current && next.revision < current.revision ? current : next;
+
 export type SessionStatus = {
+  /** Grows with every change; a lower one is a stale snapshot. */
+  revision: number;
   state: "signedOut" | "signedIn";
   me: Me | null;
   /** 423: account scheduled for deletion on the web. */
   frozenUntil: string | null;
   /** 426: this version is below the server minimum. */
   upgradeRequired: boolean;
-  signedOutReason: "revoked" | "remoteRevokeFailed" | null;
+  signedOutReason: "revoked" | "remoteRevokeFailed" | "tokenStoreUnavailable" | null;
   /** Server host this build talks to. */
   server: string;
   signingIn: boolean;

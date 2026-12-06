@@ -100,7 +100,6 @@ impl Listener {
     /// with it.
     pub async fn wait(self, state: String, pages: Pages) -> Callback {
         let (tx, mut rx) = mpsc::channel::<Callback>(1);
-        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         let ctx = std::sync::Arc::new(Ctx {
             state,
             host: format!("127.0.0.1:{}", self.port),
@@ -120,12 +119,13 @@ impl Listener {
                     if !peer.ip().is_loopback() {
                         continue;
                     }
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
-                        continue; // dropped: too many open connections
-                    };
+                    // The set holds every handler not yet reaped, finished or
+                    // not, so this bounds both open sockets and the set.
+                    if tasks.len() >= MAX_CONNECTIONS {
+                        continue; // dropped: too many connections
+                    }
                     let (tx, ctx) = (tx.clone(), ctx.clone());
                     tasks.spawn(async move {
-                        let _permit = permit;
                         if let Ok(Some(cb)) = tokio::time::timeout(READ_TIMEOUT, serve(stream, &ctx)).await {
                             let _ = tx.try_send(cb);
                         }
@@ -145,7 +145,7 @@ struct Ctx {
 async fn serve(mut stream: TcpStream, ctx: &Ctx) -> Option<Callback> {
     let mut head = Zeroizing::new(Vec::with_capacity(1024));
     let mut buf = [0u8; 1024];
-    loop {
+    let end = loop {
         let n = stream.read(&mut buf).await.ok()?;
         if n == 0 {
             return None;
@@ -158,11 +158,13 @@ async fn serve(mut stream: TcpStream, ctx: &Ctx) -> Option<Callback> {
             respond(&mut stream, 431, "Request Header Fields Too Large", None).await;
             return None;
         }
-        if end.is_some() {
-            break;
+        if let Some(end) = end {
+            break end;
         }
-    }
-    let (status, reason, page, outcome) = route(&head, ctx);
+    };
+    // Bytes after the blank line (a body, a pipelined request) are not ours
+    // to parse.
+    let (status, reason, page, outcome) = route(&head[..end], ctx);
     respond(&mut stream, status, reason, page.map(|(t, b)| (t, b, &ctx.pages.lang))).await;
     outcome
 }
@@ -349,6 +351,21 @@ mod tests {
         let wait = tokio::spawn(l.wait("abcdefghijklmnop".into(), Pages::default()));
         send(port, get(port, "/callback?error=server_error&state=abcdefghijklmnop")).await;
         assert!(matches!(wait.await.unwrap(), Callback::Failed));
+    }
+
+    #[tokio::test]
+    async fn bytes_after_the_head_are_ignored() {
+        let l = Listener::bind().await.unwrap();
+        let port = l.port();
+        let wait = tokio::spawn(l.wait("abcdefghijklmnop".into(), Pages::default()));
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut raw = get(port, "/callback?code=c&state=abcdefghijklmnop").into_bytes();
+        raw.extend_from_slice(b"\xff\xfe not utf-8");
+        s.write_all(&raw).await.unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out).await;
+        assert!(out.starts_with(b"HTTP/1.1 200"));
+        assert!(matches!(wait.await.unwrap(), Callback::Code(_)));
     }
 
     #[tokio::test]

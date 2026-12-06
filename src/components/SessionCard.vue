@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import {
   isCommandError,
+  newerStatus,
   onSessionChanged,
   sessionRefresh,
   sessionStatus,
@@ -16,19 +17,20 @@ import {
 const status = ref<SessionStatus | null>(null);
 const error = ref<string | null>(null);
 let unlisten: (() => void) | null = null;
+const apply = (s: SessionStatus) => (status.value = newerStatus(status.value, s));
 
 const act = async (fn: () => Promise<SessionStatus | void>) => {
   error.value = null;
   try {
     const s = await fn();
-    if (s) status.value = s;
+    if (s) apply(s);
   } catch (e) {
     error.value = isCommandError(e) ? `${e.code}${e.status ? ` (HTTP ${e.status})` : ""}` : String(e);
   }
 };
 
 onMounted(async () => {
-  unlisten = await onSessionChanged((s) => (status.value = s));
+  unlisten = await onSessionChanged(apply);
   await act(sessionStatus);
 });
 onBeforeUnmount(() => unlisten?.());

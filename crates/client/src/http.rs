@@ -3,6 +3,7 @@
 //! module except into the OS keychain.
 
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
 use std::time::{Duration, SystemTime};
 
 use http::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE};
@@ -59,10 +60,31 @@ pub fn install_default_crypto_provider() {
     });
 }
 
+/// The device token for one request. The session hands one out together
+/// with its generation, so a request is always sent with the credential of
+/// the session whose rules apply to its answer. `Debug` never prints it.
+#[derive(Clone)]
+pub struct Bearer(Arc<Zeroizing<String>>);
+
+impl Bearer {
+    pub fn new(token: Zeroizing<String>) -> Self {
+        Self(Arc::new(token))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for Bearer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Bearer(..)")
+    }
+}
+
 pub struct ApiClient {
     env: Environment,
     http: reqwest::Client,
-    token: RwLock<Option<Zeroizing<String>>>,
     locale: RwLock<String>,
     /// Server clock minus local clock, in seconds, from the last `Date`.
     skew_secs: Mutex<i64>,
@@ -101,7 +123,6 @@ impl ApiClient {
         Ok(Self {
             env,
             http,
-            token: RwLock::new(None),
             locale: RwLock::new("en".into()),
             skew_secs: Mutex::new(0),
         })
@@ -109,16 +130,6 @@ impl ApiClient {
 
     pub fn env(&self) -> &Environment {
         &self.env
-    }
-
-    pub fn set_token(&self, token: Option<Zeroizing<String>>) {
-        if let Ok(mut slot) = self.token.write() {
-            *slot = token;
-        }
-    }
-
-    pub fn has_token(&self) -> bool {
-        self.token.read().map(|t| t.is_some()).unwrap_or(false)
     }
 
     /// `Accept-Language` for every call: server messages and the emails the
@@ -134,30 +145,31 @@ impl ApiClient {
         self.skew_secs.lock().map(|s| *s).unwrap_or(0)
     }
 
-    pub async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
-        self.call::<T, ()>(Method::GET, path, query, None, true).await
+    pub async fn get<T: DeserializeOwned>(&self, auth: &Bearer, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.call::<T, ()>(Method::GET, path, query, None, Some(auth)).await
     }
 
     /// GET returning the resource inside Laravel's `{ "data": … }`.
-    pub async fn get_data<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
-        Ok(self.get::<Envelope<T>>(path, query).await?.data)
+    pub async fn get_data<T: DeserializeOwned>(&self, auth: &Bearer, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        Ok(self.get::<Envelope<T>>(auth, path, query).await?.data)
     }
 
     pub async fn send_data<T: DeserializeOwned, B: Serialize>(
         &self,
+        auth: &Bearer,
         method: Method,
         path: &str,
         body: &B,
     ) -> Result<T> {
         Ok(self
-            .call::<Envelope<T>, B>(method, path, &[], Some(body), true)
+            .call::<Envelope<T>, B>(method, path, &[], Some(body), Some(auth))
             .await?
             .data)
     }
 
     /// A call answered with 204 (or whose body is ignored).
-    pub async fn send_empty(&self, method: Method, path: &str) -> Result<()> {
-        self.call::<serde::de::IgnoredAny, ()>(method, path, &[], None, true)
+    pub async fn send_empty(&self, auth: &Bearer, method: Method, path: &str) -> Result<()> {
+        self.call::<serde::de::IgnoredAny, ()>(method, path, &[], None, Some(auth))
             .await
             .map(|_| ())
     }
@@ -165,12 +177,12 @@ impl ApiClient {
     /// The one anonymous call: redeem a PKCE code.
     pub async fn post_anonymous_data<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
         Ok(self
-            .call::<Envelope<T>, B>(Method::POST, path, &[], Some(body), false)
+            .call::<Envelope<T>, B>(Method::POST, path, &[], Some(body), None)
             .await?
             .data)
     }
 
-    fn headers(&self, auth: bool) -> Result<HeaderMap> {
+    fn headers(&self, auth: Option<&Bearer>) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let locale = self.locale.read().map(|l| l.clone()).unwrap_or_else(|_| "en".into());
@@ -182,9 +194,7 @@ impl ApiClient {
         if let Ok(v) = HeaderValue::from_str(self.env.app_version()) {
             headers.insert("x-app-version", v);
         }
-        if auth {
-            let guard = self.token.read().map_err(|_| ApiError::new(ErrorCode::SignedOut))?;
-            let token = guard.as_ref().ok_or(ApiError::new(ErrorCode::Unauthenticated))?;
+        if let Some(token) = auth {
             let bearer = Zeroizing::new(format!("Bearer {}", token.as_str()));
             // HeaderValue copies into an un-zeroized buffer that lives for the
             // request; accepted (the token is also in the OS keychain).
@@ -201,7 +211,7 @@ impl ApiClient {
         path: &str,
         query: &[(&str, &str)],
         body: Option<&B>,
-        auth: bool,
+        auth: Option<&Bearer>,
     ) -> Result<T> {
         let mut url = self.env.api_url(path);
         if !query.is_empty() {
@@ -315,11 +325,19 @@ pub(crate) fn parse_http_date(s: &str) -> Option<i64> {
         _ => return None,
     };
     let year: i64 = parts[3].parse().ok()?;
-    let hms: Vec<i64> = parts[4].split(':').filter_map(|p| p.parse().ok()).collect();
-    if hms.len() != 3 || !(1..=31).contains(&day) {
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    let field = |s: &str, max: i64| -> Option<i64> {
+        (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+            .filter(|v| (0..=max).contains(v))
+    };
+    if hms.len() != 3 || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
         return None;
     }
-    Some(days_from_civil(year, month, day) * 86_400 + hms[0] * 3600 + hms[1] * 60 + hms[2])
+    let (h, m, sec) = (field(hms[0], 23)?, field(hms[1], 59)?, field(hms[2], 60)?);
+    // Bounded inputs: no overflow below.
+    Some(days_from_civil(year, month, day) * 86_400 + h * 3600 + m * 60 + sec)
 }
 
 /// Howard Hinnant's days_from_civil.
@@ -349,6 +367,11 @@ pub(crate) mod tests {
         assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
         assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+        // Out-of-range or overflowing fields are ignored, never panic.
+        assert_eq!(parse_http_date("Sun, 06 Nov 99999999999999999 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 99999999999999999:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 24:00:00 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 -1:00:00 GMT"), None);
     }
 
     /// A canned HTTP/1.1 server: answers every request with the next
@@ -409,6 +432,10 @@ pub(crate) mod tests {
         }
     }
 
+    fn bearer(t: &str) -> Bearer {
+        Bearer::new(Zeroizing::new(t.into()))
+    }
+
     #[derive(Debug, Deserialize)]
     struct Thing {
         id: u32,
@@ -418,10 +445,9 @@ pub(crate) mod tests {
     async fn sends_headers_and_unwraps_envelope() {
         let server = MockServer::start(vec![(200, "", json!({"data": {"id": 7}}).to_string())]).await;
         let client = server.client();
-        client.set_token(Some(Zeroizing::new("mvt_abc".into())));
         client.set_locale("pl");
         let thing: Thing = client
-            .get_data("me", &[("since", "2026-01-01T00:00:00Z")])
+            .get_data(&bearer("mvt_abc"), "me", &[("since", "2026-01-01T00:00:00Z")])
             .await
             .unwrap();
         assert_eq!(thing.id, 7);
@@ -458,20 +484,19 @@ pub(crate) mod tests {
         ])
         .await;
         let client = server.client();
-        client.set_token(Some(Zeroizing::new("t".into())));
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!((e.code, e.status), (ErrorCode::Unauthenticated, 401));
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::AccountPendingDeletion);
         assert_eq!(e.deletion_scheduled_at(), Some("2027-01-01T00:00:00Z"));
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::UpgradeRequired);
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Validation);
         assert_eq!(e.server_message(), Some("The code is invalid."));
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Server);
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!((e.code, e.status), (ErrorCode::BadResponse, 200));
     }
 
@@ -490,20 +515,15 @@ pub(crate) mod tests {
             let _ = sock.shutdown().await;
         });
         let client = ApiClient::new_insecure_for_tests(Environment::with_origin(&origin, "0.1.0").unwrap()).unwrap();
-        client.set_token(Some(Zeroizing::new("t".into())));
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!((e.code, e.status), (ErrorCode::Unauthenticated, 401));
     }
 
     #[tokio::test]
-    async fn refuses_redirects_and_needs_a_token() {
+    async fn refuses_redirects() {
         let server = MockServer::start(vec![(302, "Location: https://evil.example/\r\n", String::new())]).await;
         let client = server.client();
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
-        assert_eq!(e.code, ErrorCode::Unauthenticated);
-        assert_eq!(e.status, 0, "no request without a token");
-        client.set_token(Some(Zeroizing::new("t".into())));
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!(e.status, 302);
         assert_eq!(server.requests.lock().await.len(), 1);
     }
@@ -512,7 +532,6 @@ pub(crate) mod tests {
     async fn anonymous_post_has_no_authorization() {
         let server = MockServer::start(vec![(201, "", json!({"data": {"id": 1}}).to_string())]).await;
         let client = server.client();
-        client.set_token(Some(Zeroizing::new("t".into())));
         let _: Thing = client
             .post_anonymous_data("auth/token", &json!({"code": "c"}))
             .await
@@ -528,9 +547,8 @@ pub(crate) mod tests {
     async fn production_client_is_https_only() {
         install_default_crypto_provider();
         let client = ApiClient::new(Environment::with_origin("https://127.0.0.1:1", "0.1.0").unwrap()).unwrap();
-        client.set_token(Some(Zeroizing::new("t".into())));
         // Connection refused, not a scheme error: the URL is https.
-        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        let e = client.get_data::<Thing>(&bearer("t"), "me", &[]).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Network);
     }
 }

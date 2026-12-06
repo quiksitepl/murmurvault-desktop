@@ -65,12 +65,12 @@ fn environment<R: Runtime>(app: &AppHandle<R>) -> Environment {
 pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     murmurvault_client::http::install_default_crypto_provider();
     let env = environment(app);
-    let store = token_store::os_store(&app.config().identifier, env.host());
+    let store = token_store::os_store(&app.config().identifier, &env.slot());
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|_| CommandError::from(murmurvault_client::ErrorCode::Wipe))?;
-    let marker = WipeMarker::new(data_dir.join(format!("wipe-pending@{}", env.host())));
+    let marker = WipeMarker::new(data_dir.join(format!("wipe-pending@{}", env.slot())));
     let api = Arc::new(ApiClient::new(env)?);
     let session = Arc::new(Session::new(api, store, marker));
 

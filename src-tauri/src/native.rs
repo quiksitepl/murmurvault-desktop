@@ -28,12 +28,37 @@ fn open_validated(url: &str) -> Result<(), ()> {
 
 #[cfg(windows)]
 fn open_validated(url: &str) -> Result<(), ()> {
+    // ShellExecuteW may hand the URL to a COM-based handler, which needs a
+    // single-threaded apartment with OLE1 DDE off (ShellExecuteW remarks).
+    // The caller is a Tokio worker with no apartment of its own, so the
+    // launch runs on a short-lived thread that sets one up.
+    let url = url.to_string();
+    std::thread::Builder::new()
+        .name("open-url".into())
+        .spawn(move || shell_open(&url))
+        .map_err(|_| ())?
+        .join()
+        .map_err(|_| ())?
+}
+
+#[cfg(windows)]
+fn shell_open(url: &str) -> Result<(), ()> {
     use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    // SAFETY: first COM call on this fresh thread; balanced below when it
+    // succeeded.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let target = HSTRING::from(url);
     // SAFETY: valid strings; ShellExecuteW returns a value > 32 on success.
     let r = unsafe { ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if com.is_ok() {
+        // SAFETY: pairs the successful CoInitializeEx on this thread.
+        unsafe { CoUninitialize() };
+    }
     if r.0 as isize > 32 {
         Ok(())
     } else {

@@ -15,6 +15,7 @@ import SessionCard from "../src/components/SessionCard.vue";
 import { isCommandError, openWeb, setLocale, signIn, type SessionStatus } from "../src/lib/session";
 
 const signedOut: SessionStatus = {
+  revision: 1,
   state: "signedOut",
   me: null,
   frozenUntil: null,
@@ -27,6 +28,7 @@ const signedOut: SessionStatus = {
 
 const signedIn: SessionStatus = {
   ...signedOut,
+  revision: 2,
   state: "signedIn",
   me: { id: 1, name: "Ada", email: "ada@example.com", locale: "pl", has_passkeys: true, features: [] },
 };
@@ -73,6 +75,18 @@ describe("SessionCard", () => {
     expect(w.get("[data-test=session-state]").text()).toBe("signed in");
     expect(w.text()).toContain("ada@example.com");
     expect(w.find("[data-test=sign-out]").exists()).toBe(true);
+  });
+
+  it("ignores a status older than the one shown", async () => {
+    invoke.mockResolvedValue(signedOut);
+    const w = mount(SessionCard);
+    await flushPromises();
+    listeners.get("session-changed")?.({ payload: { ...signedIn, revision: 5 } });
+    await flushPromises();
+    // A late event from before the sign-in must not put the old state back.
+    listeners.get("session-changed")?.({ payload: { ...signedOut, revision: 4 } });
+    await flushPromises();
+    expect(w.get("[data-test=session-state]").text()).toBe("signed in");
   });
 
   it("shows why the last session ended", async () => {

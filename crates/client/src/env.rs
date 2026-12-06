@@ -64,6 +64,17 @@ impl Environment {
         self.web_origin.host_str().unwrap_or_default()
     }
 
+    /// Names this server's per-device slots (keychain account, wipe marker,
+    /// cache file): the host, plus `_port` for a non-default port, so two
+    /// services on one host never share a token. Production and staging keep
+    /// their plain host names. Safe in file names on both OSes.
+    pub fn slot(&self) -> String {
+        match self.web_origin.port() {
+            Some(port) => format!("{}_{port}", self.host()),
+            None => self.host().to_string(),
+        }
+    }
+
     /// `https://host/api/v1/{path}`.
     pub fn api_url(&self, path: &str) -> Url {
         let mut url = self.web_origin.clone();
@@ -98,6 +109,16 @@ mod tests {
         assert!(dev.is_staging());
         let rel = Environment::for_identifier("com.murmurvault.desktop", "0.1.0");
         assert_eq!(rel.host(), "murmurvault.com");
+        assert_eq!(rel.slot(), "murmurvault.com");
+        assert_eq!(dev.slot(), "staging.murmurvault.com");
+        let local = Environment::with_origin("https://murmurvault.test:8443", "1").unwrap();
+        assert_eq!(local.slot(), "murmurvault.test_8443");
+        assert_eq!(
+            Environment::with_origin("https://murmurvault.test:443", "1")
+                .unwrap()
+                .slot(),
+            "murmurvault.test"
+        );
         assert_eq!(
             rel.api_url("vaults/3/sync").as_str(),
             "https://murmurvault.com/api/v1/vaults/3/sync"

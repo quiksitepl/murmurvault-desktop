@@ -48,24 +48,24 @@ impl TokenStore for MemoryStore {
 
 /// The OS store for this bundle and server. The account name includes the
 /// server host, so a staging token is never offered to production.
-pub fn os_store(identifier: &str, server_host: &str) -> Box<dyn TokenStore> {
+pub fn os_store(identifier: &str, server_slot: &str) -> Box<dyn TokenStore> {
     #[cfg(target_os = "macos")]
     {
-        Box::new(macos::KeychainStore::new(identifier, server_host))
+        Box::new(macos::KeychainStore::new(identifier, server_slot))
     }
     #[cfg(windows)]
     {
-        Box::new(win::CredentialStore::new(identifier, server_host))
+        Box::new(win::CredentialStore::new(identifier, server_slot))
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (identifier, server_host);
+        let _ = (identifier, server_slot);
         Box::new(MemoryStore::default())
     }
 }
 
-fn account_name(server_host: &str) -> String {
-    format!("device-token@{server_host}")
+fn account_name(server_slot: &str) -> String {
+    format!("device-token@{server_slot}")
 }
 
 #[cfg(target_os = "macos")]
@@ -126,10 +126,10 @@ mod macos {
     }
 
     impl KeychainStore {
-        pub fn new(identifier: &str, server_host: &str) -> Self {
+        pub fn new(identifier: &str, server_slot: &str) -> Self {
             Self {
                 service: identifier.to_string(),
-                account: account_name(server_host),
+                account: account_name(server_slot),
                 access_group: format!("{TEAM_ID}.{identifier}"),
                 mode: Mutex::new(Mode::DataProtection),
             }
@@ -289,8 +289,8 @@ mod win {
     }
 
     impl CredentialStore {
-        pub fn new(identifier: &str, server_host: &str) -> Self {
-            let account = account_name(server_host);
+        pub fn new(identifier: &str, server_slot: &str) -> Self {
+            let account = account_name(server_slot);
             Self {
                 target: HSTRING::from(format!("{identifier}/{account}")),
                 user: HSTRING::from(account),
