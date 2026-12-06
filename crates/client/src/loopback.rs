@@ -109,6 +109,8 @@ impl Listener {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
+                // Reap finished handlers so the set stays bounded.
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 Some(result) = rx.recv() => {
                     tasks.abort_all();
                     return result;
@@ -150,12 +152,14 @@ async fn serve(mut stream: TcpStream, ctx: &Ctx) -> Option<Callback> {
         }
         head.extend_from_slice(&buf[..n]);
         buf.fill(0);
-        if head.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if head.len() > MAX_HEAD {
+        // The head (through its blank line) must fit in MAX_HEAD.
+        let end = head.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+        if end.unwrap_or(head.len()) > MAX_HEAD {
             respond(&mut stream, 431, "Request Header Fields Too Large", None).await;
             return None;
+        }
+        if end.is_some() {
+            break;
         }
     }
     let (status, reason, page, outcome) = route(&head, ctx);
@@ -352,7 +356,7 @@ mod tests {
         let l = Listener::bind().await.unwrap();
         let port = l.port();
         let wait = tokio::spawn(l.wait("abcdefghijklmnop".into(), Pages::default()));
-        let big = format!("GET /callback HTTP/1.1\r\nX: {}\r\n", "a".repeat(10_000));
+        let big = format!("GET /callback HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(9_000));
         let r = send(port, big).await;
         // The 431 may be lost to a reset (unread bytes at close); either way
         // the connection ends and the wait goes on.

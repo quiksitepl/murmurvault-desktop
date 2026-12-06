@@ -37,6 +37,25 @@ impl Default for AppState {
     }
 }
 
+/// Held for the life of the process (see `instance_lock`).
+struct InstanceLock(#[allow(dead_code)] std::fs::File);
+
+/// An exclusive lock on `<app data>/instance.lock`; `None` when another
+/// process of this app (same bundle id, same user) holds it. The OS drops
+/// the lock when the process exits, crashes included.
+fn instance_lock<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::fs::File> {
+    let dir = app.path().app_data_dir().ok()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("instance.lock"))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(hotkeys::plugin())
@@ -89,6 +108,17 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            // One process per user: the device token, cache and wipe marker
+            // are shared slots, so a second process would race the first.
+            match instance_lock(app.handle()) {
+                Some(lock) => {
+                    app.manage(InstanceLock(lock));
+                }
+                None => {
+                    probe_log::append("startup", &serde_json::json!({ "error": "E_ALREADY_RUNNING" }));
+                    std::process::exit(0);
+                }
+            }
             account::init(app.handle()).map_err(|e| format!("session init failed: {}", e.code))?;
             hotkeys::register_defaults(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());

@@ -218,13 +218,6 @@ mod macos {
                 let data = CFData::from_buffer(token.as_bytes());
                 let query = CFDictionary::from_CFType_pairs(&self.base(mode));
                 let update = CFDictionary::from_CFType_pairs(&[(key(unsafe { kSecValueData }), data.as_CFType())]);
-                // SAFETY: valid dictionaries.
-                let status = unsafe { SecItemUpdate(query.as_concrete_TypeRef(), update.as_concrete_TypeRef()) };
-                match status {
-                    ERR_SEC_SUCCESS => return Ok(()),
-                    ERR_SEC_ITEM_NOT_FOUND => {}
-                    other => return Err(other),
-                }
                 let mut attrs = self.base(mode);
                 attrs.push((key(unsafe { kSecValueData }), data.as_CFType()));
                 attrs.push((
@@ -236,11 +229,24 @@ mod macos {
                     CFBoolean::false_value().as_CFType(),
                 ));
                 let attrs = CFDictionary::from_CFType_pairs(&attrs);
-                // SAFETY: valid dictionary; no result requested.
-                match unsafe { SecItemAdd(attrs.as_concrete_TypeRef(), ptr::null_mut()) } {
-                    ERR_SEC_SUCCESS | ERR_SEC_DUPLICATE_ITEM => Ok(()),
-                    other => Err(other),
+                // Update, else add; an add that loses a race to another
+                // writer (duplicate) goes back to update. Success only once
+                // our value was actually written.
+                for _ in 0..3 {
+                    // SAFETY: valid dictionaries.
+                    match unsafe { SecItemUpdate(query.as_concrete_TypeRef(), update.as_concrete_TypeRef()) } {
+                        ERR_SEC_SUCCESS => return Ok(()),
+                        ERR_SEC_ITEM_NOT_FOUND => {}
+                        other => return Err(other),
+                    }
+                    // SAFETY: valid dictionary; no result requested.
+                    match unsafe { SecItemAdd(attrs.as_concrete_TypeRef(), ptr::null_mut()) } {
+                        ERR_SEC_SUCCESS => return Ok(()),
+                        ERR_SEC_DUPLICATE_ITEM => continue,
+                        other => return Err(other),
+                    }
                 }
+                Err(ERR_SEC_DUPLICATE_ITEM)
             })
         }
 
@@ -313,8 +319,10 @@ mod win {
                 let text = if c.CredentialBlob.is_null() || size == 0 {
                     None
                 } else {
-                    let blob = std::slice::from_raw_parts(c.CredentialBlob, size);
+                    let blob = std::slice::from_raw_parts_mut(c.CredentialBlob, size);
                     let mut bytes = blob.to_vec();
+                    // Wipe the system's copy before handing it back.
+                    blob.zeroize();
                     let text = String::from_utf8(bytes.clone()).ok();
                     bytes.zeroize();
                     text

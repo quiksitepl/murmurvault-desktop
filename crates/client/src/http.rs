@@ -209,28 +209,47 @@ impl ApiClient {
         }
         let mut request = self.http.request(method, url).headers(self.headers(auth)?);
         if let Some(body) = body {
-            let json = Zeroizing::new(serde_json::to_vec(body).map_err(|_| ApiError::new(ErrorCode::BadResponse))?);
-            request = request.header(CONTENT_TYPE, "application/json").body(json.to_vec());
+            let mut json = Zeroizing::new(serde_json::to_vec(body).map_err(|_| ApiError::new(ErrorCode::BadResponse))?);
+            // reqwest takes ownership of the buffer (no copy) and frees it
+            // without wiping; that one allocation is the request's floor.
+            request = request
+                .header(CONTENT_TYPE, "application/json")
+                .body(std::mem::take(&mut *json));
         }
 
         let mut response = request.send().await.map_err(transport_error)?;
         self.record_skew(response.headers());
         let status = response.status().as_u16();
-
-        if let Some(len) = response.content_length() {
-            if len as usize > MAX_BODY {
-                return Err(ApiError::with_status(ErrorCode::BadResponse, status));
+        let ok = (200..300).contains(&status);
+        // Once the status line is in, a broken, stalled or oversized body
+        // still reports that status: a 401 must end the session whatever
+        // happened to its body.
+        let body_failed = |transport: ApiError| {
+            if ok {
+                ApiError::with_status(transport.code, status)
+            } else {
+                ApiError::from_response(status, None)
             }
+        };
+
+        if response.content_length().is_some_and(|len| len as usize > MAX_BODY) {
+            return Err(body_failed(ApiError::new(ErrorCode::BadResponse)));
         }
         let mut bytes = Zeroizing::new(Vec::new());
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            if bytes.len() + chunk.len() > MAX_BODY {
-                return Err(ApiError::with_status(ErrorCode::BadResponse, status));
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > MAX_BODY {
+                        return Err(body_failed(ApiError::new(ErrorCode::BadResponse)));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => return Err(body_failed(transport_error(e))),
             }
-            bytes.extend_from_slice(&chunk);
         }
 
-        if (200..300).contains(&status) {
+        if ok {
             let text: &[u8] = if status == 204 || bytes.is_empty() {
                 b"null"
             } else {
@@ -454,6 +473,26 @@ pub(crate) mod tests {
         assert_eq!(e.code, ErrorCode::Server);
         let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
         assert_eq!((e.code, e.status), (ErrorCode::BadResponse, 200));
+    }
+
+    #[tokio::test]
+    async fn a_401_with_a_truncated_body_is_still_a_401() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            // Promises 100 bytes, sends 5, closes.
+            let _ = sock
+                .write_all(b"HTTP/1.1 401 X\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"mes")
+                .await;
+            let _ = sock.shutdown().await;
+        });
+        let client = ApiClient::new_insecure_for_tests(Environment::with_origin(&origin, "0.1.0").unwrap()).unwrap();
+        client.set_token(Some(Zeroizing::new("t".into())));
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!((e.code, e.status), (ErrorCode::Unauthenticated, 401));
     }
 
     #[tokio::test]

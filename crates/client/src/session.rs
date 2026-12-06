@@ -10,13 +10,20 @@
 //! * 423 `account_pending_deletion` freezes the UI with a link to the web;
 //! * 426 `upgrade_required` blocks the UI until the app is updated;
 //! * a wipe writes a marker first and removes it only after every wiper
-//!   succeeded, so a wipe that dies half-way is finished on the next launch;
-//! * every wipe bumps an epoch: work started before it (a sync in flight)
-//!   checks the epoch before writing and drops its result.
+//!   succeeded, so a wipe that dies half-way is finished on the next launch,
+//!   and no new sign-in is accepted while one is pending.
+//!
+//! Every credential transition (sign-in commit, session end + wipe) runs
+//! under one lock and bumps the session **generation**. Work that started
+//! under an older generation (a request sent with the previous token, a sync
+//! in flight) is ignored: its 401/423 can't end or flag a newer session, its
+//! profile can't land on a newer account, and its cache writes go through
+//! [`Session::with_generation`], which runs them under the same lock.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -66,10 +73,13 @@ pub struct Status {
     /// The server host this build talks to.
     pub server: String,
     pub signing_in: bool,
+    /// The last wipe did not finish (some local data could not be deleted).
+    /// It is retried on the next launch and before the next sign-in.
+    pub wipe_pending: bool,
 }
 
 type Wiper = Box<dyn Fn() -> std::result::Result<(), ()> + Send + Sync>;
-type Listener_ = Box<dyn Fn(&Status) + Send + Sync>;
+type OnChange = Box<dyn Fn(&Status) + Send + Sync>;
 
 /// Device-scoped marker file (outside every wiped store).
 pub struct WipeMarker(PathBuf);
@@ -90,9 +100,15 @@ impl WipeMarker {
             _ => Ok(()),
         }
     }
+    /// An unreadable marker counts as set: it blocks rather than skips.
     fn is_set(&self) -> bool {
-        self.0.exists()
+        self.0.try_exists().unwrap_or(true)
     }
+}
+
+struct Inner {
+    status: Status,
+    generation: u64,
 }
 
 pub struct Session {
@@ -100,15 +116,13 @@ pub struct Session {
     store: Box<dyn TokenStore>,
     marker: WipeMarker,
     wipers: Mutex<Vec<(&'static str, Wiper)>>,
-    status: Mutex<Status>,
-    on_change: Mutex<Option<Listener_>>,
-    epoch: AtomicU64,
-    /// Cancels the running sign-in attempt; `attempt` identifies the
-    /// current one so a superseded attempt can't commit its token.
+    inner: Mutex<Inner>,
+    on_change: Mutex<Option<OnChange>>,
+    /// Cancels the running sign-in attempt; the id identifies the current
+    /// one so a superseded attempt can't commit its token. Lock order:
+    /// `sign_in` before `inner`.
     sign_in: Mutex<Option<(u64, oneshot::Sender<()>)>>,
     attempt: AtomicU64,
-    /// Serialises session endings (401 storms, sign-out during a 401).
-    ending: tokio::sync::Mutex<()>,
 }
 
 impl Session {
@@ -119,20 +133,22 @@ impl Session {
             store,
             marker,
             wipers: Mutex::new(Vec::new()),
-            status: Mutex::new(Status {
-                state: State::SignedOut,
-                me: None,
-                frozen_until: None,
-                upgrade_required: false,
-                signed_out_reason: None,
-                server,
-                signing_in: false,
+            inner: Mutex::new(Inner {
+                status: Status {
+                    state: State::SignedOut,
+                    me: None,
+                    frozen_until: None,
+                    upgrade_required: false,
+                    signed_out_reason: None,
+                    server,
+                    signing_in: false,
+                    wipe_pending: false,
+                },
+                generation: 0,
             }),
             on_change: Mutex::new(None),
-            epoch: AtomicU64::new(0),
             sign_in: Mutex::new(None),
             attempt: AtomicU64::new(0),
-            ending: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -141,7 +157,7 @@ impl Session {
     }
 
     /// Called with the new status after every change (the shell emits it to
-    /// the webview).
+    /// the webview). Never called with a lock held.
     pub fn set_on_change(&self, f: impl Fn(&Status) + Send + Sync + 'static) {
         if let Ok(mut slot) = self.on_change.lock() {
             *slot = Some(Box::new(f));
@@ -149,8 +165,8 @@ impl Session {
     }
 
     /// Register account data to delete on sign-out / 401 (the token itself
-    /// is always deleted first). Later layers add the cache and the
-    /// quick-unlock wraps.
+    /// is always deleted first). Wipers run under the session lock and must
+    /// not call back into the session.
     pub fn add_wiper(
         &self,
         name: &'static str,
@@ -161,31 +177,34 @@ impl Session {
         }
     }
 
-    /// Increments on every wipe. Capture it before slow work, compare before
-    /// writing the result.
-    pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Changes on every sign-in and every session end. Capture it before
+    /// slow work; see [`Session::with_generation`].
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Run `write` only if the session is still at `generation` and signed
+    /// in, under the session lock (so no wipe can interleave). Returns
+    /// `None` when the result was dropped.
+    pub fn with_generation<T>(&self, generation: u64, write: impl FnOnce() -> T) -> Option<T> {
+        let inner = self.lock();
+        (inner.generation == generation && inner.status.state == State::SignedIn).then(write)
     }
 
     pub fn status(&self) -> Status {
-        self.status
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_else(|p| p.into_inner().clone())
+        self.lock().status.clone()
     }
 
     pub fn is_signed_in(&self) -> bool {
         self.status().state == State::SignedIn
     }
 
-    fn update(&self, f: impl FnOnce(&mut Status)) {
-        let snapshot = {
-            let mut s = self.status.lock().unwrap_or_else(|p| p.into_inner());
-            let before = s.clone();
-            f(&mut s);
-            (*s != before).then(|| s.clone())
-        };
-        if let Some(status) = snapshot {
+    fn emit(&self, status: Option<Status>) {
+        if let Some(status) = status {
             if let Ok(cb) = self.on_change.lock() {
                 if let Some(cb) = cb.as_ref() {
                     cb(&status);
@@ -194,53 +213,81 @@ impl Session {
         }
     }
 
+    /// Apply `f` (only at `generation`, if given) and emit on change.
+    fn update(&self, generation: Option<u64>, f: impl FnOnce(&mut Status)) -> bool {
+        let changed = {
+            let mut inner = self.lock();
+            if generation.is_some_and(|g| g != inner.generation) {
+                return false;
+            }
+            let before = inner.status.clone();
+            f(&mut inner.status);
+            (inner.status != before).then(|| inner.status.clone())
+        };
+        self.emit(changed);
+        true
+    }
+
     /// Launch: finish an interrupted wipe, then load the token. Offline
     /// launches stay signed in; call [`Session::refresh_me`] afterwards.
     pub fn boot(&self) -> Status {
-        if self.marker.is_set() {
-            let _ = self.wipe_local();
-        }
-        let token = if self.marker.is_set() {
-            None
-        } else {
-            match self.store.load() {
-                Ok(t) => t,
-                Err(_) => {
-                    // Keychain unreadable: start signed out rather than hang.
-                    let _ = self.wipe_local();
-                    None
-                }
+        let status = {
+            let mut inner = self.lock();
+            let mut wipe_ok = true;
+            if self.marker.is_set() {
+                wipe_ok = self.wipe_local().is_ok();
             }
+            let token = if !wipe_ok || self.marker.is_set() {
+                None
+            } else {
+                match self.store.load() {
+                    Ok(t) => t,
+                    Err(_) => {
+                        // Keychain unreadable: start signed out rather than hang.
+                        wipe_ok = self.wipe_local().is_ok();
+                        None
+                    }
+                }
+            };
+            let signed_in = token.is_some();
+            self.api.set_token(token);
+            inner.generation += 1;
+            inner.status.state = if signed_in { State::SignedIn } else { State::SignedOut };
+            inner.status.wipe_pending = !wipe_ok;
+            inner.status.clone()
         };
-        let signed_in = token.is_some();
-        self.api.set_token(token);
-        self.update(|s| {
-            s.state = if signed_in { State::SignedIn } else { State::SignedOut };
-        });
-        self.status()
+        self.emit(Some(status.clone()));
+        status
     }
 
-    /// Run an authenticated call and apply the session rules to its error.
-    pub async fn guard<T>(&self, result: Result<T>) -> Result<T> {
+    /// Await an authenticated call and apply the session rules to its error,
+    /// for the session that sent it.
+    pub async fn guarded<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
+        let generation = self.generation();
+        let result = call.await;
         if let Err(e) = &result {
-            self.on_error(e).await;
+            self.on_error(generation, e);
         }
         result
     }
 
-    async fn on_error(&self, e: &ApiError) {
+    /// The session rules for an error answered to a request sent at
+    /// `generation`.
+    pub fn on_error(&self, generation: u64, e: &ApiError) {
+        if e.status == 401 {
+            // Any 401 to an authenticated call, whatever its body said.
+            self.end_session(Some(generation), Some(SignedOutReason::Revoked));
+            return;
+        }
         match e.code {
-            // Status 0 means "no token in the client": nothing to revoke.
-            ErrorCode::Unauthenticated if e.status == 401 => {
-                if self.is_signed_in() {
-                    self.end_session(Some(SignedOutReason::Revoked)).await;
-                }
-            }
             ErrorCode::AccountPendingDeletion => {
                 let until = e.deletion_scheduled_at().map(str::to_string).unwrap_or_default();
-                self.update(|s| s.frozen_until = Some(until));
+                self.update(Some(generation), |s| s.frozen_until = Some(until));
             }
-            ErrorCode::UpgradeRequired => self.update(|s| s.upgrade_required = true),
+            // About this app version, not the account: applies to any session.
+            ErrorCode::UpgradeRequired => {
+                self.update(None, |s| s.upgrade_required = true);
+            }
             _ => {}
         }
     }
@@ -249,20 +296,24 @@ impl Session {
         if !self.api.has_token() {
             return Err(ApiError::new(ErrorCode::SignedOut));
         }
-        let epoch = self.epoch();
-        let me: Me = self.guard(self.api.get_data("me", &[]).await).await?;
-        if self.epoch() == epoch {
-            let m = me.clone();
-            self.update(|s| {
-                s.me = Some(m);
-                s.frozen_until = None;
-            });
+        let generation = self.generation();
+        let result = self.api.get_data::<Me>("me", &[]).await;
+        match &result {
+            Ok(me) => {
+                let me = me.clone();
+                self.update(Some(generation), |s| {
+                    s.me = Some(me);
+                    s.frozen_until = None;
+                });
+            }
+            Err(e) => self.on_error(generation, e),
         }
-        Ok(me)
+        result
     }
 
     /// Browser sign-in (plan Q13). `open` launches the default browser on
     /// the authorize URL. Starting a new attempt cancels the previous one.
+    /// Refused while a wipe of the previous account is unfinished.
     pub async fn sign_in(
         &self,
         pages: Pages,
@@ -272,6 +323,7 @@ impl Session {
         if self.is_signed_in() {
             return Ok(self.status());
         }
+        self.finish_pending_wipe()?;
         let id = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
         let (cancel_tx, cancel_rx) = oneshot::channel();
         if let Ok(mut slot) = self.sign_in.lock() {
@@ -279,15 +331,40 @@ impl Session {
                 let _ = previous.send(());
             }
         }
-        self.update(|s| {
+        self.update(None, |s| {
             s.signing_in = true;
             s.signed_out_reason = None;
         });
         let result = self.run_sign_in(id, pages, device_name, open, cancel_rx).await;
         if self.finish_attempt(id) {
-            self.update(|s| s.signing_in = false);
+            self.update(None, |s| s.signing_in = false);
+        }
+        if let Err(e) = &result {
+            if e.code == ErrorCode::UpgradeRequired {
+                self.update(None, |s| s.upgrade_required = true);
+            }
         }
         result.map(|_| self.status())
+    }
+
+    /// Retry a pending wipe; error if it still can't finish.
+    fn finish_pending_wipe(&self) -> Result<()> {
+        let status = {
+            let mut inner = self.lock();
+            if !self.marker.is_set() {
+                return Ok(());
+            }
+            let ok = self.wipe_local().is_ok();
+            inner.generation += 1;
+            inner.status.wipe_pending = !ok;
+            if !ok {
+                drop(inner);
+                return Err(ApiError::new(ErrorCode::Wipe));
+            }
+            inner.status.clone()
+        };
+        self.emit(Some(status));
+        Ok(())
     }
 
     /// Cancel a running sign-in (the person closed the dialog).
@@ -297,7 +374,7 @@ impl Session {
                 let _ = tx.send(());
             }
         }
-        self.update(|s| s.signing_in = false);
+        self.update(None, |s| s.signing_in = false);
     }
 
     /// True when `id` was still the current attempt (and clears it).
@@ -327,7 +404,7 @@ impl Session {
         device_name: &str,
         open: impl FnOnce(&url::Url) -> std::result::Result<(), ()>,
         cancel: oneshot::Receiver<()>,
-    ) -> Result<Status> {
+    ) -> Result<()> {
         let listener = Listener::bind().await?;
         let verifier = pkce::new_verifier();
         let state = pkce::new_state();
@@ -367,37 +444,44 @@ impl Session {
                 },
             )
             .await?;
-        // Commit under the attempt lock: a cancel or sign-out that starts
-        // now waits for it (and then sees the token), one that ran first has
-        // already cleared the slot and this attempt drops its token.
+
+        // Commit: attempt lock, then session lock. Token save, header token,
+        // generation and status change together; a cancel or sign-out that
+        // ran first has cleared the slot, one that runs later sees the new
+        // session. A pending wipe (marker) blocks the commit.
         let committed = {
             let slot = self.sign_in.lock().unwrap_or_else(|p| p.into_inner());
+            let mut inner = self.lock();
             if !slot.as_ref().is_some_and(|(current, _)| *current == id) {
                 Err(ErrorCode::AuthCancelled)
+            } else if self.marker.is_set() {
+                Err(ErrorCode::Wipe)
             } else if self.store.save(&issued.token).is_err() {
                 Err(ErrorCode::TokenStore)
             } else {
-                // A completed sign-in supersedes a half-finished wipe.
-                let _ = self.marker.clear();
                 self.api.set_token(Some(issued.token.clone()));
-                Ok(())
+                inner.generation += 1;
+                let s = &mut inner.status;
+                s.state = State::SignedIn;
+                s.me = None;
+                s.frozen_until = None;
+                s.upgrade_required = false;
+                s.signed_out_reason = None;
+                s.wipe_pending = false;
+                Ok(inner.status.clone())
             }
         };
-        if let Err(code) = committed {
-            // The fresh token is orphaned on the server (it would show in
-            // Settings → Devices); revoke it best effort.
-            self.revoke_orphan(&issued.token).await;
-            return Err(ApiError::new(code));
+        match committed {
+            Ok(status) => self.emit(Some(status)),
+            Err(code) => {
+                // The fresh token is orphaned on the server (it would show in
+                // Settings → Devices); revoke it best effort.
+                self.revoke_orphan(&issued.token).await;
+                return Err(ApiError::new(code));
+            }
         }
-        self.update(|s| {
-            s.state = State::SignedIn;
-            s.me = None;
-            s.frozen_until = None;
-            s.upgrade_required = false;
-            s.signed_out_reason = None;
-        });
         let _ = self.refresh_me().await;
-        Ok(self.status())
+        Ok(())
     }
 
     async fn revoke_orphan(&self, token: &Zeroizing<String>) {
@@ -411,9 +495,11 @@ impl Session {
 
     /// Revoke this device's token on the server, then clear every piece of
     /// local account data. Local data goes even when the server can't be
-    /// reached; the status then says so.
+    /// reached; the status then says so. A session that changed while the
+    /// revoke was in flight (a 401 ended it, or a new sign-in) is left alone.
     pub async fn sign_out(&self) -> Status {
         self.cancel_sign_in();
+        let generation = self.generation();
         let mut reason = None;
         if self.api.has_token() {
             if let Err(e) = self.api.send_empty(http::Method::DELETE, "auth/token").await {
@@ -423,27 +509,37 @@ impl Session {
                 }
             }
         }
-        self.end_session(reason).await;
+        self.end_session(Some(generation), reason);
         self.status()
     }
 
-    async fn end_session(&self, reason: Option<SignedOutReason>) {
-        let _guard = self.ending.lock().await;
-        self.api.set_token(None);
-        let _ = self.wipe_local();
-        self.update(|s| {
+    /// End the session at `expected` (any, if None): drop the header token,
+    /// wipe, bump the generation. Returns false when the session moved on.
+    fn end_session(&self, expected: Option<u64>, reason: Option<SignedOutReason>) -> bool {
+        let status = {
+            let mut inner = self.lock();
+            if expected.is_some_and(|g| g != inner.generation) {
+                return false;
+            }
+            self.api.set_token(None);
+            let ok = self.wipe_local().is_ok();
+            inner.generation += 1;
+            let s = &mut inner.status;
             s.state = State::SignedOut;
             s.me = None;
             s.frozen_until = None;
             s.signing_in = false;
             s.signed_out_reason = reason;
-        });
+            s.wipe_pending = !ok;
+            inner.status.clone()
+        };
+        self.emit(Some(status));
+        true
     }
 
-    /// Marker → epoch bump → token → registered wipers → marker cleared
-    /// only if everything succeeded.
+    /// Marker → token → registered wipers → marker cleared only if
+    /// everything succeeded. Caller holds the session lock.
     fn wipe_local(&self) -> std::result::Result<(), ApiError> {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
         // If even the marker can't be written, still try to delete.
         let marker_ok = self.marker.set().is_ok();
         let mut ok = self.store.delete().is_ok();
@@ -583,14 +679,14 @@ mod tests {
             Ok(())
         });
         assert_eq!(s.boot().state, State::SignedIn);
-        let epoch = s.epoch();
+        let generation = s.generation();
         let e = s.refresh_me().await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Unauthenticated);
         let st = s.status();
         assert_eq!(st.state, State::SignedOut);
         assert_eq!(st.signed_out_reason, Some(SignedOutReason::Revoked));
         assert_eq!(wiped.load(Ordering::SeqCst), 1);
-        assert!(s.epoch() > epoch);
+        assert!(s.generation() > generation);
         assert!(s.store.load().unwrap().is_none());
         assert!(!marker.exists());
     }
@@ -664,5 +760,85 @@ mod tests {
         assert_eq!(st.state, State::SignedOut);
         assert!(!path.exists());
         assert!(store.load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sign_in_is_refused_while_a_wipe_is_pending() {
+        let token = json!({"data": {"token": "mvt_b", "token_type": "Bearer", "device": {"id": 9, "name": "Mac", "platform": "macos"}}});
+        let server = MockServer::start(vec![
+            (204, "", String::new()),
+            (201, "", token.to_string()),
+            (200, "", me_json()),
+        ])
+        .await;
+        let (s, marker) = session(&server);
+        s.store.save("mvt_a").unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let f = fail.clone();
+        s.add_wiper("cache", move || if f.load(Ordering::SeqCst) { Err(()) } else { Ok(()) });
+        s.boot();
+        let st = s.sign_out().await;
+        assert!(st.wipe_pending);
+        assert!(marker.exists());
+        // Account A's data could not be wiped: no new account may sign in.
+        let e = s
+            .sign_in(Pages::default(), "Mac", |_| panic!("browser must not open"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Wipe);
+        // Once the wipe can finish, sign-in proceeds.
+        fail.store(false, Ordering::SeqCst);
+        let st = s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        assert_eq!(st.state, State::SignedIn);
+        assert!(!st.wipe_pending);
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_late_401_from_an_older_session_is_ignored() {
+        let server = MockServer::start(vec![]).await;
+        let (s, _) = session(&server);
+        s.store.save("mvt_a").unwrap();
+        s.boot();
+        let old = s.generation();
+        // Account B signs in meanwhile (simulated commit).
+        s.end_session(None, None);
+        {
+            let mut inner = s.lock();
+            s.api.set_token(Some(Zeroizing::new("mvt_b".into())));
+            inner.generation += 1;
+            inner.status.state = State::SignedIn;
+        }
+        let e401 = ApiError::from_response(401, None);
+        s.on_error(old, &e401);
+        let e423 = ApiError::from_response(423, None);
+        s.on_error(old, &e423);
+        let st = s.status();
+        assert_eq!(st.state, State::SignedIn, "B is not signed out by A's 401");
+        assert!(st.frozen_until.is_none());
+        // The same 401 for the current session ends it.
+        s.on_error(s.generation(), &e401);
+        assert_eq!(s.status().state, State::SignedOut);
+    }
+
+    #[tokio::test]
+    async fn cache_writes_are_dropped_after_the_session_changes() {
+        let server = MockServer::start(vec![(204, "", String::new())]).await;
+        let (s, _) = session(&server);
+        s.store.save("t").unwrap();
+        s.boot();
+        let g = s.generation();
+        assert_eq!(s.with_generation(g, || 1), Some(1));
+        s.sign_out().await;
+        assert_eq!(s.with_generation(g, || 1), None);
+    }
+
+    #[tokio::test]
+    async fn upgrade_required_on_token_exchange_sets_the_flag() {
+        let server = MockServer::start(vec![(426, "", json!({"error": "upgrade_required"}).to_string())]).await;
+        let (s, _) = session(&server);
+        let e = s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::UpgradeRequired);
+        assert!(s.status().upgrade_required);
     }
 }

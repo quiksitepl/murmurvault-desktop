@@ -24,6 +24,8 @@ export type SessionStatus = {
   /** Server host this build talks to. */
   server: string;
   signingIn: boolean;
+  /** The last wipe did not finish; retried on launch and before sign-in. */
+  wipePending: boolean;
 };
 
 /** A failed command: stable code, HTTP status (0 = local), server message for display only. */
@@ -48,8 +50,23 @@ export const signInCancel = () => invoke<void>("sign_in_cancel");
 export const signOut = () => invoke<SessionStatus>("sign_out");
 export const sessionRefresh = () => invoke<SessionStatus>("session_refresh");
 export const setLocale = (locale: "en" | "pl" | "de") => invoke<void>("set_locale", { locale });
-/** Opens a page of this build's own server (path must start with "/"). */
-export const openWeb = (path: string) => invoke<void>("open_web", { path });
+/** Pages of this build's own server the app may open (src-tauri account.rs `WebPage`). */
+export type WebPage =
+  | { page: "home" }
+  | { page: "vaultsCreate" }
+  | { page: "vault"; id: number }
+  | { page: "vaultSettings"; id: number }
+  | { page: "teamVaultsCreate" }
+  | { page: "teamVault"; id: number }
+  | { page: "teamVaultSettings"; id: number }
+  | { page: "teamVaultAccess"; id: number }
+  | { page: "settings" }
+  | { page: "settingsAuthentication" }
+  | { page: "securityActivity" }
+  | { page: "accountDeletion" }
+  | { page: "privacy" };
+
+export const openWeb = (page: WebPage) => invoke<void>("open_web", { page });
 
 export const onSessionChanged = (cb: (status: SessionStatus) => void): Promise<UnlistenFn> =>
   listen<SessionStatus>("session-changed", (e) => cb(e.payload));

@@ -56,6 +56,10 @@ onBeforeUnmount(() => unlisten?.());
         <dt>Account</dt>
         <dd class="text-amber-400">scheduled for deletion {{ status.frozenUntil }}</dd>
       </template>
+      <template v-if="status.wipePending">
+        <dt>Local data</dt>
+        <dd class="text-red-400" data-test="wipe-pending">not fully deleted — retried on next launch</dd>
+      </template>
       <template v-if="status.upgradeRequired">
         <dt>Version</dt>
         <dd class="text-red-400">update required</dd>

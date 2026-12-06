@@ -22,6 +22,7 @@ const signedOut: SessionStatus = {
   signedOutReason: null,
   server: "staging.murmurvault.com",
   signingIn: false,
+  wipePending: false,
 };
 
 const signedIn: SessionStatus = {
@@ -42,8 +43,8 @@ describe("session wrappers", () => {
     expect(invoke).toHaveBeenCalledWith("sign_in", { pages: null });
     await setLocale("de");
     expect(invoke).toHaveBeenCalledWith("set_locale", { locale: "de" });
-    await openWeb("/vaults/create");
-    expect(invoke).toHaveBeenCalledWith("open_web", { path: "/vaults/create" });
+    await openWeb({ page: "vault", id: 3 });
+    expect(invoke).toHaveBeenCalledWith("open_web", { page: { page: "vault", id: 3 } });
   });
 
   it("recognises command errors", () => {

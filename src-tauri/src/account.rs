@@ -161,26 +161,56 @@ pub fn set_locale(account: State<'_, Account>, locale: String) -> Result<(), Com
     Ok(())
 }
 
-/// Open a page of this build's own server ("Manage on web", the account
-/// deletion page, `/vaults/create`). Only same-origin paths get through.
-#[tauri::command]
-pub fn open_web(account: State<'_, Account>, path: String) -> Result<(), CommandError> {
-    let url = web_page(account.session.api().env(), &path).ok_or(murmurvault_client::ErrorCode::Validation)?;
-    crate::native::open_url(&url).map_err(|_| murmurvault_client::ErrorCode::AuthBrowser.into())
+/// Pages of this build's own server the app links to ("Manage on web",
+/// account deletion, create a vault). A fixed set: the webview can't open
+/// arbitrary routes (e.g. `/app/authorize` with its own parameters) in the
+/// signed-in system browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "page", rename_all = "camelCase")]
+pub enum WebPage {
+    Home,
+    VaultsCreate,
+    Vault { id: u64 },
+    VaultSettings { id: u64 },
+    TeamVaultsCreate,
+    TeamVault { id: u64 },
+    TeamVaultSettings { id: u64 },
+    TeamVaultAccess { id: u64 },
+    Settings,
+    SettingsAuthentication,
+    SecurityActivity,
+    AccountDeletion,
+    Privacy,
 }
 
-fn web_page(env: &Environment, path: &str) -> Option<url::Url> {
-    let ok = path.starts_with('/')
-        && !path.starts_with("//")
-        && path.len() <= 256
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/-_.?=&".contains(&b));
-    if !ok {
-        return None;
+impl WebPage {
+    fn path(self) -> String {
+        match self {
+            Self::Home => "/".into(),
+            Self::VaultsCreate => "/vaults/create".into(),
+            Self::Vault { id } => format!("/vaults/{id}"),
+            Self::VaultSettings { id } => format!("/vaults/{id}/settings"),
+            Self::TeamVaultsCreate => "/team-vaults/create".into(),
+            Self::TeamVault { id } => format!("/team-vaults/{id}"),
+            Self::TeamVaultSettings { id } => format!("/team-vaults/{id}/settings"),
+            Self::TeamVaultAccess { id } => format!("/team-vaults/{id}/access"),
+            Self::Settings => "/settings/profile".into(),
+            Self::SettingsAuthentication => "/settings/authentication".into(),
+            Self::SecurityActivity => "/settings/security-activity".into(),
+            Self::AccountDeletion => "/account/deletion".into(),
+            Self::Privacy => "/privacy".into(),
+        }
     }
-    let joined = env.web_origin().join(path).ok()?;
-    (joined.origin() == env.web_origin().origin()).then_some(joined)
+
+    pub fn url(self, env: &Environment) -> url::Url {
+        env.web_url(&self.path())
+    }
+}
+
+#[tauri::command]
+pub fn open_web(account: State<'_, Account>, page: WebPage) -> Result<(), CommandError> {
+    let url = page.url(account.session.api().env());
+    crate::native::open_url(&url).map_err(|_| murmurvault_client::ErrorCode::AuthBrowser.into())
 }
 
 /// Localized texts for the browser page after the redirect (from the UI's
@@ -221,23 +251,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn web_pages_stay_on_origin() {
+    fn web_pages_are_fixed_routes_on_this_server() {
         let env = Environment::for_identifier("com.murmurvault.desktop.dev", "0.1.0");
         assert_eq!(
-            web_page(&env, "/vaults/create").unwrap().as_str(),
+            WebPage::VaultsCreate.url(&env).as_str(),
             "https://staging.murmurvault.com/vaults/create"
         );
-        assert!(web_page(&env, "/settings/vault?vault=3").is_some());
-        for bad in [
-            "//evil.com/x",
-            "https://evil.com",
-            "vaults",
-            "/a b",
-            "/x@evil.com",
-            "/\\evil.com",
-            "/%2F%2Fevil.com",
-        ] {
-            assert!(web_page(&env, bad).is_none(), "{bad}");
-        }
+        assert_eq!(
+            WebPage::TeamVaultAccess { id: 7 }.url(&env).as_str(),
+            "https://staging.murmurvault.com/team-vaults/7/access"
+        );
+        let page: WebPage = serde_json::from_value(serde_json::json!({"page": "vaultSettings", "id": 3})).unwrap();
+        assert_eq!(page, WebPage::VaultSettings { id: 3 });
+        assert!(serde_json::from_value::<WebPage>(serde_json::json!({"page": "appAuthorize"})).is_err());
+        assert!(serde_json::from_value::<WebPage>(serde_json::json!("/app/authorize")).is_err());
     }
 }
