@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Main window, every build: this app's read-only commands and event listening. No filesystem, shell, HTTP or remote origins; the webview never fetches (plan Q18).",
+  "description": "Main window, every build: this app's commands and event listening. No filesystem, shell, HTTP or remote origins; the webview never fetches (plan Q18).",
   "windows": [
     "main"
   ],
@@ -13,6 +13,13 @@
     "allow-validate-chord",
     "allow-crypto-selftest",
     "allow-check-update",
-    "allow-install-update"
+    "allow-install-update",
+    "allow-session-status",
+    "allow-sign-in",
+    "allow-sign-in-cancel",
+    "allow-sign-out",
+    "allow-session-refresh",
+    "allow-set-locale",
+    "allow-open-web"
   ]
 }

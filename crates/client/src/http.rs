@@ -1,0 +1,497 @@
+//! JSON calls to `/api/v1`. Rust is the only HTTP client in the app (plan
+//! Q18): the webview never fetches, and the device token never leaves this
+//! module except into the OS keychain.
+
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, SystemTime};
+
+use http::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE};
+use http::Method;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::env::{platform, Environment};
+use crate::error::{ApiError, ErrorBody, ErrorCode, Result};
+
+/// One deadline for connect, headers and body.
+const TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest body the client reads. A full sync of a vault at the web's cap is
+/// far below this; anything larger is a broken or hostile response.
+const MAX_BODY: usize = 64 * 1024 * 1024;
+
+/// Laravel resource envelope.
+#[derive(Debug, Deserialize)]
+struct Envelope<T> {
+    data: T,
+}
+
+/// ring, not aws-lc-rs: it is already in the tree (updater) and needs no C
+/// toolchain beyond what Rust ships with. rustls 0.23.48 deprecates it for
+/// lacking post-quantum key exchange; everything sent over this channel
+/// except the bearer token is already end-to-end ciphertext. Revisit when
+/// aws-lc-rs is cheap to build on both CI runners.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn tls_config() -> std::result::Result<rustls::ClientConfig, ApiError> {
+    let provider = Arc::new(ring_provider());
+    let verifier =
+        rustls_platform_verifier::Verifier::new(provider.clone()).map_err(|_| ApiError::new(ErrorCode::Tls))?;
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ApiError::new(ErrorCode::Tls))?
+        .dangerous() // a custom verifier, not a weakened one: the OS verifier
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    Ok(config)
+}
+
+/// Install ring as the process-wide rustls provider if nobody has, so other
+/// rustls users in the app (the updater) have one. Idempotent.
+pub fn install_default_crypto_provider() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let _ = ring_provider().install_default();
+    });
+}
+
+pub struct ApiClient {
+    env: Environment,
+    http: reqwest::Client,
+    token: RwLock<Option<Zeroizing<String>>>,
+    locale: RwLock<String>,
+    /// Server clock minus local clock, in seconds, from the last `Date`.
+    skew_secs: Mutex<i64>,
+}
+
+impl ApiClient {
+    pub fn new(env: Environment) -> Result<Self> {
+        let builder = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_config()?)
+            .https_only(true);
+        Self::with_builder(env, builder)
+    }
+
+    /// Plain HTTP against a local test server.
+    #[cfg(test)]
+    pub(crate) fn new_insecure_for_tests(env: Environment) -> Result<Self> {
+        Self::with_builder(
+            env,
+            reqwest::Client::builder()
+                .tls_backend_preconfigured(tls_config()?)
+                .no_proxy(),
+        )
+    }
+
+    fn with_builder(env: Environment, builder: reqwest::ClientBuilder) -> Result<Self> {
+        let user_agent = format!("MurmurVault-Desktop/{} ({})", env.app_version(), platform());
+        let http = builder
+            .timeout(TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            // The API never redirects; following one could carry the bearer
+            // token somewhere unexpected.
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(user_agent)
+            .build()
+            .map_err(|_| ApiError::new(ErrorCode::Tls))?;
+        Ok(Self {
+            env,
+            http,
+            token: RwLock::new(None),
+            locale: RwLock::new("en".into()),
+            skew_secs: Mutex::new(0),
+        })
+    }
+
+    pub fn env(&self) -> &Environment {
+        &self.env
+    }
+
+    pub fn set_token(&self, token: Option<Zeroizing<String>>) {
+        if let Ok(mut slot) = self.token.write() {
+            *slot = token;
+        }
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token.read().map(|t| t.is_some()).unwrap_or(false)
+    }
+
+    /// `Accept-Language` for every call: server messages and the emails the
+    /// server sends (reveal codes, security notices) follow the app language.
+    pub fn set_locale(&self, locale: &str) {
+        if let Ok(mut slot) = self.locale.write() {
+            *slot = locale.to_string();
+        }
+    }
+
+    /// Server clock minus local clock, seconds (1 s resolution).
+    pub fn server_clock_skew_secs(&self) -> i64 {
+        self.skew_secs.lock().map(|s| *s).unwrap_or(0)
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.call::<T, ()>(Method::GET, path, query, None, true).await
+    }
+
+    /// GET returning the resource inside Laravel's `{ "data": … }`.
+    pub async fn get_data<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        Ok(self.get::<Envelope<T>>(path, query).await?.data)
+    }
+
+    pub async fn send_data<T: DeserializeOwned, B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        Ok(self
+            .call::<Envelope<T>, B>(method, path, &[], Some(body), true)
+            .await?
+            .data)
+    }
+
+    /// A call answered with 204 (or whose body is ignored).
+    pub async fn send_empty(&self, method: Method, path: &str) -> Result<()> {
+        self.call::<serde::de::IgnoredAny, ()>(method, path, &[], None, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// The one anonymous call: redeem a PKCE code.
+    pub async fn post_anonymous_data<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
+        Ok(self
+            .call::<Envelope<T>, B>(Method::POST, path, &[], Some(body), false)
+            .await?
+            .data)
+    }
+
+    fn headers(&self, auth: bool) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let locale = self.locale.read().map(|l| l.clone()).unwrap_or_else(|_| "en".into());
+        if let Ok(v) = HeaderValue::from_str(&locale) {
+            headers.insert(ACCEPT_LANGUAGE, v);
+        }
+        // The server's minimum-version check (426 upgrade_required) reads these.
+        headers.insert("x-app-platform", HeaderValue::from_static(platform()));
+        if let Ok(v) = HeaderValue::from_str(self.env.app_version()) {
+            headers.insert("x-app-version", v);
+        }
+        if auth {
+            let guard = self.token.read().map_err(|_| ApiError::new(ErrorCode::SignedOut))?;
+            let token = guard.as_ref().ok_or(ApiError::new(ErrorCode::Unauthenticated))?;
+            let bearer = Zeroizing::new(format!("Bearer {}", token.as_str()));
+            // HeaderValue copies into an un-zeroized buffer that lives for the
+            // request; accepted (the token is also in the OS keychain).
+            let mut value = HeaderValue::from_str(&bearer).map_err(|_| ApiError::new(ErrorCode::TokenStore))?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
+        Ok(headers)
+    }
+
+    async fn call<T: DeserializeOwned, B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&B>,
+        auth: bool,
+    ) -> Result<T> {
+        let mut url = self.env.api_url(path);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let mut request = self.http.request(method, url).headers(self.headers(auth)?);
+        if let Some(body) = body {
+            let json = Zeroizing::new(serde_json::to_vec(body).map_err(|_| ApiError::new(ErrorCode::BadResponse))?);
+            request = request.header(CONTENT_TYPE, "application/json").body(json.to_vec());
+        }
+
+        let mut response = request.send().await.map_err(transport_error)?;
+        self.record_skew(response.headers());
+        let status = response.status().as_u16();
+
+        if let Some(len) = response.content_length() {
+            if len as usize > MAX_BODY {
+                return Err(ApiError::with_status(ErrorCode::BadResponse, status));
+            }
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if bytes.len() + chunk.len() > MAX_BODY {
+                return Err(ApiError::with_status(ErrorCode::BadResponse, status));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        if (200..300).contains(&status) {
+            let text: &[u8] = if status == 204 || bytes.is_empty() {
+                b"null"
+            } else {
+                &bytes
+            };
+            return serde_json::from_slice(text).map_err(|_| ApiError::with_status(ErrorCode::BadResponse, status));
+        }
+        let parsed = serde_json::from_slice::<ErrorBody>(&bytes).ok();
+        Err(ApiError::from_response(status, parsed))
+    }
+
+    fn record_skew(&self, headers: &HeaderMap) {
+        let Some(date) = headers.get(http::header::DATE).and_then(|v| v.to_str().ok()) else {
+            return;
+        };
+        let Some(server) = parse_http_date(date) else { return };
+        let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
+            return;
+        };
+        if let Ok(mut skew) = self.skew_secs.lock() {
+            *skew = server - now.as_secs() as i64;
+        }
+    }
+}
+
+fn transport_error(e: reqwest::Error) -> ApiError {
+    if e.is_timeout() {
+        return ApiError::new(ErrorCode::Timeout);
+    }
+    // rustls certificate failures surface as connect errors whose source
+    // chain names the TLS layer; anything else is "network".
+    let mut source: Option<&dyn std::error::Error> = Some(&e);
+    while let Some(err) = source {
+        if err.downcast_ref::<rustls::Error>().is_some() {
+            return ApiError::new(ErrorCode::Tls);
+        }
+        source = err.source();
+    }
+    ApiError::new(ErrorCode::Network)
+}
+
+/// IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`, RFC 9110 §5.6.7) → Unix
+/// seconds. Other legacy formats are ignored (skew stays as it was).
+pub(crate) fn parse_http_date(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<i64> = parts[4].split(':').filter_map(|p| p.parse().ok()).collect();
+    if hms.len() != 3 || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hms[0] * 3600 + hms[1] * 60 + hms[2])
+}
+
+/// Howard Hinnant's days_from_civil.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    use super::*;
+
+    #[test]
+    fn http_date() {
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+    }
+
+    /// A canned HTTP/1.1 server: answers every request with the next
+    /// (status, extra headers, body) and records the raw requests.
+    pub struct MockServer {
+        pub origin: String,
+        pub requests: Arc<AsyncMutex<Vec<String>>>,
+    }
+
+    impl MockServer {
+        pub async fn start(responses: Vec<(u16, &'static str, String)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let requests = Arc::new(AsyncMutex::new(Vec::new()));
+            let log = requests.clone();
+            tokio::spawn(async move {
+                for (status, headers, body) in responses {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf);
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    log.lock().await.push(String::from_utf8_lossy(&buf).into_owned());
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nConnection: close\r\n{headers}\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            Self { origin, requests }
+        }
+
+        pub fn client(&self) -> ApiClient {
+            ApiClient::new_insecure_for_tests(Environment::with_origin(&self.origin, "0.1.0").unwrap()).unwrap()
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Thing {
+        id: u32,
+    }
+
+    #[tokio::test]
+    async fn sends_headers_and_unwraps_envelope() {
+        let server = MockServer::start(vec![(200, "", json!({"data": {"id": 7}}).to_string())]).await;
+        let client = server.client();
+        client.set_token(Some(Zeroizing::new("mvt_abc".into())));
+        client.set_locale("pl");
+        let thing: Thing = client
+            .get_data("me", &[("since", "2026-01-01T00:00:00Z")])
+            .await
+            .unwrap();
+        assert_eq!(thing.id, 7);
+        let raw = server.requests.lock().await[0].to_ascii_lowercase();
+        assert!(raw.starts_with("get /api/v1/me?since=2026-01-01t00%3a00%3a00z http/1.1"));
+        assert!(raw.contains("authorization: bearer mvt_abc"));
+        assert!(raw.contains("accept-language: pl"));
+        assert!(raw.contains(&format!("x-app-platform: {}", platform())));
+        assert!(raw.contains("x-app-version: 0.1.0"));
+        assert!(raw.contains("accept: application/json"));
+        assert!(!raw.contains("cookie"));
+        // Mock Date is 1994; the skew is hugely negative.
+        assert!(client.server_clock_skew_secs() < -900_000_000);
+    }
+
+    #[tokio::test]
+    async fn maps_errors() {
+        let server = MockServer::start(vec![
+            (401, "", json!({"message": "Unauthenticated."}).to_string()),
+            (
+                423,
+                "",
+                json!({"error": "account_pending_deletion", "deletion_scheduled_at": "2027-01-01T00:00:00Z"})
+                    .to_string(),
+            ),
+            (426, "", json!({"error": "upgrade_required"}).to_string()),
+            (
+                422,
+                "",
+                json!({"message": "x", "errors": {"code": ["The code is invalid."]}}).to_string(),
+            ),
+            (500, "", "<html>".into()),
+            (200, "", "not json".into()),
+        ])
+        .await;
+        let client = server.client();
+        client.set_token(Some(Zeroizing::new("t".into())));
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!((e.code, e.status), (ErrorCode::Unauthenticated, 401));
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::AccountPendingDeletion);
+        assert_eq!(e.deletion_scheduled_at(), Some("2027-01-01T00:00:00Z"));
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::UpgradeRequired);
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Validation);
+        assert_eq!(e.server_message(), Some("The code is invalid."));
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Server);
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!((e.code, e.status), (ErrorCode::BadResponse, 200));
+    }
+
+    #[tokio::test]
+    async fn refuses_redirects_and_needs_a_token() {
+        let server = MockServer::start(vec![(302, "Location: https://evil.example/\r\n", String::new())]).await;
+        let client = server.client();
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unauthenticated);
+        assert_eq!(e.status, 0, "no request without a token");
+        client.set_token(Some(Zeroizing::new("t".into())));
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!(e.status, 302);
+        assert_eq!(server.requests.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn anonymous_post_has_no_authorization() {
+        let server = MockServer::start(vec![(201, "", json!({"data": {"id": 1}}).to_string())]).await;
+        let client = server.client();
+        client.set_token(Some(Zeroizing::new("t".into())));
+        let _: Thing = client
+            .post_anonymous_data("auth/token", &json!({"code": "c"}))
+            .await
+            .unwrap();
+        let raw = server.requests.lock().await[0].to_ascii_lowercase();
+        assert!(raw.starts_with("post /api/v1/auth/token "));
+        assert!(!raw.contains("authorization"));
+        assert!(raw.contains("content-type: application/json"));
+        assert!(raw.ends_with("{\"code\":\"c\"}"));
+    }
+
+    #[tokio::test]
+    async fn production_client_is_https_only() {
+        install_default_crypto_provider();
+        let client = ApiClient::new(Environment::with_origin("https://127.0.0.1:1", "0.1.0").unwrap()).unwrap();
+        client.set_token(Some(Zeroizing::new("t".into())));
+        // Connection refused, not a scheme error: the URL is https.
+        let e = client.get_data::<Thing>("me", &[]).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Network);
+    }
+}

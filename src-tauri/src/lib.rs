@@ -3,8 +3,10 @@
 //! Crypto lives in `murmurvault-core`, auto-type in `murmurvault-input`. The
 //! webview never holds keys; in this spike it only shows probe results.
 
+mod account;
 mod commands;
 mod hotkeys;
+mod native;
 #[cfg(feature = "probe")]
 mod platform;
 mod probe_log;
@@ -60,6 +62,13 @@ pub fn run() {
         commands::hello_sign_probe,
         commands::secure_enclave_probe,
         commands::secure_enclave_delete,
+        account::session_status,
+        account::sign_in,
+        account::sign_in_cancel,
+        account::sign_out,
+        account::session_refresh,
+        account::set_locale,
+        account::open_web,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -69,10 +78,18 @@ pub fn run() {
         commands::crypto_selftest,
         updates::check_update,
         updates::install_update,
+        account::session_status,
+        account::sign_in,
+        account::sign_in_cancel,
+        account::sign_out,
+        account::session_refresh,
+        account::set_locale,
+        account::open_web,
     ]);
 
     builder
         .setup(|app| {
+            account::init(app.handle()).map_err(|e| format!("session init failed: {}", e.code))?;
             hotkeys::register_defaults(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());

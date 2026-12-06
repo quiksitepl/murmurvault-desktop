@@ -4,16 +4,22 @@ Desktop companion for [MurmurVault](https://murmurvault.com) on macOS 15+ and
 Windows 10 22H2 / 11. It is built with Tauri 2: a Rust core with the system
 webview, and a Vue 3 + TypeScript + Vite + Tailwind 4 UI.
 
-**Status: M0 spike.** The app is a debug screen for the native probes:
-crypto self-test, global hotkeys, auto-type, sensitive clipboard, capture
-exclusion, and on Windows WebAuthn PRF and Windows Hello. There is no
-sign-in and no vault UI yet. See [`docs/m0-report.md`](docs/m0-report.md).
+**Status: M1 (core) in progress.** Browser sign-in (RFC 8252 loopback) and
+the device token in the OS keychain work; the vault cache, unlock and the
+vault UI follow. The window is still the M0 debug screen, with an Account
+card on top. See [`docs/m0-report.md`](docs/m0-report.md) for the spike.
+
+Dev bundles (`com.murmurvault.desktop.dev`) talk to
+`https://staging.murmurvault.com`, every other build to
+`https://murmurvault.com`. Debug builds can point elsewhere with
+`MURMURVAULT_WEB_ORIGIN=https://…`.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `crates/core` | Vault crypto (Argon2id, XChaCha20-Poly1305, PRF KEK, team `t1`), no Tauri. Byte-compatible with the web client and checked by vendored golden vectors. See [its README](crates/core/README.md). |
+| `crates/client` | `/api/v1` client (reqwest + rustls with the OS certificate verifier; Rust is the only HTTP client), RFC 8252 loopback sign-in with PKCE, the device token in the macOS data-protection keychain / Windows Credential Manager, and the session rules (401 wipe, 423 frozen, 426 update) with a marker-guarded account wipe. No Tauri. |
 | `crates/input` | Global-chord parsing and validation, and auto-type (macOS CGEvent Unicode, Windows SendInput `KEYEVENTF_UNICODE`) with the safety checks. |
 | `src-tauri` | Tauri app: commands, hotkeys, platform probes (`src/platform/{macos,win}.rs`), config, capabilities. |
 | `src` | Vue debug screen; `src/lib/probe.ts` holds the typed command wrappers. |
