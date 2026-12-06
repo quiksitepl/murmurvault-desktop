@@ -87,40 +87,140 @@ pub struct Status {
 type Wiper = Box<dyn Fn() -> std::result::Result<(), ()> + Send + Sync>;
 type OnChange = Box<dyn Fn(&Status) + Send + Sync>;
 
-/// Device-scoped marker file (outside every wiped store).
-pub struct WipeMarker(PathBuf);
+/// Device-scoped files next to the credential, outside every wiped store:
+///
+/// - the **wipe marker** (present = a wipe is unfinished);
+/// - optionally the **token record**: the fingerprint of the token this
+///   installation stored. A token without a matching record was left by
+///   another installation (Windows app reset, macOS reinstall: the
+///   keychain or Credential Manager outlives the app's data) and is wiped
+///   instead of restored;
+/// - optionally the **revoke flag**: a sign-out whose server revoke isn't
+///   confirmed yet, so the warning survives a quit.
+///
+/// Every write is durable (file and directory entry synced) before it
+/// counts.
+pub struct WipeMarker {
+    path: PathBuf,
+    record: Option<PathBuf>,
+    revoke: Option<PathBuf>,
+}
 
 impl WipeMarker {
     pub fn new(path: PathBuf) -> Self {
-        Self(path)
+        Self {
+            path,
+            record: None,
+            revoke: None,
+        }
     }
-    /// Durable before it returns: the file is synced, and on Unix its
-    /// directory entry too, so power loss mid-wipe can't lose the record.
+
+    /// Bind stored tokens to this installation (see the type docs).
+    pub fn with_token_record(mut self, path: PathBuf) -> Self {
+        self.record = Some(path);
+        self
+    }
+
+    /// Persist unconfirmed revokes (see the type docs).
+    pub fn with_revoke_flag(mut self, path: PathBuf) -> Self {
+        self.revoke = Some(path);
+        self
+    }
+
     fn set(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        let dir = self.0.parent();
-        if let Some(dir) = dir {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut file = std::fs::File::create(&self.0)?;
-        file.write_all(b"1")?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        if let Some(dir) = dir {
-            std::fs::File::open(dir)?.sync_all()?;
-        }
-        Ok(())
+        durable_write(&self.path, b"1")
     }
     fn clear(&self) -> std::io::Result<()> {
-        match std::fs::remove_file(&self.0) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        durable_remove(&self.path)
     }
     /// An unreadable marker counts as set: it blocks rather than skips.
     fn is_set(&self) -> bool {
-        self.0.try_exists().unwrap_or(true)
+        self.path.try_exists().unwrap_or(true)
     }
+
+    /// Whether `token` is the one this installation stored. Always true
+    /// without a record file configured. Err when the record can't be read.
+    fn owns(&self, token: &Bearer) -> std::io::Result<bool> {
+        let Some(path) = &self.record else {
+            return Ok(true);
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(bytes == token.fingerprint().as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    fn set_record(&self, token: &Bearer) -> std::io::Result<()> {
+        match &self.record {
+            Some(path) => durable_write(path, token.fingerprint().as_bytes()),
+            None => Ok(()),
+        }
+    }
+    fn clear_record(&self) -> std::io::Result<()> {
+        self.record.as_deref().map_or(Ok(()), durable_remove)
+    }
+
+    fn set_revoke_pending(&self) -> std::io::Result<()> {
+        self.revoke.as_deref().map_or(Ok(()), |p| durable_write(p, b"1"))
+    }
+    fn clear_revoke_pending(&self) -> std::io::Result<()> {
+        self.revoke.as_deref().map_or(Ok(()), durable_remove)
+    }
+    fn revoke_pending(&self) -> bool {
+        self.revoke.as_deref().is_some_and(|p| p.try_exists().unwrap_or(false))
+    }
+}
+
+/// Write `bytes` to `path` and sync the file and its directory entry.
+fn durable_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    sync_dir(path);
+    Ok(())
+}
+
+/// Remove `path` (gone already is fine) and sync its directory entry.
+fn durable_remove(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    sync_dir(path);
+    Ok(())
+}
+
+/// Flush the directory holding `path`, so a created or removed entry
+/// survives power loss. Unix: fsync on the directory. Windows: a directory
+/// handle (backup semantics) flushed with FlushFileBuffers, best effort.
+fn sync_dir(path: &std::path::Path) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        if let Ok(d) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+        {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = dir;
 }
 
 struct Inner {
@@ -310,15 +410,28 @@ impl Session {
                 None
             } else {
                 match self.store.load() {
-                    Ok(t) => t,
+                    Ok(t) => t.map(Bearer::new),
                     Err(_) => {
                         unreadable = true;
                         None
                     }
                 }
             };
+            let token = match token.as_ref().map(|t| self.marker.owns(t)) {
+                Some(Ok(false)) => {
+                    // Another installation's token (app reset/reinstall):
+                    // never restore it, and clear what it left.
+                    wipe_ok = self.wipe_local().is_ok();
+                    None
+                }
+                Some(Err(_)) => {
+                    unreadable = true;
+                    None
+                }
+                _ => token,
+            };
             let signed_in = token.is_some();
-            inner.bearer = token.map(Bearer::new);
+            inner.bearer = token;
             inner.store_unreadable = unreadable;
             inner.generation += 1;
             let s = &mut inner.status;
@@ -326,6 +439,10 @@ impl Session {
             s.wipe_pending = !wipe_ok;
             if unreadable {
                 s.signed_out_reason = Some(SignedOutReason::TokenStoreUnavailable);
+            } else if !signed_in && self.marker.revoke_pending() {
+                // A sign-out whose revoke was never confirmed (quit while
+                // it was out, or it failed): keep saying so.
+                s.signed_out_reason = Some(SignedOutReason::RemoteRevokeFailed);
             }
             inner.publish()
         };
@@ -443,11 +560,31 @@ impl Session {
             }
         }
         if inner.store_unreadable {
-            match self.store.load() {
-                Ok(Some(token)) => {
+            let loaded = self.store.load().map(|t| t.map(Bearer::new));
+            let owned = match &loaded {
+                Ok(Some(token)) => self
+                    .marker
+                    .owns(token)
+                    .map_err(|_| ApiError::new(ErrorCode::TokenStore))?,
+                _ => true,
+            };
+            if !owned {
+                // Another installation's token: clear it, then sign in.
+                let ok = self.wipe_local().is_ok();
+                inner.status.wipe_pending = !ok;
+                if !ok {
+                    let status = inner.publish();
+                    drop(inner);
+                    drop(slot);
+                    self.emit(Some(status));
+                    return Err(ApiError::new(ErrorCode::Wipe));
+                }
+            }
+            match loaded {
+                Ok(Some(token)) if owned => {
                     // The keychain is back and still holds the session.
                     inner.store_unreadable = false;
-                    inner.bearer = Some(Bearer::new(token));
+                    inner.bearer = Some(token);
                     inner.generation += 1;
                     inner.status.state = State::SignedIn;
                     inner.status.signed_out_reason = None;
@@ -457,7 +594,7 @@ impl Session {
                     self.emit(Some(status.clone()));
                     return Ok(Begin::Restored);
                 }
-                Ok(None) => inner.store_unreadable = false,
+                Ok(_) => inner.store_unreadable = false,
                 Err(_) => return Err(ApiError::new(ErrorCode::TokenStore)),
             }
         }
@@ -585,7 +722,15 @@ impl Session {
                 Err(ErrorCode::Wipe)
             } else if self.store.save(bearer.as_str()).is_err() {
                 Err(ErrorCode::TokenStore)
+            } else if self.marker.set_record(&bearer).is_err() {
+                // Without its record the token would be wiped at the next
+                // launch; take it back out now and fail cleanly.
+                let _ = self.store.delete();
+                Err(ErrorCode::TokenStore)
             } else {
+                // A new session: an older unconfirmed revoke is no longer
+                // this device's concern to show.
+                let _ = self.marker.clear_revoke_pending();
                 inner.bearer = Some(bearer.clone());
                 inner.generation += 1;
                 let s = &mut inner.status;
@@ -633,6 +778,11 @@ impl Session {
             }
             (inner.generation, inner.bearer.clone())
         };
+        // The unconfirmed revoke is recorded before anything else, so the
+        // warning survives a quit while the request is out.
+        if bearer.is_some() {
+            let _ = self.marker.set_revoke_pending();
+        }
         // Local first: the token, cache and keys are gone before the
         // network is touched, so quitting (or a hung request) mid-revoke
         // can't leave this device signed in. The revoke uses the snapshot.
@@ -642,10 +792,13 @@ impl Session {
             return self.status();
         }
         if let Some(bearer) = bearer {
-            if let Err(e) = self.api.send_empty(&bearer, http::Method::DELETE, "auth/token").await {
+            match self.api.send_empty(&bearer, http::Method::DELETE, "auth/token").await {
                 // 401: already dead, which is what we wanted.
-                if e.status != 401 {
+                Err(e) if e.status != 401 => {
                     self.note_signed_out(generation + 1, SignedOutReason::RemoteRevokeFailed);
+                }
+                _ => {
+                    let _ = self.marker.clear_revoke_pending();
                 }
             }
         }
@@ -727,9 +880,12 @@ impl Session {
         // If even the marker can't be written, still delete; the in-memory
         // `wipe_pending` then carries the retry for this process.
         let marker_ok = self.marker.set().is_ok();
+        // The record first: once it's gone no launch restores the token,
+        // even if deleting the token itself fails or never happens.
+        let record_ok = self.marker.clear_record().is_ok();
         let token_ok = self.store.delete().is_ok();
         let wipers_ok = self.run_wipers().is_ok();
-        if marker_ok && token_ok && wipers_ok && self.marker.clear().is_ok() {
+        if marker_ok && record_ok && token_ok && wipers_ok && self.marker.clear().is_ok() {
             Ok(())
         } else {
             Err(ApiError::new(ErrorCode::Wipe))
@@ -1039,6 +1195,118 @@ mod tests {
         assert!(marker.is_set());
         marker.clear().unwrap();
         assert!(!marker.is_set());
+    }
+
+    /// A session whose device files (marker, token record, revoke flag)
+    /// live in one temp dir, over a shared store: "relaunch" by building
+    /// another session on the same dir and store.
+    fn installed(server: &MockServer, dir: &std::path::Path, store: &Arc<MemoryStore>) -> Session {
+        struct Shared(Arc<MemoryStore>);
+        impl TokenStore for Shared {
+            fn load(&self) -> Result<Option<Zeroizing<String>>> {
+                self.0.load()
+            }
+            fn save(&self, t: &str) -> Result<()> {
+                self.0.save(t)
+            }
+            fn delete(&self) -> Result<()> {
+                self.0.delete()
+            }
+        }
+        let files = WipeMarker::new(dir.join("wipe-pending"))
+            .with_token_record(dir.join("token-record"))
+            .with_revoke_flag(dir.join("revoke-pending"));
+        Session::new(Arc::new(server.client()), Box::new(Shared(store.clone())), files)
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mv-install-{}-{}", std::process::id(), pkce::new_state()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_token_left_by_another_installation_is_wiped_not_restored() {
+        let token = json!({"data": {"token": "mvt_new", "token_type": "Bearer", "device": {"id": 9, "name": "Mac", "platform": "macos"}}});
+        let server = MockServer::start(vec![(201, "", token.to_string()), (200, "", me_json())]).await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        // The credential store kept a token, the app's data was reset.
+        store.save("mvt_old").unwrap();
+        let s = installed(&server, &dir, &store);
+        let wiped = Arc::new(AtomicUsize::new(0));
+        let w = wiped.clone();
+        s.add_wiper("cache", move || {
+            w.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let st = s.boot();
+        assert_eq!(st.state, State::SignedOut);
+        assert!(!st.wipe_pending);
+        assert!(store.load().unwrap().is_none());
+        assert_eq!(wiped.load(Ordering::SeqCst), 1);
+        // A sign-in here records its token; the next launch restores it.
+        s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        assert!(dir.join("token-record").exists());
+        let relaunched = installed(&server, &dir, &store);
+        assert_eq!(relaunched.boot().state, State::SignedIn);
+        // A different token under the same name is not ours either.
+        store.save("mvt_other").unwrap();
+        assert_eq!(installed(&server, &dir, &store).boot().state, State::SignedOut);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_revoke_is_still_reported_after_a_relaunch() {
+        // The revoke never answers: the person quits while it is out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let held = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let h = held.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                h.lock().await.push(sock);
+            }
+        });
+        let server = MockServer {
+            origin,
+            requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        };
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = Arc::new(installed(&server, &dir, &store));
+        store.save("mvt_a").unwrap();
+        s.marker
+            .set_record(&Bearer::new(Zeroizing::new("mvt_a".into())))
+            .unwrap();
+        assert_eq!(s.boot().state, State::SignedIn);
+        let s2 = s.clone();
+        let run = tokio::spawn(async move { s2.sign_out().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        run.abort();
+        let st = installed(&server, &dir, &store).boot();
+        assert_eq!(st.state, State::SignedOut);
+        assert_eq!(st.signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_revoke_leaves_no_warning() {
+        let server = MockServer::start(vec![(204, "", String::new())]).await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = installed(&server, &dir, &store);
+        store.save("mvt_a").unwrap();
+        s.marker
+            .set_record(&Bearer::new(Zeroizing::new("mvt_a".into())))
+            .unwrap();
+        s.boot();
+        let st = s.sign_out().await;
+        assert_eq!(st.signed_out_reason, None);
+        assert!(!dir.join("revoke-pending").exists());
+        assert!(!dir.join("token-record").exists());
+        assert_eq!(installed(&server, &dir, &store).boot().signed_out_reason, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

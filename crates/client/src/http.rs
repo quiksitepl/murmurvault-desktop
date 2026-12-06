@@ -74,6 +74,17 @@ impl Bearer {
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
+
+    /// A stable, non-reversible name for this token (domain-separated
+    /// SHA-256, 16 bytes hex): binds local records (the installation's
+    /// token record, the vault cache) to the token without storing it.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"murmurvault-desktop/token-id\0");
+        h.update(self.as_str().as_bytes());
+        h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 impl std::fmt::Debug for Bearer {

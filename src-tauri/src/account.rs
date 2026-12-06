@@ -93,7 +93,11 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         // let another PC finish (and clear) this PC's pending wipe.
         .app_local_data_dir()
         .map_err(|_| CommandError::from(murmurvault_client::ErrorCode::Wipe))?;
-    let marker = WipeMarker::new(data_dir.join(format!("wipe-pending@{local_slot}")));
+    let marker = WipeMarker::new(data_dir.join(format!("wipe-pending@{local_slot}")))
+        // The installation's own record of its token: a token the OS store
+        // kept through an app reset or reinstall is wiped, not restored.
+        .with_token_record(data_dir.join(format!("token-record@{local_slot}")))
+        .with_revoke_flag(data_dir.join(format!("revoke-pending@{local_slot}")));
     let api = Arc::new(ApiClient::new(env)?);
     let session = Arc::new(Session::new(api, store, marker));
 
