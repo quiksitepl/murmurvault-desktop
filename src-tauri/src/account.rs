@@ -153,11 +153,19 @@ pub fn session_status(account: State<'_, Account>) -> Status {
 /// for the loopback callback (up to 10 minutes). Calling it again restarts
 /// the attempt.
 #[tauri::command]
-pub async fn sign_in(account: State<'_, Account>, pages: Option<SignInPages>) -> Result<Status, CommandError> {
+pub async fn sign_in<R: Runtime>(
+    app: AppHandle<R>,
+    account: State<'_, Account>,
+    pages: Option<SignInPages>,
+) -> Result<Status, CommandError> {
     let session = account.session.clone();
     let pages = pages.map(Pages::from).unwrap_or_default();
     let name = crate::native::device_name();
-    Ok(session.sign_in(pages, &name, crate::native::open_url).await?)
+    let status = session.sign_in(pages, &name, crate::native::open_url).await?;
+    if status.state == murmurvault_client::session::State::SignedIn {
+        crate::vaults::refresh_in_background(&app);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
