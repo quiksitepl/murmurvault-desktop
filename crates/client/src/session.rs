@@ -604,7 +604,6 @@ impl Session {
     /// revoke was in flight (a 401 ended it, or a new sign-in) is left alone.
     pub async fn sign_out(&self) -> Status {
         self.cancel_sign_in();
-        let mut reason = None;
         // Generation and token read together, signed out included: a
         // sign-in that commits after this point is a newer session and is
         // left alone.
@@ -615,16 +614,37 @@ impl Session {
                 .flatten();
             (inner.generation, bearer)
         };
+        // Local first: the token, cache and keys are gone before the
+        // network is touched, so quitting (or a hung request) mid-revoke
+        // can't leave this device signed in. The revoke uses the snapshot.
+        if !self.end_session(Some(generation), None) {
+            // The session moved on (a 401 already ended it, or another
+            // sign-out did and revokes its own token).
+            return self.status();
+        }
         if let Some(bearer) = bearer {
             if let Err(e) = self.api.send_empty(&bearer, http::Method::DELETE, "auth/token").await {
                 // 401: already dead, which is what we wanted.
                 if e.status != 401 {
-                    reason = Some(SignedOutReason::RemoteRevokeFailed);
+                    self.note_signed_out(generation + 1, SignedOutReason::RemoteRevokeFailed);
                 }
             }
         }
-        self.end_session(Some(generation), reason);
         self.status()
+    }
+
+    /// Record why the sign-out at `generation` happened, if nothing has
+    /// happened since (a new sign-in clears it).
+    fn note_signed_out(&self, generation: u64, reason: SignedOutReason) {
+        let status = {
+            let mut inner = self.lock();
+            if inner.generation != generation || inner.status.state != State::SignedOut {
+                return;
+            }
+            inner.status.signed_out_reason = Some(reason);
+            inner.publish()
+        };
+        self.emit(Some(status));
     }
 
     /// End the session at `expected` (any, if None): drop the token, wipe,
@@ -858,6 +878,99 @@ mod tests {
         assert_eq!(st.state, State::SignedOut);
         assert_eq!(st.signed_out_reason, Some(SignedOutReason::RemoteRevokeFailed));
         assert!(s.store.load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sign_out_wipes_locally_before_the_revoke_answers() {
+        // A server that accepts and never answers: the revoke hangs.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let held = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let h = held.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                h.lock().await.push(sock);
+            }
+        });
+        let server = MockServer {
+            origin,
+            requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        };
+        let (s, marker) = session(&server);
+        s.store.save("mvt_a").unwrap();
+        let wiped = Arc::new(AtomicUsize::new(0));
+        let w = wiped.clone();
+        s.add_wiper("cache", move || {
+            w.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        s.boot();
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let run = tokio::spawn(async move { s2.sign_out().await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The request is still out (as if the app quit now), yet nothing of
+        // the account is left on the device.
+        assert!(!run.is_finished());
+        assert_eq!(held.lock().await.len(), 1);
+        let st = s.status();
+        assert_eq!(st.state, State::SignedOut);
+        assert!(!st.wipe_pending);
+        assert!(s.store.load().unwrap().is_none());
+        assert_eq!(wiped.load(Ordering::SeqCst), 1);
+        assert!(!marker.exists());
+        run.abort();
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_be_deleted_keeps_the_wipe_pending() {
+        let server = MockServer::start(vec![(204, "", String::new())]).await;
+        let (marker, path) = temp_marker();
+        let store = Arc::new(MemoryStore::default());
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        struct Stuck(Arc<MemoryStore>, Arc<std::sync::atomic::AtomicBool>);
+        impl TokenStore for Stuck {
+            fn load(&self) -> Result<Option<Zeroizing<String>>> {
+                self.0.load()
+            }
+            fn save(&self, t: &str) -> Result<()> {
+                self.0.save(t)
+            }
+            fn delete(&self) -> Result<()> {
+                if self.1.load(Ordering::SeqCst) {
+                    Err(ApiError::new(ErrorCode::TokenStore))
+                } else {
+                    self.0.delete()
+                }
+            }
+        }
+        let s = Session::new(
+            Arc::new(server.client()),
+            Box::new(Stuck(store.clone(), fail.clone())),
+            marker,
+        );
+        store.save("mvt_a").unwrap();
+        let wiped = Arc::new(AtomicUsize::new(0));
+        let w = wiped.clone();
+        s.add_wiper("cache", move || {
+            w.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        s.boot();
+        let st = s.sign_out().await;
+        assert_eq!(st.state, State::SignedOut);
+        assert!(st.wipe_pending);
+        assert!(path.exists(), "the marker records the unfinished wipe");
+        // The other stores were still wiped.
+        assert_eq!(wiped.load(Ordering::SeqCst), 1);
+        // Relaunch with the credential store working again: the token that
+        // is still there is deleted, not loaded.
+        fail.store(false, Ordering::SeqCst);
+        let st = s.boot();
+        assert_eq!(st.state, State::SignedOut);
+        assert!(!st.wipe_pending);
+        assert!(store.load().unwrap().is_none());
+        assert!(!path.exists());
     }
 
     #[tokio::test]

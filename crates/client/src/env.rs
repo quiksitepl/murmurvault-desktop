@@ -65,21 +65,17 @@ impl Environment {
     }
 
     /// Names this server's per-device slots (keychain account, wipe marker,
-    /// cache file). Production and staging (and any plain DNS name on the
-    /// default port) keep their host name; any other origin (a debug
-    /// override with a port, an IP literal, unusual characters) gets
-    /// `origin-` + a hash of the full origin, which can't collide with a
-    /// host name and is safe in file names on both OSes.
+    /// cache file). Production and staging keep their host name (what the
+    /// keychain entries of a shipped build are called); every other origin
+    /// (debug overrides, tests) gets `origin-` + a hash of the full origin.
+    /// The two formats can't meet: neither fixed name starts with
+    /// `origin-`, and no host gets its name used verbatim, so no host can
+    /// alias another origin's slot. Both are safe in file names on both OSes.
     pub fn slot(&self) -> String {
-        let host = self.host();
-        let plain_dns = self.web_origin.port().is_none()
-            && !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-            && host.bytes().any(|b| b.is_ascii_lowercase());
-        if plain_dns {
-            return host.to_string();
+        for named in [PRODUCTION_ORIGIN, STAGING_ORIGIN] {
+            if Url::parse(named).is_ok_and(|u| u == self.web_origin) {
+                return self.host().to_string();
+            }
         }
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(self.web_origin.as_str().as_bytes());
@@ -124,12 +120,24 @@ mod tests {
         assert_eq!(rel.slot(), "murmurvault.com");
         assert_eq!(dev.slot(), "staging.murmurvault.com");
         let slot = |o: &str| Environment::with_origin(o, "1").unwrap().slot();
-        assert_eq!(slot("https://murmurvault.test:443"), "murmurvault.test");
+        assert_eq!(slot("https://murmurvault.com:443/"), "murmurvault.com");
+        assert_eq!(slot("https://staging.murmurvault.com"), "staging.murmurvault.com");
         let ported = slot("https://murmurvault.test:8443");
         assert!(ported.starts_with("origin-") && ported.len() == 27, "{ported}");
         assert_ne!(ported, slot("https://murmurvault.test:8444"));
-        // Not a host name, so no host can alias it; no ':' or '[' for Windows.
-        for o in ["https://[::1]:8443", "https://127.0.0.1", "https://a_b.test"] {
+        // A host named like a hashed slot is hashed too, so it can't take
+        // the slot of the origin that hash belongs to.
+        assert_ne!(slot(&format!("https://{ported}")), ported);
+        assert!(slot(&format!("https://{ported}")).starts_with("origin-"));
+        // Production on another port is another server.
+        assert!(slot("https://murmurvault.com:8443").starts_with("origin-"));
+        // No ':' or '[' for Windows file names.
+        for o in [
+            "https://[::1]:8443",
+            "https://127.0.0.1",
+            "https://a_b.test",
+            "https://murmurvault.test",
+        ] {
             let s = slot(o);
             assert!(
                 s.starts_with("origin-") && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
