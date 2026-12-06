@@ -47,6 +47,9 @@ fn main() {
         "vault_items",
         "vault_search",
         "tray_labels",
+        "vault_entry",
+        "vault_entry_reveal",
+        "vault_entry_copy",
     ])))
     .expect("Tauri build configuration failed");
 }

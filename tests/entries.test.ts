@@ -1,0 +1,116 @@
+import { flushPromises, mount } from "@vue/test-utils";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const invoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+
+import EntryDetail from "../src/components/EntryDetail.vue";
+import type { Entry } from "../src/lib/entries";
+import { setLocale } from "../src/lib/i18n";
+import type { Item } from "../src/lib/unlock";
+
+const vault = { kind: "private" as const, id: 1 };
+const item: Item = { id: 7, uid: "u7", tier: "soft", type: "login", name: "GitHub", createdAt: null, updatedAt: null };
+const login: Entry = {
+  id: 7,
+  tier: "soft",
+  type: "login",
+  name: "GitHub",
+  fields: [
+    { key: "username", secret: false, empty: false, value: "ada" },
+    { key: "password", secret: true, empty: false, value: null },
+    { key: "url", secret: false, empty: true, value: null },
+    { key: "notes", secret: false, empty: true, value: null },
+  ],
+};
+
+const calls = (cmd: string) => invoke.mock.calls.filter(([c]) => c === cmd).map(([, a]) => a);
+
+const backend = (entry: Entry = login) =>
+  invoke.mockImplementation(async (cmd: string, args: { field?: string } = {}) => {
+    switch (cmd) {
+      case "vault_entry":
+        return entry;
+      case "vault_entry_reveal":
+        return args.field === "password" ? "hunter2" : "";
+      case "vault_entry_copy":
+        if (args.field === "url") throw { code: "E_NOTHING_TO_COPY", status: 0, message: null };
+        return { clearAfterSecs: 30 };
+      default:
+        return null;
+    }
+  });
+
+beforeEach(() => {
+  invoke.mockReset();
+  setLocale("en");
+});
+
+const mountDetail = (it: Item = item) =>
+  mount(EntryDetail, { props: { vault, item: it, vaultName: "Personal", updated: null } });
+
+describe("EntryDetail", () => {
+  it("shows unmasked fields and masks secret ones until an explicit reveal", async () => {
+    backend();
+    const w = mountDetail();
+    await flushPromises();
+    expect(calls("vault_entry")).toEqual([{ vault, id: 7 }]);
+    expect(w.get("[data-test=field-username] [data-test=value]").text()).toBe("ada");
+    expect(w.find("[data-test=field-password] [data-test=masked]").exists()).toBe(true);
+    expect(w.text()).not.toContain("hunter2");
+    // Empty fields offer nothing.
+    expect(w.find("[data-test=copy-url]").exists()).toBe(false);
+
+    await w.get("[data-test=reveal-password]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_entry_reveal")).toEqual([{ vault, id: 7, field: "password" }]);
+    expect(w.get("[data-test=field-password] [data-test=value]").text()).toBe("hunter2");
+
+    await w.get("[data-test=reveal-password]").trigger("click");
+    expect(w.text()).not.toContain("hunter2");
+  });
+
+  it("copies through Rust: the webview sends the field name, never the value", async () => {
+    backend();
+    const w = mountDetail();
+    await flushPromises();
+    await w.get("[data-test=copy-password]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_entry_copy")).toEqual([{ vault, id: 7, field: "password" }]);
+    expect(calls("vault_entry_reveal")).toEqual([]);
+    expect(w.get("[data-test=notice]").text()).toBe("Copied. The clipboard clears in 30 s.");
+  });
+
+  it("shows copy failures by meaning", async () => {
+    backend({
+      ...login,
+      fields: [{ key: "url", secret: false, empty: false, value: "https://x" }],
+    });
+    const w = mountDetail();
+    await flushPromises();
+    await w.get("[data-test=copy-url]").trigger("click");
+    await flushPromises();
+    expect(w.get("[data-test=entry-error]").text()).toBe("That field is empty, nothing was copied.");
+  });
+
+  it("keeps a top entry's values sealed", async () => {
+    backend({ ...login, tier: "top", fields: [] });
+    const w = mountDetail({ ...item, tier: "top" });
+    await flushPromises();
+    expect(w.find("[data-test=top-note]").exists()).toBe(true);
+    expect(w.find("[data-test=fields] [data-test^=field-]").exists()).toBe(false);
+  });
+
+  it("drops a revealed value when the entry changes", async () => {
+    backend();
+    const w = mountDetail();
+    await flushPromises();
+    await w.get("[data-test=reveal-password]").trigger("click");
+    await flushPromises();
+    expect(w.text()).toContain("hunter2");
+    await w.setProps({ item: { ...item, id: 8, name: "Other" } });
+    await flushPromises();
+    expect(w.text()).not.toContain("hunter2");
+  });
+});

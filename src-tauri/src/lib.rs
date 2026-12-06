@@ -4,7 +4,9 @@
 //! webview never holds keys; in this spike it only shows probe results.
 
 mod account;
+mod clipboard;
 mod commands;
+mod entries;
 mod hotkeys;
 mod lock_triggers;
 mod native;
@@ -120,6 +122,9 @@ pub fn run() {
         unlock::vault_items,
         unlock::vault_search,
         shell::tray_labels,
+        entries::vault_entry,
+        entries::vault_entry_reveal,
+        entries::vault_entry_copy,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -147,6 +152,9 @@ pub fn run() {
         unlock::vault_items,
         unlock::vault_search,
         shell::tray_labels,
+        entries::vault_entry,
+        entries::vault_entry_reveal,
+        entries::vault_entry_copy,
     ]);
 
     builder

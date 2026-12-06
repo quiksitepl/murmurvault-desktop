@@ -31,6 +31,9 @@
     "allow-vaults-unlocked",
     "allow-vault-items",
     "allow-vault-search",
-    "allow-tray-labels"
+    "allow-tray-labels",
+    "allow-vault-entry",
+    "allow-vault-entry-reveal",
+    "allow-vault-entry-copy"
   ]
 }

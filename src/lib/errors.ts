@@ -33,6 +33,10 @@ const MESSAGES: Record<string, () => string> = {
   E_LOCK_WATCH: () => t("Still setting up screen-lock detection. Try again in a moment."),
   E_CRYPTO: () => t("Could not decrypt this data with the vault key."),
   E_TEAM_PENDING: () => t("Your access to this team vault is not confirmed yet."),
+  E_NOTHING_TO_COPY: () => t("That field is empty, nothing was copied."),
+  E_CLIPBOARD: () => t("Could not copy to the clipboard. Try again."),
+  E_TOP_SECRET: () => t("Top secrets are revealed on the web for now."),
+  E_CACHE: () => t("Could not read this computer’s copy of the vault. Sync it and try again."),
   E_VAULT_STATE: () => t("This vault needs attention on the web before it can be opened here."),
 };
 

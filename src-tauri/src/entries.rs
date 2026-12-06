@@ -1,0 +1,241 @@
+//! One entry of an unlocked vault: its detail, the explicit reveal of a
+//! secret field, and sensitive copy (plan Q10, Q16).
+//!
+//! What reaches the webview: the entry's name and type, the values of the
+//! fields the web shows unmasked (username, URL, notes), and a secret
+//! field's value only on an explicit reveal of that one field. Copy never
+//! routes the value through the webview: Rust decrypts it and writes the
+//! clipboard with the OS's sensitive markers, then clears it after
+//! `CLIPBOARD_CLEAR_SECS` if the clipboard still holds it.
+
+use murmurvault_client::types::{ApiSecret, VaultRef};
+use murmurvault_core::record::{SecretString, SoftRecord};
+use murmurvault_vault::index::Tier;
+use murmurvault_vault::UnlockError;
+use serde::Serialize;
+use tauri::{AppHandle, Manager, Runtime, State};
+
+use crate::account::CommandError;
+use crate::unlock::state_of;
+use crate::vaults::Vaults;
+
+/// Auto-clear after a copy (plan Q16 default; a setting later).
+pub const CLIPBOARD_CLEAR_SECS: u64 = 30;
+
+/// The fields of each secret type, in the web's order (murmurvault
+/// `resources/js/vault/secretTypes.ts`), and whether the web masks them.
+fn fields_of(kind: &str) -> &'static [(&'static str, bool)] {
+    match kind {
+        "api_key" => &[("value", true), ("notes", false)],
+        "login" => &[
+            ("username", false),
+            ("password", true),
+            ("url", false),
+            ("notes", false),
+        ],
+        "recovery_codes" => &[("codes", true)],
+        "secure_note" => &[("body", true)],
+        _ => &[],
+    }
+}
+
+fn error(code: &'static str) -> CommandError {
+    CommandError {
+        code,
+        status: 0,
+        message: None,
+    }
+}
+
+/// The cached row `id` of `vault`.
+fn row(vaults: &Vaults, vault: VaultRef, id: u64) -> Result<ApiSecret, CommandError> {
+    vaults
+        .syncer
+        .cache()
+        .secrets(vault)
+        .map_err(|_| error("E_CACHE"))?
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| error("E_NOT_FOUND"))
+}
+
+/// Decrypt soft row `id` with the vault's resident key. `E_LOCKED` when the
+/// vault is locked; `E_TOP_SECRET` for a top row (values need a reveal on
+/// the web for now).
+fn open(vaults: &Vaults, vault: VaultRef, id: u64) -> Result<SoftRecord, CommandError> {
+    if !vaults.keyring.is_unlocked(vault) {
+        return Err(UnlockError::Superseded.into());
+    }
+    let state = state_of(vaults.syncer.cache(), vault).ok_or(UnlockError::BadState)?;
+    let row = row(vaults, vault, id)?;
+    if row.tier != "soft" {
+        return Err(error("E_TOP_SECRET"));
+    }
+    let record = vaults
+        .keyring
+        .open_soft(vault, &state, &row)
+        .ok_or(UnlockError::Superseded)?
+        .map_err(|_| UnlockError::Crypto)?;
+    vaults.keyring.touch(vault);
+    Ok(record)
+}
+
+/// The named field of a record, if the type has it.
+fn field<'a>(record: &'a SoftRecord, name: &str) -> Result<(Option<&'a SecretString>, bool), CommandError> {
+    let (_, secret) = fields_of(&record.kind)
+        .iter()
+        .find(|(key, _)| *key == name)
+        .ok_or_else(|| error("E_VALIDATION"))?;
+    Ok((record.fields.get(name).filter(|v| !v.expose().is_empty()), *secret))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldView {
+    pub key: &'static str,
+    /// Masked like on the web: its value arrives only on reveal.
+    pub secret: bool,
+    pub empty: bool,
+    /// Unmasked fields only.
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryView {
+    pub id: u64,
+    pub tier: Tier,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: String,
+    /// Soft entries only; a top entry's fields stay sealed.
+    pub fields: Vec<FieldView>,
+}
+
+/// An entry's detail: unmasked fields with values, secret fields as
+/// "present or empty" only.
+#[tauri::command]
+pub fn vault_entry(vaults: State<'_, Vaults>, vault: VaultRef, id: u64) -> Result<EntryView, CommandError> {
+    let item = vaults
+        .keyring
+        .with_index(vault, |idx| idx.items.iter().find(|i| i.id == id).cloned())
+        .ok_or(UnlockError::Superseded)?
+        .ok_or_else(|| error("E_NOT_FOUND"))?;
+    if item.tier == Tier::Top {
+        return Ok(EntryView {
+            id,
+            tier: Tier::Top,
+            kind: item.kind.clone(),
+            name: item.name.expose().to_string(),
+            fields: Vec::new(),
+        });
+    }
+    let record = open(&vaults, vault, id)?;
+    let fields = fields_of(&record.kind)
+        .iter()
+        .map(|&(key, secret)| {
+            let value = record.fields.get(key).filter(|v| !v.expose().is_empty());
+            FieldView {
+                key,
+                secret,
+                empty: value.is_none(),
+                value: if secret {
+                    None
+                } else {
+                    value.map(|v| v.expose().to_string())
+                },
+            }
+        })
+        .collect();
+    Ok(EntryView {
+        id,
+        tier: Tier::Soft,
+        kind: record.kind.clone(),
+        name: record.name.expose().to_string(),
+        fields,
+    })
+}
+
+/// Explicit reveal of one secret field: its value, for display only.
+#[tauri::command]
+pub fn vault_entry_reveal(
+    vaults: State<'_, Vaults>,
+    vault: VaultRef,
+    id: u64,
+    field: String,
+) -> Result<String, CommandError> {
+    let record = open(&vaults, vault, id)?;
+    let (value, _) = self::field(&record, &field)?;
+    Ok(value.map(|v| v.expose().to_string()).unwrap_or_default())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Copied {
+    /// Seconds until the clipboard is cleared (if it still holds the value).
+    pub clear_after_secs: u64,
+}
+
+/// Copy one field to the clipboard as sensitive, without the value
+/// passing through the webview. `E_NOTHING_TO_COPY` for an empty field.
+#[tauri::command]
+pub fn vault_entry_copy<R: Runtime>(
+    app: AppHandle<R>,
+    vaults: State<'_, Vaults>,
+    vault: VaultRef,
+    id: u64,
+    field: String,
+) -> Result<Copied, CommandError> {
+    let record = open(&vaults, vault, id)?;
+    let (value, _) = self::field(&record, &field)?;
+    let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
+    let text = SecretString::new(value.expose().to_string());
+    drop(record);
+    let window = app.get_webview_window("main");
+    crate::clipboard::copy_sensitive(window.as_ref(), text, CLIPBOARD_CLEAR_SECS).map_err(|_| error("E_CLIPBOARD"))?;
+    Ok(Copied {
+        clear_after_secs: CLIPBOARD_CLEAR_SECS,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_lists_match_the_web() {
+        assert_eq!(
+            fields_of("login"),
+            &[
+                ("username", false),
+                ("password", true),
+                ("url", false),
+                ("notes", false)
+            ]
+        );
+        // Every value the web masks stays masked here.
+        for kind in murmurvault_vault::index::SECRET_TYPES {
+            assert!(fields_of(kind).iter().any(|(_, secret)| *secret), "{kind}");
+        }
+        assert!(fields_of("unknown").is_empty());
+    }
+
+    #[test]
+    fn only_the_types_fields_can_be_read() {
+        let mut fields = murmurvault_core::record::Fields::new();
+        fields.insert("password".into(), SecretString::new("pw".into()));
+        fields.insert("extra".into(), SecretString::new("x".into()));
+        fields.insert("username".into(), SecretString::new(String::new()));
+        let record = SoftRecord {
+            name: SecretString::new("GitHub".into()),
+            kind: "login".into(),
+            fields,
+        };
+        let (value, secret) = field(&record, "password").unwrap();
+        assert_eq!(value.map(SecretString::expose), Some("pw"));
+        assert!(secret);
+        assert_eq!(field(&record, "extra").unwrap_err().code, "E_VALIDATION");
+        // Empty counts as absent.
+        assert!(field(&record, "username").unwrap().0.is_none());
+    }
+}

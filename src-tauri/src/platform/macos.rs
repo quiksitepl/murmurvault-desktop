@@ -1,21 +1,11 @@
 //! macOS probes: capture exclusion (best effort, `NSWindow.sharingType =
-//! .none`) and the sensitive pasteboard (nspasteboard.org Concealed +
-//! Transient markers, current host only, auto-clear).
+//! .none`). The sensitive pasteboard lives in `crate::clipboard`.
 
 use std::time::Duration;
 
-use murmurvault_core::record::SecretString;
-use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{
-    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSWindow,
-    NSWindowSharingType,
-};
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_app_kit::{NSWindow, NSWindowSharingType};
 use serde_json::{json, Value};
 use tauri::{Runtime, WebviewWindow};
-
-const CONCEALED: &str = "org.nspasteboard.ConcealedType";
-const TRANSIENT: &str = "org.nspasteboard.TransientType";
 
 pub fn set_capture_exclusion<R: Runtime>(window: &WebviewWindow<R>, enabled: bool) -> Result<Value, String> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -43,75 +33,5 @@ pub fn set_capture_exclusion<R: Runtime>(window: &WebviewWindow<R>, enabled: boo
         "sharing_type": if enabled { "none" } else { "readOnly" },
         "best_effort": true,
         "note": "macOS 15+ ScreenCaptureKit capture may ignore sharingType; verify with a screenshot"
-    }))
-}
-
-/// Clears the pasteboard only if nobody has written to it since `ours`.
-/// Best effort: NSPasteboard has no compare-and-clear, so a copy landing
-/// between the compare and the clear can still be wiped.
-fn clear_if_still_ours(pb: &NSPasteboard, ours: isize) {
-    if pb.changeCount() == ours {
-        pb.clearContents();
-    }
-}
-
-/// Writes one pasteboard item holding the text and both markers, so no
-/// reader ever sees the text without them. Returns our change count.
-///
-/// Order matters. The item is built before we touch the pasteboard, so a
-/// failure there changes nothing. Then we take ownership: the change count
-/// returned by `prepareForNewContentsWithOptions` is the one our contents
-/// carry (`writeObjects` does not bump it), so expiry and the error cleanup
-/// compare against that exact count and never against a later copy by
-/// another app.
-fn pasteboard_write(text: &str) -> Result<isize, String> {
-    let item = NSPasteboardItem::new();
-    let empty = NSData::new();
-    // SAFETY: NSPasteboardTypeString is a framework constant.
-    let string_type = unsafe { NSPasteboardTypeString };
-    let complete = item.setData_forType(&empty, &NSString::from_str(CONCEALED))
-        && item.setData_forType(&empty, &NSString::from_str(TRANSIENT))
-        && item.setString_forType(&NSString::from_str(text), string_type);
-    if !complete {
-        return Err("E_PASTEBOARD_ITEM".into());
-    }
-    let objects = NSArray::from_retained_slice(&[ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)]);
-    let pb = NSPasteboard::generalPasteboard();
-    // Take ownership; never sync to other devices via Universal Clipboard.
-    let ours = pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-    if !pb.writeObjects(&objects) {
-        clear_if_still_ours(&pb, ours);
-        return Err("E_PASTEBOARD_WRITE".into());
-    }
-    Ok(ours)
-}
-
-pub fn copy_sensitive<R: Runtime>(
-    _window: Option<&WebviewWindow<R>>,
-    text: SecretString,
-    clear_after_secs: u64,
-) -> Result<Value, String> {
-    let change_count = pasteboard_write(text.expose())?;
-    drop(text);
-    if clear_after_secs > 0 {
-        let spawned = std::thread::Builder::new()
-            .name("clipboard-clear".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_secs(clear_after_secs));
-                // Clear only if nobody wrote since our own write (plan Q16).
-                clear_if_still_ours(&NSPasteboard::generalPasteboard(), change_count);
-            });
-        if spawned.is_err() {
-            // No timer: do not leave the secret behind.
-            clear_if_still_ours(&NSPasteboard::generalPasteboard(), change_count);
-            return Err("E_SPAWN".into());
-        }
-    }
-    Ok(json!({
-        "markers": [CONCEALED, TRANSIENT],
-        "current_host_only": true,
-        "change_count": change_count,
-        "clear_after_secs": clear_after_secs,
-        "clear_is_best_effort": true,
     }))
 }
