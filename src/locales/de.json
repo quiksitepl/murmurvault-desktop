@@ -33,6 +33,7 @@
   "Signing in took too long. Start again.": "Die Anmeldung hat zu lange gedauert. Fang erneut an.",
   "Something went wrong. Try again.": "Etwas ist schiefgelaufen. Versuche es erneut.",
   "Start signing in again from the app.": "Starte die Anmeldung erneut in der App.",
+  "Still setting up screen-lock detection. Try again in a moment.": "Die Erkennung der Bildschirmsperre wird noch eingerichtet. Versuch es gleich noch einmal.",
   "Team vault": "Team-Tresor",
   "Team vaults": "Team-Tresore",
   "That key does not open this vault.": "Dieser Schlüssel öffnet diesen Tresor nicht.",

@@ -33,6 +33,7 @@
   "Signing in took too long. Start again.": "Logowanie trwało zbyt długo. Zacznij od nowa.",
   "Something went wrong. Try again.": "Coś poszło nie tak. Spróbuj ponownie.",
   "Start signing in again from the app.": "Zacznij logowanie ponownie w aplikacji.",
+  "Still setting up screen-lock detection. Try again in a moment.": "Trwa włączanie wykrywania blokady ekranu. Spróbuj ponownie za chwilę.",
   "Team vault": "Sejf zespołowy",
   "Team vaults": "Sejfy zespołowe",
   "That key does not open this vault.": "Ten klucz nie otwiera tego sejfu.",

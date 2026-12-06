@@ -30,6 +30,7 @@ const MESSAGES: Record<string, () => string> = {
   E_PASSPHRASE_INCORRECT: () => t("Incorrect passphrase or corrupted vault."),
   E_VERIFIER_MISMATCH: () => t("That key does not open this vault."),
   E_LOCKED: () => t("Vault is locked."),
+  E_LOCK_WATCH: () => t("Still setting up screen-lock detection. Try again in a moment."),
   E_CRYPTO: () => t("Could not decrypt this data with the vault key."),
   E_TEAM_PENDING: () => t("Your access to this team vault is not confirmed yet."),
   E_VAULT_STATE: () => t("This vault needs attention on the web before it can be opened here."),
