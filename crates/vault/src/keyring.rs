@@ -137,6 +137,9 @@ struct Resident {
     /// (macOS's monotonic clock stops then).
     last_mono: Instant,
     last_wall: SystemTime,
+    /// Which unlock this key came from: unique per adopt, so it changes
+    /// only when this vault's key does (never when another vault locks).
+    unlock: u64,
 }
 
 /// Keys used outside the keyring lock to decrypt a vault's rows (an
@@ -234,6 +237,8 @@ struct Inner {
     epochs: HashMap<VaultRef, u64>,
     /// Bumped by `lock_all`: a ticket from before it is stale for every vault.
     era: u64,
+    /// Last id given to a resident unlock ([`Resident::unlock`]).
+    unlocks: u64,
 }
 
 impl Inner {
@@ -562,6 +567,8 @@ impl Keyring {
             }
             // A replaced key's work (a rebuild with the old key) ends here.
             inner.revoke_work(|v| v == r);
+            inner.unlocks += 1;
+            let unlock = inner.unlocks;
             inner.vaults.insert(
                 r,
                 Resident {
@@ -572,6 +579,7 @@ impl Keyring {
                     idle: idle_for(state.auto_lock_minutes),
                     last_mono: Instant::now(),
                     last_wall: SystemTime::now(),
+                    unlock,
                 },
             );
             Ok(())
@@ -776,15 +784,48 @@ impl Keyring {
         })
     }
 
-    /// Decrypt one soft row's whole record (detail view, copy) with the
-    /// resident key. `None` when locked.
+    /// Decrypt one soft row's whole record (detail view) with the resident
+    /// key. `None` when locked.
     pub fn open_soft(
         &self,
         r: VaultRef,
         state: &VaultState,
         row: &ApiSecret,
     ) -> Option<Result<murmurvault_core::record::SoftRecord, CryptoError>> {
-        self.with_key(r, |key| Opener::new(key, r, state)?.open_soft(row))
+        self.open_soft_with(r, state, row, |record, _| record)
+    }
+
+    /// Decrypt one soft row and use the record while the vault is still
+    /// unlocked: `f` runs under the keyring lock, so no lock (idle, screen
+    /// lock, sign-out) lands between the decrypt and what `f` does with it
+    /// (a clipboard write). Keep `f` short. `None` when locked.
+    ///
+    /// `f` also gets the unlock the key belongs to ([`Self::unlocked_at`]):
+    /// whatever it hands out (a clipboard copy) can be tied to that unlock.
+    pub fn open_soft_with<T>(
+        &self,
+        r: VaultRef,
+        state: &VaultState,
+        row: &ApiSecret,
+        f: impl FnOnce(murmurvault_core::record::SoftRecord, u64) -> T,
+    ) -> Option<Result<T, CryptoError>> {
+        self.live(|inner| {
+            let res = inner.vaults.get(&r)?;
+            let unlock = res.unlock;
+            Some(
+                Opener::new(res.key.key(), r, state)
+                    .and_then(|o| o.open_soft(row))
+                    .map(|rec| f(rec, unlock)),
+            )
+        })
+    }
+
+    /// Whether the unlock `unlock` (as handed to [`Self::open_soft_with`])
+    /// is still the one resident: false once the vault locked, even if it
+    /// was unlocked again since. Locks of other vaults (a kind-wide denial,
+    /// which also supersedes every unlock in flight) leave it true.
+    pub fn unlocked_at(&self, r: VaultRef, unlock: u64) -> bool {
+        self.lock_inner().vaults.get(&r).is_some_and(|res| res.unlock == unlock)
     }
 
     /// Activity in this vault (selection, copy, auto-type) restarts its
@@ -1490,9 +1531,33 @@ pub(crate) mod tests {
         assert_eq!(k.search("ROOT", 10)[0].1.tier, crate::index::Tier::Top);
         let rec = k.open_soft(r, &state, &rows[0]).unwrap().unwrap();
         assert_eq!(rec.fields["password"].expose(), "hunter2");
+        let unlock = k
+            .open_soft_with(r, &state, &rows[0], |_, unlock| unlock)
+            .unwrap()
+            .unwrap();
+        assert!(k.unlocked_at(r, unlock));
         k.lock(r, LockReason::Manual);
+        assert!(!k.unlocked_at(r, unlock));
         assert!(k.search("", 10).is_empty());
         assert!(k.with_index(r, |_| ()).is_none());
         assert!(k.open_soft(r, &state, &rows[0]).is_none());
+        // Unlocked again: a copy from the earlier unlock is still over.
+        k.adopt(k.begin(r), &state, LockedKey::new(copy(&mk)), &rows, 8)
+            .unwrap();
+        assert!(!k.unlocked_at(r, unlock));
+        let again = k
+            .open_soft_with(r, &state, &rows[0], |_, unlock| unlock)
+            .unwrap()
+            .unwrap();
+        assert!(k.unlocked_at(r, again));
+        // A denial of another kind supersedes unlocks in flight everywhere
+        // but leaves this vault's resident unlock (and its copies) alone.
+        let other = if r.kind == VaultKind::Team {
+            VaultKind::Private
+        } else {
+            VaultKind::Team
+        };
+        k.supersede_kind_quiet(other, LockReason::Removed);
+        assert!(k.unlocked_at(r, again));
     }
 }

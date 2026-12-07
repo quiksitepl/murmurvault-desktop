@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { t } from "./i18n";
 import { vaultTouch } from "./unlock";
 import type { VaultRef } from "./vaults";
@@ -27,3 +28,17 @@ export const createToucher = (now: () => number = Date.now) => {
     void vaultTouch(vault).catch(() => {});
   };
 };
+
+/**
+ * Quit was held because a copied secret couldn't be cleared from the
+ * clipboard (another app keeps it open). The next quit goes through.
+ */
+export const onClipboardClearFailed = (cb: () => void): Promise<UnlistenFn> =>
+  listen("clipboard-clear-failed", () => cb());
+
+/**
+ * A copy stopped after it had already cleared the clipboard (what was
+ * there before is gone). Said app-wide: the view that asked may be gone.
+ */
+export const onCopyClearedClipboard = (cb: () => void): Promise<UnlistenFn> =>
+  listen("clipboard-cleared", () => cb());

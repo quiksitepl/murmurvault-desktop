@@ -4,13 +4,16 @@
 //! webview never holds keys; in this spike it only shows probe results.
 
 mod account;
+mod clipboard;
 mod commands;
+mod entries;
 mod hotkeys;
 mod lock_triggers;
 mod native;
 #[cfg(feature = "probe")]
 mod platform;
 mod probe_log;
+mod quit;
 mod selftest;
 mod shell;
 mod unlock;
@@ -120,6 +123,9 @@ pub fn run() {
         unlock::vault_items,
         unlock::vault_search,
         shell::tray_labels,
+        entries::vault_entry,
+        entries::vault_entry_reveal,
+        entries::vault_entry_copy,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -147,6 +153,9 @@ pub fn run() {
         unlock::vault_items,
         unlock::vault_search,
         shell::tray_labels,
+        entries::vault_entry,
+        entries::vault_entry_reveal,
+        entries::vault_entry_copy,
     ]);
 
     builder
@@ -278,8 +287,14 @@ pub fn run() {
         .expect("error while building MurmurVault")
         .run(|app, event| {
             match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } => quit::requested(app, &api, code),
                 // Quit locks every vault before the process goes (plan Q17).
-                tauri::RunEvent::Exit => unlock::lock_all(app, murmurvault_vault::LockReason::Quit),
+                // Exits that skip the request (restart) still lock, and get
+                // one last try at the clipboard.
+                tauri::RunEvent::Exit => {
+                    unlock::lock_all(app, murmurvault_vault::LockReason::Quit);
+                    clipboard::clear_pending_now();
+                }
                 // Dock icon clicked while the window is hidden to the tray.
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => shell::show_main(app),

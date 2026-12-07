@@ -62,15 +62,10 @@ pub use no_secure_enclave::*;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod other {
-    use murmurvault_core::record::SecretString;
     use serde_json::{json, Value};
     use tauri::{Runtime, WebviewWindow};
 
     pub fn set_capture_exclusion<R: Runtime>(_: &WebviewWindow<R>, _: bool) -> Result<Value, String> {
-        Err("E_UNSUPPORTED".into())
-    }
-
-    pub fn copy_sensitive<R: Runtime>(_: Option<&WebviewWindow<R>>, _: SecretString, _: u64) -> Result<Value, String> {
         Err("E_UNSUPPORTED".into())
     }
 

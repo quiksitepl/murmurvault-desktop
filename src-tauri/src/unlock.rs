@@ -67,6 +67,16 @@ pub fn on_session_change<R: Runtime>(app: &AppHandle<R>, status: &Status) {
 pub fn forward_events<R: Runtime>(app: &AppHandle<R>, keyring: &Keyring) {
     let handle = app.clone();
     keyring.set_on_change(move |change: KeyringChange| {
+        // A value copied from a vault doesn't outlive its unlock. The lock
+        // may be announced late (after a re-unlock and a new copy): only a
+        // copy whose unlock is over is cleared. A replacing unlock (a second
+        // one admitted before the first finished) ends the first without a
+        // lock, so it is checked too.
+        let (KeyringChange::Locked { vault, .. } | KeyringChange::Unlocked { vault }) = change;
+        let vaults = handle.try_state::<Vaults>();
+        crate::clipboard::clear_from(vault, |unlock| {
+            vaults.as_ref().is_some_and(|v| v.keyring.unlocked_at(vault, unlock))
+        });
         let _ = handle.emit(KEYRING_EVENT, change);
     });
 }
@@ -305,6 +315,8 @@ pub struct ItemView {
     pub name: String,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Opaque; names this version of the entry in detail reads.
+    pub revision: String,
 }
 
 impl From<&murmurvault_vault::index::Item> for ItemView {
@@ -317,6 +329,7 @@ impl From<&murmurvault_vault::index::Item> for ItemView {
             name: i.name.expose().to_string(),
             created_at: i.created_at.clone(),
             updated_at: i.updated_at.clone(),
+            revision: i.revision.clone(),
         }
     }
 }
@@ -347,7 +360,7 @@ pub fn vault_items(vaults: State<'_, Vaults>, vault: VaultRef) -> Result<VaultIt
 /// cache connection: never between a commit and the keyring refresh that
 /// goes with it, never across a sign-out. Keyring events (idle locks) go out
 /// after both are released. `None` when signed out.
-fn decrypted_read<T>(vaults: &Vaults, f: impl FnOnce(&Keyring) -> T) -> Option<T> {
+pub(crate) fn decrypted_read<T>(vaults: &Vaults, f: impl FnOnce(&Keyring) -> T) -> Option<T> {
     let (generation, _) = vaults.session.credential()?;
     keyring::deferring(|| {
         vaults

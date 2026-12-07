@@ -77,6 +77,7 @@ const item = {
   name: "GitHub",
   createdAt: null,
   updatedAt: null,
+  revision: "r1",
 };
 
 /** A fake backend: one vault, unlocked by the passphrase "right". */
@@ -284,6 +285,25 @@ describe("VaultShell", () => {
     await flushPromises();
     expect(w.find("[data-test=item-row]").exists()).toBe(false);
     expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
+  });
+
+  it("reopens the open entry under a replacing unlock", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    await w.findAll("[data-test=item-row]")[0]!.trigger("click");
+    await flushPromises();
+    const reads = calls("vault_entry").length;
+    expect(reads).toBeGreaterThan(0);
+    // A second unlock replaced the first with no lock between: the view
+    // read under the old one (revealed values, answers still out) goes, and
+    // the entry is read again under the new one.
+    listeners.get("keyring-changed")?.({ payload: { what: "unlocked", vault: { kind: "private", id: 1 } } });
+    await flushPromises();
+    expect(calls("vault_entry")).toHaveLength(reads + 1);
   });
 
   it("a list read answered after a lock never shows, even after a re-unlock", async () => {

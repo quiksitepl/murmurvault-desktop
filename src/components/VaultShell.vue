@@ -12,6 +12,7 @@ import Button from "../ui/Button.vue";
 import Icon from "../ui/Icon.vue";
 import TextInput from "../ui/TextInput.vue";
 import AppSidebar from "./AppSidebar.vue";
+import EntryDetail from "./EntryDetail.vue";
 
 const props = defineProps<{ status: SessionStatus; probe: boolean }>();
 const emit = defineEmits<{ probe: [] }>();
@@ -239,23 +240,14 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
 
     <!-- Detail column -->
     <section class="min-w-0 overflow-y-auto p-6" data-test="detail">
-      <template v-if="shownItem">
-        <div class="flex items-center gap-3">
-          <Icon :name="typeOf(shownItem.item.type).icon" :size="20" class="text-muted-foreground" />
-          <h2 class="min-w-0 flex-1 truncate text-lg font-semibold selectable">{{ shownItem.item.name }}</h2>
-          <span v-if="shownItem.item.tier === 'top'" class="rounded bg-info-surface px-1.5 text-xs text-info">top</span>
-        </div>
-        <dl class="mt-4 grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2 text-sm">
-          <dt class="text-muted-foreground">{{ t("Type") }}</dt>
-          <dd>{{ typeOf(shownItem.item.type).label() }}</dd>
-          <dt class="text-muted-foreground">{{ t("Vault") }}</dt>
-          <dd>{{ shell.vaultName(shownItem.vault) }}</dd>
-          <template v-if="formatDate(shownItem.item.updatedAt)">
-            <dt class="text-muted-foreground">{{ t("Updated") }}</dt>
-            <dd>{{ formatDate(shownItem.item.updatedAt) }}</dd>
-          </template>
-        </dl>
-      </template>
+      <EntryDetail
+        v-if="shownItem"
+        :key="`${shownItem.vault.kind}:${shownItem.vault.id}:${shownItem.item.id}:${shownItem.item.revision}:${shell.unlockCount(shownItem.vault)}`"
+        :vault="shownItem.vault"
+        :item="shownItem.item"
+        :vault-name="shell.vaultName(shownItem.vault)"
+        :updated="formatDate(shownItem.item.updatedAt)"
+      />
       <p v-else class="mt-24 text-center text-muted-foreground">
         {{ isOpen ? t("Select an entry to see its details.") : "" }}
       </p>

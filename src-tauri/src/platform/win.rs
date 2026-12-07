@@ -5,23 +5,19 @@
 //!   (Windows hashes the input) and the raw hmac-secret form;
 //! * Windows Hello `KeyCredentialManager` signature determinism (the
 //!   KeePassWinHello quick-unlock technique, plan Q14);
-//! * clipboard exclusion formats (history, cloud, monitors; plan Q16);
 //! * `WDA_EXCLUDEFROMCAPTURE` (plan Q18).
 //!
 //! Results carry fingerprints (SHA-256 prefixes), never raw secrets.
 
-use std::time::Duration;
-
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use murmurvault_core::record::SecretString;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::{Runtime, WebviewWindow};
 use windows::core::HSTRING;
 use windows::Security::Credentials::{KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus};
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WindowsWebServices::{
     WebAuthNAuthenticatorGetAssertion, WebAuthNFreeAssertion, WebAuthNGetApiVersionNumber, WebAuthNGetErrorName,
     WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable, WEBAUTHN_AUTHENTICATOR_ATTACHMENT_ANY,
@@ -30,15 +26,8 @@ use windows::Win32::Networking::WindowsWebServices::{
     WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY, WEBAUTHN_HASH_ALGORITHM_SHA_256, WEBAUTHN_HMAC_SECRET_SALT,
     WEBAUTHN_HMAC_SECRET_SALT_VALUES, WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 use zeroize::Zeroize;
-
-const CF_UNICODETEXT: u32 = 13;
 
 fn fingerprint(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -58,122 +47,6 @@ pub fn set_capture_exclusion<R: Runtime>(window: &WebviewWindow<R>, enabled: boo
     // SAFETY: hwnd is our live top-level window.
     unsafe { SetWindowDisplayAffinity(hwnd, affinity) }.map_err(|e| format!("E_AFFINITY {e}"))?;
     Ok(json!({ "affinity": if enabled { "WDA_EXCLUDEFROMCAPTURE" } else { "WDA_NONE" } }))
-}
-
-// --- sensitive clipboard -----------------------------------------------------
-
-fn global_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
-    // SAFETY: allocate, copy, unlock; ownership passes to the clipboard on success.
-    unsafe {
-        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).map_err(|_| "E_ALLOC")?;
-        let ptr = GlobalLock(handle) as *mut u8;
-        if ptr.is_null() {
-            let _ = GlobalFree(Some(handle));
-            return Err("E_ALLOC".into());
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-        let _ = GlobalUnlock(handle);
-        Ok(handle)
-    }
-}
-
-fn set_format(format: u32, bytes: &[u8]) -> Result<(), String> {
-    let handle = global_bytes(bytes)?;
-    // SAFETY: clipboard is open; on success the system owns the memory.
-    match unsafe { SetClipboardData(format, Some(HANDLE(handle.0))) } {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            // SAFETY: we still own it after a failed SetClipboardData.
-            let _ = unsafe { GlobalFree(Some(handle)) };
-            Err(format!("E_SET_CLIPBOARD {e}"))
-        }
-    }
-}
-
-fn register(name: &str) -> u32 {
-    // SAFETY: valid wide string.
-    unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) }
-}
-
-/// Empties the clipboard if it still holds our write (same sequence number).
-/// Opening first makes the compare and the empty atomic against other
-/// writers, who cannot write while we hold it open.
-///
-/// `owner`: our window, when the copy had one. Checked together with the
-/// sequence number, so a copy by another app is never wiped.
-fn clear_if_unchanged(sequence: u32, owner: Option<isize>) -> bool {
-    // SAFETY: plain clipboard calls; closed on every path that opened it.
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let still_ours = GetClipboardSequenceNumber() == sequence
-            && owner.is_none_or(|o| GetClipboardOwner().is_ok_and(|h| h.0 as isize == o));
-        let cleared = still_ours && EmptyClipboard().is_ok();
-        let _ = CloseClipboard();
-        cleared
-    }
-}
-
-pub fn copy_sensitive<R: Runtime>(
-    window: Option<&WebviewWindow<R>>,
-    text: SecretString,
-    clear_after_secs: u64,
-) -> Result<Value, String> {
-    let hwnd = window.map(hwnd_of).transpose()?;
-    let mut wide: Vec<u16> = text.expose().encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: plain Win32 clipboard sequence, closed on every path below.
-    unsafe { OpenClipboard(hwnd) }.map_err(|e| format!("E_OPEN_CLIPBOARD {e}"))?;
-    let outcome = (|| {
-        // SAFETY: clipboard is open.
-        unsafe { EmptyClipboard() }.map_err(|e| format!("E_EMPTY {e}"))?;
-        // Markers first: a monitor that reacts to the first format must
-        // already see the exclusions. Any data marks the content as excluded
-        // from clipboard monitors; DWORD 0 = not in Win+V history / not
-        // synced to the cloud clipboard.
-        set_format(register("ExcludeClipboardContentFromMonitorProcessing"), &[0])?;
-        set_format(register("CanIncludeInClipboardHistory"), &0u32.to_le_bytes())?;
-        set_format(register("CanUploadToCloudClipboard"), &0u32.to_le_bytes())?;
-        // SAFETY: wide is a valid u16 buffer; viewed as bytes for the copy.
-        let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-        set_format(CF_UNICODETEXT, bytes)
-    })();
-    if outcome.is_err() {
-        // Never leave text without its markers (or markers half-written).
-        // SAFETY: clipboard is still open.
-        let _ = unsafe { EmptyClipboard() };
-    }
-    // SAFETY: we opened it.
-    let _ = unsafe { CloseClipboard() };
-    wide.zeroize();
-    drop(text);
-    outcome?;
-    // Read after the close, not inside the session: CloseClipboard adds the
-    // synthesized formats (CF_TEXT, CF_OEMTEXT, CF_LOCALE) and each one bumps
-    // the number (+3 on Win11 26300), so a number read while open never
-    // matches later and the clear never ran. The owner check in
-    // clear_if_unchanged covers a copy by another app between close and read.
-    // SAFETY: plain query.
-    let sequence = unsafe { GetClipboardSequenceNumber() };
-    let owner = hwnd.map(|h| h.0 as isize);
-    if clear_after_secs > 0 {
-        let spawned = std::thread::Builder::new()
-            .name("clipboard-clear".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_secs(clear_after_secs));
-                // Only clear if nobody copied anything since (plan Q16).
-                clear_if_unchanged(sequence, owner);
-            });
-        if spawned.is_err() {
-            clear_if_unchanged(sequence, owner);
-            return Err("E_SPAWN".into());
-        }
-    }
-    Ok(json!({
-        "formats": ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory=0", "CanUploadToCloudClipboard=0", "CF_UNICODETEXT"],
-        "sequence": sequence,
-        "clear_after_secs": clear_after_secs,
-    }))
 }
 
 // --- webauthn.dll PRF ---------------------------------------------------------

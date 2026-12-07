@@ -1,0 +1,193 @@
+<script setup lang="ts">
+import { onBeforeUnmount, ref } from "vue";
+import { type Entry, vaultEntry, vaultEntryCopy, vaultEntryReveal } from "../lib/entries";
+import { errorMessage } from "../lib/errors";
+import { isCommandError } from "../lib/session";
+import { t } from "../lib/i18n";
+import { typeOf } from "../lib/secretTypes";
+import type { Item } from "../lib/unlock";
+import type { VaultRef } from "../lib/vaults";
+import Button from "../ui/Button.vue";
+import Icon from "../ui/Icon.vue";
+
+const props = defineProps<{ vault: VaultRef; item: Item; vaultName: string; updated: string | null }>();
+
+const entry = ref<Entry | null>(null);
+/** Revealed secret values, by field. Dropped with the entry (and on lock: this component goes). */
+const revealed = ref<Record<string, string>>({});
+const notice = ref<string | null>(null);
+const error = ref<string | null>(null);
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * This view shows one entry at one revision (the parent re-creates it when
+ * either changes): answers arriving after it went are dropped.
+ */
+let alive = true;
+const changed = (e: unknown) => typeof e === "object" && e !== null && (e as { code?: string }).code === "E_CHANGED";
+
+/** The web's field labels (secretTypes.ts). */
+const label = (key: string) => {
+  switch (key) {
+    case "value":
+      return t("Key");
+    case "username":
+      return t("Username");
+    case "password":
+      return t("Password");
+    case "url":
+      return t("URL");
+    case "notes":
+      return t("Notes");
+    case "codes":
+      return t("Codes (one per line)");
+    case "body":
+      return t("Note");
+    default:
+      return key;
+  }
+};
+
+const multiline = (key: string) => ["value", "notes", "codes", "body"].includes(key);
+
+const load = async () => {
+  try {
+    const answer = await vaultEntry(props.vault, props.item.id, props.item.revision);
+    if (alive) entry.value = answer;
+  } catch (e) {
+    // A newer revision is on its way: the list refresh replaces this view.
+    if (alive && !changed(e)) error.value = errorMessage(e);
+  }
+};
+void load();
+
+/** One reveal per field in flight; Hide cancels it (a late answer can't undo Hide). */
+const revealing = new Map<string, number>();
+let asks = 0;
+
+const toggle = async (key: string) => {
+  error.value = null;
+  if (key in revealed.value || revealing.has(key)) {
+    revealing.delete(key);
+    const { [key]: _, ...rest } = revealed.value;
+    revealed.value = rest;
+    return;
+  }
+  // Only from a soft entry's view, under the unlock it was read with.
+  const unlock = entry.value?.unlock;
+  if (unlock == null) return;
+  const mine = ++asks;
+  revealing.set(key, mine);
+  try {
+    const value = await vaultEntryReveal(props.vault, props.item.id, props.item.revision, unlock, key);
+    if (alive && revealing.get(key) === mine) revealed.value = { ...revealed.value, [key]: value };
+  } catch (e) {
+    if (alive && revealing.get(key) === mine && !changed(e)) error.value = errorMessage(e);
+  } finally {
+    if (revealing.get(key) === mine) revealing.delete(key);
+  }
+};
+
+/** Copies overlap: only the latest one's outcome is shown (it is what the clipboard holds). */
+let copies = 0;
+
+const copy = async (key: string) => {
+  const unlock = entry.value?.unlock;
+  if (unlock == null) return;
+  error.value = null;
+  // The last confirmation is about the previous value: never let it stand for this copy.
+  notice.value = null;
+  clearTimeout(noticeTimer);
+  const mine = ++copies;
+  try {
+    const { clearAfterSecs } = await vaultEntryCopy(
+      props.vault,
+      props.item.id,
+      props.item.revision,
+      unlock,
+      key,
+      () => alive,
+    );
+    if (!alive || mine !== copies) return;
+    notice.value =
+      clearAfterSecs > 0
+        ? t("Copied. MurmurVault will try to clear it from the clipboard in :count s unless you copy something else.", {
+            count: clearAfterSecs,
+          })
+        : t("Copied.");
+    noticeTimer = setTimeout(() => (notice.value = null), 4000);
+  } catch (e) {
+    if (!alive || mine !== copies) return;
+    notice.value = null;
+    // Said app-wide (the clipboard-cleared event), even once this view is gone.
+    if (isCommandError(e) && e.code === "E_CLIPBOARD_CLEARED") return;
+    error.value = changed(e) ? t("This entry changed. Try again.") : errorMessage(e);
+  }
+};
+
+onBeforeUnmount(() => {
+  alive = false;
+  clearTimeout(noticeTimer);
+  revealed.value = {};
+});
+</script>
+
+<template>
+  <div>
+    <div class="flex items-center gap-3">
+      <Icon :name="typeOf(item.type).icon" :size="20" class="text-muted-foreground" />
+      <h2 class="min-w-0 flex-1 truncate text-lg font-semibold selectable">{{ item.name }}</h2>
+      <span v-if="item.tier === 'top'" class="rounded bg-info-surface px-1.5 text-xs text-info">top</span>
+    </div>
+
+    <!-- Values aren't selectable and native copy is refused here: a copy
+         goes through Rust (sensitive markers, auto-clear), never the
+         webview's plain clipboard write. -->
+    <dl class="mt-6 space-y-4" data-test="fields" @copy.prevent @cut.prevent>
+      <div v-for="f in entry?.fields ?? []" :key="f.key" :data-test="`field-${f.key}`">
+        <dt class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ label(f.key) }}</dt>
+        <dd class="mt-1 flex items-start gap-2">
+          <span v-if="f.empty" class="flex-1 text-muted-foreground">—</span>
+          <span
+            v-else-if="f.secret && !(f.key in revealed)"
+            class="flex-1 font-mono tracking-widest text-muted-foreground"
+            data-test="masked"
+            >••••••••••</span
+          >
+          <span
+            v-else
+            class="min-w-0 flex-1 break-words"
+            :class="[f.secret ? 'font-mono' : '', multiline(f.key) ? 'whitespace-pre-wrap' : '']"
+            data-test="value"
+            >{{ f.secret ? revealed[f.key] : f.value }}</span
+          >
+          <template v-if="!f.empty">
+            <Button v-if="f.secret" variant="ghost" size="sm" :data-test="`reveal-${f.key}`" @click="toggle(f.key)">
+              {{ f.key in revealed ? t("Hide") : t("Show") }}
+            </Button>
+            <Button variant="outline" size="sm" :data-test="`copy-${f.key}`" @click="copy(f.key)">
+              {{ t("Copy") }}
+            </Button>
+          </template>
+        </dd>
+      </div>
+    </dl>
+
+    <p v-if="item.tier === 'top'" class="mt-6 text-muted-foreground" data-test="top-note">
+      {{ t("Top secrets are revealed on the web for now.") }}
+    </p>
+
+    <dl class="mt-8 grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2 border-t border-border pt-4 text-xs">
+      <dt class="text-muted-foreground">{{ t("Type") }}</dt>
+      <dd>{{ typeOf(item.type).label() }}</dd>
+      <dt class="text-muted-foreground">{{ t("Vault") }}</dt>
+      <dd>{{ vaultName }}</dd>
+      <template v-if="updated">
+        <dt class="text-muted-foreground">{{ t("Updated") }}</dt>
+        <dd>{{ updated }}</dd>
+      </template>
+    </dl>
+
+    <p v-if="notice" class="mt-4 text-success" role="status" data-test="notice">{{ notice }}</p>
+    <p v-if="error" class="mt-4 text-destructive" role="alert" data-test="entry-error">{{ error }}</p>
+  </div>
+</template>
