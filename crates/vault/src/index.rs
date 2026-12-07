@@ -210,14 +210,23 @@ pub fn row_revision(row: &ApiSecret) -> String {
 
 /// Decrypt `rows` (newest first, as the cache returns them).
 pub fn build(opener: &Opener<'_>, rows: &[ApiSecret]) -> VaultIndex {
+    build_while(opener, rows, || true).unwrap_or_default()
+}
+
+/// [`build`], asking `keep_going` before each row: `None` once it says no
+/// (the key it was built with was revoked meanwhile).
+pub fn build_while(opener: &Opener<'_>, rows: &[ApiSecret], keep_going: impl Fn() -> bool) -> Option<VaultIndex> {
     let mut index = VaultIndex::default();
     for row in rows {
+        if !keep_going() {
+            return None;
+        }
         match opener.item(row) {
             Ok(item) => index.items.push(item),
             Err(_) => index.skipped += 1,
         }
     }
-    index
+    Some(index)
 }
 
 /// The host of a login URL (`https://Example.com:8443/x` → `example.com`),
@@ -326,6 +335,15 @@ mod tests {
         );
         assert_eq!(h("https://[::1]:3000/").as_deref(), Some("::1"));
         assert_eq!(h("  ").as_deref(), None);
+    }
+
+    #[test]
+    fn a_build_stops_once_told_to() {
+        let key = Key32::generate(&mut rand_core::OsRng);
+        let opener = Opener::Private(&key);
+        let rows = vec![crate::cache::tests::soft(1, "2026-01-01")];
+        assert!(build_while(&opener, &rows, || false).is_none());
+        assert_eq!(build_while(&opener, &rows, || true).unwrap().skipped, 1);
     }
 
     /// The web's team golden vectors (vendored in crates/core): both access
