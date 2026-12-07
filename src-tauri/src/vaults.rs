@@ -123,8 +123,13 @@ fn remove_cache_files(path: &Path) -> Result<(), ()> {
         p.push(suffix);
         PathBuf::from(p)
     };
-    // Every file is tried (arrays map eagerly), then judged.
-    let data = ["", "-wal", "-shm"].map(|s| gone(with(s)));
+    // The database first, and nothing else while it stays: its `-wal` may
+    // hold a committed revocation the database file alone doesn't have.
+    if !gone(with("")) {
+        return Err(());
+    }
+    // Every sidecar is tried (arrays map eagerly), then judged.
+    let data = ["-wal", "-shm"].map(|s| gone(with(s)));
     if !data.iter().all(|&ok| ok) || !durable_dir(path) {
         return Err(());
     }
@@ -167,7 +172,11 @@ fn open_cache(dir: &Path, path: &Path) -> CacheStore {
     if let Ok(cache) = Cache::open(path) {
         return persistent(cache);
     }
-    let _ = remove_cache_files(path);
+    // Cleanup that didn't finish leaves files a later start could read
+    // without what protects them: run in memory instead.
+    if remove_cache_files(path).is_err() {
+        return in_memory();
+    }
     match Cache::open(path) {
         Ok(cache) => persistent(cache),
         Err(_) => in_memory(),

@@ -265,6 +265,27 @@ pub struct Snapshot {
 /// ones). Then the cached rows are dropped; the next full sync brings back
 /// what the member may still hold. A whole-vault member's counts only move
 /// with entries created or deleted, which never revoke other rows.
+/// Whether what an unlock uses (the passphrase wrap, its KDF, the passkey
+/// wraps, the verifier) changed between two vault resources. The cached
+/// ones may open with a superseded passphrase or passkey. Unreadable
+/// counts as changed.
+fn unlock_terms_changed(old: &str, new: &str) -> bool {
+    let terms = |r: &str| {
+        let v = serde_json::from_str::<serde_json::Value>(r).ok()?;
+        let state = v.get("state")?;
+        Some(serde_json::json!([
+            state.get("mkWrappedByPassphrase"),
+            state.get("kdf"),
+            state.get("wrappers"),
+            state.get("verifier"),
+        ]))
+    };
+    match (terms(old), terms(new)) {
+        (Some(old), Some(new)) => old != new,
+        _ => true,
+    }
+}
+
 fn team_narrowed(old: &str, new: &str) -> bool {
     let parse = |r: &str| serde_json::from_str::<serde_json::Value>(r).ok();
     let (old, new) = (parse(old), parse(new));
@@ -725,7 +746,7 @@ impl Cache {
         for (id, old) in existing {
             let taken = match answer.get(&id) {
                 None => true,
-                Some(new) => kind == VaultKind::Team && team_narrowed(&old, new),
+                Some(new) => unlock_terms_changed(&old, new) || (kind == VaultKind::Team && team_narrowed(&old, new)),
             };
             if taken {
                 let r = VaultRef { kind, id };
@@ -1789,6 +1810,31 @@ pub(crate) mod tests {
             crate::UnlockError::Superseded,
             "an unlock in flight is superseded"
         );
+    }
+
+    #[test]
+    fn a_changed_passphrase_the_cache_cannot_write_hides_the_vault() {
+        let c = Cache::open_in_memory().unwrap();
+        c.bind_owner("o").unwrap();
+        let none = HashSet::new();
+        let v = vault(1, 0);
+        c.write_lists("o", Some(std::slice::from_ref(&v)), TeamList::Keep, &none)
+            .unwrap();
+        let r = VaultRef::private(1);
+        // A rename alone changes nothing an unlock uses.
+        let mut renamed = v.clone();
+        renamed.display_name = "Other".into();
+        c.deny_lists(Some(std::slice::from_ref(&renamed)), TeamList::Keep);
+        assert!(c.snapshot(r).unwrap().is_some());
+        // A new passphrase (wrap and verifier) the cache couldn't store: the
+        // old wrap must not open the vault meanwhile.
+        let mut rekeyed = v.clone();
+        rekeyed.state.verifier = "rekeyed".into();
+        c.deny_lists(Some(std::slice::from_ref(&rekeyed)), TeamList::Keep);
+        assert!(c.snapshot(r).unwrap().is_none());
+        c.write_lists("o", Some(std::slice::from_ref(&rekeyed)), TeamList::Keep, &none)
+            .unwrap();
+        assert_eq!(c.snapshot(r).unwrap().unwrap().state.verifier, "rekeyed");
     }
 
     #[test]

@@ -22,8 +22,7 @@
 //! cache changes can't leave an older list in place.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use murmurvault_client::types::{ApiSecret, TeamCan, TeamMember, VaultKind, VaultRef, VaultState};
@@ -137,14 +136,31 @@ struct Resident {
     /// (macOS's monotonic clock stops then).
     last_mono: Instant,
     last_wall: SystemTime,
-    /// Set once this key leaves the keyring (any lock): work done with a
-    /// copy of it outside the keyring lock stops.
-    revoked: Arc<AtomicBool>,
+    /// The keys a rebuild outside the keyring lock decrypts with. Emptied
+    /// (the keys zeroed) the moment this key leaves the keyring.
+    rebuild: RebuildSlot,
+}
+
+/// What a rebuild decrypts with, outside the keyring lock: a copy of the
+/// vault key, or a team's derived keys. It lives in the resident's slot,
+/// not with the rebuild, so a lock drops it at once; the rebuild borrows
+/// it for one row at a time.
+enum RebuildKeys {
+    Private(LockedKey),
+    Team(Opener<'static>),
+}
+
+type RebuildSlot = Arc<Mutex<Option<RebuildKeys>>>;
+
+fn slot(s: &RebuildSlot) -> std::sync::MutexGuard<'_, Option<RebuildKeys>> {
+    s.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for Resident {
     fn drop(&mut self) {
-        self.revoked.store(true, Ordering::Release);
+        // Under the keyring lock (every lock path): waits for at most one
+        // row's decrypt in a rebuild.
+        *slot(&self.rebuild) = None;
     }
 }
 
@@ -392,7 +408,7 @@ impl Keyring {
                     idle: idle_for(state.auto_lock_minutes),
                     last_mono: Instant::now(),
                     last_wall: SystemTime::now(),
-                    revoked: Arc::new(AtomicBool::new(false)),
+                    rebuild: Arc::new(Mutex::new(None)),
                 },
             );
             Ok(())
@@ -451,14 +467,14 @@ impl Keyring {
     /// keyring does.
     ///
     /// The list is rebuilt without the keyring lock (decrypting every row
-    /// takes a while), from a copy of the key: a lock meanwhile (sleep,
-    /// screen lock) gets the keyring at once, and the rebuild stops at its
-    /// next row and drops that copy. The result goes in only if the same
-    /// key is still resident.
+    /// takes a while), with keys kept in the resident's slot: a lock
+    /// meanwhile (sleep, screen lock) gets the keyring after at most one
+    /// row and zeroes them there, and the rebuild stops. The result goes in
+    /// only if the same key is still resident.
     pub fn refresh_quiet(&self, r: VaultRef, snap: Option<&Snapshot>) -> Changes {
         enum Step {
             Done(Option<LockReason>),
-            Rebuild(LockedKey, Arc<AtomicBool>),
+            Rebuild(RebuildSlot),
         }
         let (step, mut changes) = self.live_quiet(|inner| {
             let Some(res) = inner.vaults.get(&r) else {
@@ -475,39 +491,42 @@ impl Keyring {
                 inner.evict(r);
                 return Step::Done(Some(LockReason::KeyChanged));
             }
-            Step::Rebuild(LockedKey::copy_of(res.key.key()), res.revoked.clone())
+            let keys = match &snap.state.team {
+                None => RebuildKeys::Private(LockedKey::copy_of(res.key.key())),
+                Some(t) => match Opener::team_owned(res.key.key(), r, t) {
+                    Ok(opener) => RebuildKeys::Team(opener),
+                    // Fresh membership keys that don't open lock it too.
+                    Err(_) => {
+                        inner.evict(r);
+                        return Step::Done(Some(LockReason::KeyChanged));
+                    }
+                },
+            };
+            *slot(&res.rebuild) = Some(keys);
+            Step::Rebuild(res.rebuild.clone())
         });
         let locked = match (step, snap) {
             (Step::Done(reason), _) => reason,
-            (Step::Rebuild(key, revoked), Some(snap)) => {
-                let built = build_index_while(key.key(), r, &snap.state, &snap.rows, || {
-                    !revoked.load(Ordering::Acquire)
-                });
-                drop(key);
+            (Step::Rebuild(rebuild), Some(snap)) => {
+                let built = rebuild_index(&rebuild, &snap.rows);
                 let mut inner = self.lock_inner();
-                match inner.vaults.get_mut(&r) {
-                    // Locked meanwhile (and maybe unlocked again): not ours.
-                    Some(res) if !Arc::ptr_eq(&res.revoked, &revoked) => None,
-                    None => None,
-                    Some(res) => match built {
-                        Ok(Some(index)) => {
-                            if snap.revision > res.revision {
-                                res.idle = idle_for(snap.state.auto_lock_minutes);
-                                res.index = Some(index);
-                                res.revision = snap.revision;
-                            }
-                            None
-                        }
-                        Ok(None) => None,
-                        // Fresh membership keys that don't open lock it too.
-                        Err(_) => {
-                            inner.evict(r);
-                            Some(LockReason::KeyChanged)
-                        }
-                    },
+                // Done with the keys whatever happens next.
+                *slot(&rebuild) = None;
+                match (inner.vaults.get_mut(&r), built) {
+                    // Still the same key (not locked, maybe unlocked again).
+                    (Some(res), Some(index)) if Arc::ptr_eq(&res.rebuild, &rebuild) && snap.revision > res.revision => {
+                        res.idle = idle_for(snap.state.auto_lock_minutes);
+                        res.index = Some(index);
+                        res.revision = snap.revision;
+                    }
+                    _ => {}
                 }
+                None
             }
-            (Step::Rebuild(..), None) => None,
+            (Step::Rebuild(rebuild), None) => {
+                *slot(&rebuild) = None;
+                None
+            }
         };
         if let Some(reason) = locked {
             changes.push(KeyringChange::Locked { vault: r, reason });
@@ -666,15 +685,20 @@ fn build_index(key: &Key32, r: VaultRef, state: &VaultState, rows: &[ApiSecret])
     Opener::new(key, r, state).map(|opener| index::build(&opener, rows))
 }
 
-/// [`build_index`] that stops (`Ok(None)`) once `keep_going` says no.
-fn build_index_while(
-    key: &Key32,
-    r: VaultRef,
-    state: &VaultState,
-    rows: &[ApiSecret],
-    keep_going: impl Fn() -> bool,
-) -> Result<Option<VaultIndex>, CryptoError> {
-    Opener::new(key, r, state).map(|opener| index::build_while(&opener, rows, keep_going))
+/// [`build_index`] with the keys in `rebuild`, borrowed for one row at a
+/// time: `None` once a lock emptied the slot.
+fn rebuild_index(rebuild: &RebuildSlot, rows: &[ApiSecret]) -> Option<VaultIndex> {
+    let mut index = VaultIndex::default();
+    for row in rows {
+        let keys = slot(rebuild);
+        let item = match keys.as_ref()? {
+            RebuildKeys::Private(key) => Opener::Private(key.key()).item(row),
+            RebuildKeys::Team(opener) => opener.item(row),
+        };
+        drop(keys);
+        index.add(item);
+    }
+    Some(index)
 }
 
 /// Whether `key` opens the vault's verifier. Opening copies the key into
@@ -1084,6 +1108,26 @@ pub(crate) mod tests {
             UnlockError::Crypto
         );
         assert!(!k.is_unlocked(r));
+    }
+
+    #[test]
+    fn a_lock_zeroes_the_keys_of_a_rebuild_in_progress() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
+        // As a refresh leaves it while it rebuilds outside the keyring lock.
+        let rebuild = {
+            let inner = k.lock_inner();
+            let res = &inner.vaults[&r];
+            *slot(&res.rebuild) = Some(RebuildKeys::Private(LockedKey::copy_of(res.key.key())));
+            res.rebuild.clone()
+        };
+        let rows = [crate::cache::tests::soft(1, "2026-01-01")];
+        assert_eq!(rebuild_index(&rebuild, &rows).unwrap().skipped, 1);
+        k.lock(r, LockReason::Sleep);
+        assert!(slot(&rebuild).is_none(), "the lock dropped the rebuild's keys");
+        assert!(rebuild_index(&rebuild, &rows).is_none(), "and the rebuild stops");
     }
 
     #[test]
