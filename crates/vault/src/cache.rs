@@ -1887,9 +1887,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(c.snapshot(r).unwrap().is_none(), "an older list keeps the denial");
-        // A whole-kind denial too: the older list settles the kind, not
-        // this vault.
-        c.deny_team();
+        // A whole-kind denial too (the cache unreadable when it came, so no
+        // vault named): the older list settles the kind, not this vault.
+        {
+            let mut d = c.denied();
+            d.tainted.clear();
+            d.deny_kind(VaultKind::Team);
+        }
+        assert!(c.snapshot(r).unwrap().is_none(), "denied with its kind");
         c.write_lists(
             "o",
             None,

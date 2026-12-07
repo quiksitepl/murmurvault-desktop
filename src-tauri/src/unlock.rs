@@ -212,9 +212,15 @@ pub async fn vault_unlock_passphrase(
     let passphrase = Arc::new(passphrase);
     // A change mid-derive costs one more derive; give up after a few.
     for _ in 0..3 {
-        let (state, pw) = (snap.state.clone(), passphrase.clone());
+        let (state, pw, k) = (snap.state.clone(), passphrase.clone(), keyring.clone());
         let derived = tauri::async_runtime::spawn_blocking(move || {
-            keyring::derive_with_passphrase(&state, pw.expose().as_bytes())
+            let derived = keyring::derive_with_passphrase(&state, pw.expose().as_bytes());
+            // Locked while deriving: the key page goes here, on the worker,
+            // not whenever the waiting task next runs.
+            if !k.is_current(ticket) {
+                return Err(UnlockError::Superseded);
+            }
+            derived
         })
         .await
         .map_err(|_| UnlockError::Crypto)?;
