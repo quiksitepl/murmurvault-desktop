@@ -13,6 +13,8 @@ export type VaultSummary = VaultRef & {
   secretsTotal: number;
   topEnabled: boolean;
   autoLockMinutes: number;
+  /** Passkeys linked to the vault (a count; which ones stays in Rust). */
+  passkeys: number;
   /** Unix seconds of the last delta sync on this device. */
   syncedAt: number | null;
   team: {

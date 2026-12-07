@@ -7,7 +7,8 @@
 //!   KeePassWinHello quick-unlock technique, plan Q14);
 //! * `WDA_EXCLUDEFROMCAPTURE` (plan Q18).
 //!
-//! Results carry fingerprints (SHA-256 prefixes), never raw secrets.
+//! Results carry fingerprints (SHA-256 prefixes), never raw secrets. The
+//! assertion goes through the production path (`crate::native_auth`).
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -19,15 +20,9 @@ use windows::Security::Credentials::{KeyCredentialCreationOption, KeyCredentialM
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WindowsWebServices::{
-    WebAuthNAuthenticatorGetAssertion, WebAuthNFreeAssertion, WebAuthNGetApiVersionNumber, WebAuthNGetErrorName,
-    WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable, WEBAUTHN_AUTHENTICATOR_ATTACHMENT_ANY,
-    WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS, WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG, WEBAUTHN_CLIENT_DATA,
-    WEBAUTHN_CLIENT_DATA_CURRENT_VERSION, WEBAUTHN_CREDENTIAL, WEBAUTHN_CREDENTIALS,
-    WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY, WEBAUTHN_HASH_ALGORITHM_SHA_256, WEBAUTHN_HMAC_SECRET_SALT,
-    WEBAUTHN_HMAC_SECRET_SALT_VALUES, WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
+    WebAuthNGetApiVersionNumber, WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
-use zeroize::Zeroize;
 
 fn fingerprint(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -72,150 +67,41 @@ fn os_build() -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// The WebAuthn PRF extension hashes each input before it reaches the
-/// authenticator: SHA-256("WebAuthn PRF" ∥ 0x00 ∥ input).
-fn prf_input_to_hmac_salt(input: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"WebAuthn PRF");
-    h.update([0u8]);
-    h.update(input);
-    h.finalize().into()
-}
+use crate::native_auth::windows::{get_assertion, SaltMode};
 
-#[derive(Clone, Copy)]
-enum SaltMode {
-    /// Give Windows the PRF input; it applies the PRF hashing itself.
-    Prf,
-    /// Hash ourselves and pass the raw hmac-secret salt with
-    /// WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG.
-    RawHmacSecret,
-}
-
+/// One assertion through the production path (hardened reading), with the
+/// salt passed as `mode` says.
 fn assert_once(hwnd: HWND, rp_id: &str, salt: &[u8], cred_ids: &[Vec<u8>], mode: SaltMode) -> Value {
-    let mut challenge = [0u8; 32];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut challenge);
-    let client_data = format!(
-        r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://{}","crossOrigin":false}}"#,
-        URL_SAFE_NO_PAD.encode(challenge),
-        rp_id
-    );
-    let mut client_data_bytes = client_data.into_bytes();
-    let client = WEBAUTHN_CLIENT_DATA {
-        dwVersion: WEBAUTHN_CLIENT_DATA_CURRENT_VERSION,
-        cbClientDataJSON: client_data_bytes.len() as u32,
-        pbClientDataJSON: client_data_bytes.as_mut_ptr(),
-        pwszHashAlgId: WEBAUTHN_HASH_ALGORITHM_SHA_256,
+    let attempts = |refused: &[crate::native_auth::windows::Refused]| {
+        refused
+            .iter()
+            .map(|r| json!({ "options_version": r.options_version, "hresult": format!("{:#010x}", r.hresult.0), "name": r.name }))
+            .collect::<Vec<_>>()
     };
-
-    let mut ids: Vec<Vec<u8>> = cred_ids.to_vec();
-    let mut creds: Vec<WEBAUTHN_CREDENTIAL> = ids
-        .iter_mut()
-        .map(|id| WEBAUTHN_CREDENTIAL {
-            dwVersion: 1,
-            cbId: id.len() as u32,
-            pbId: id.as_mut_ptr(),
-            pwszCredentialType: WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,
-        })
-        .collect();
-
-    let mut first: Vec<u8> = match mode {
-        SaltMode::Prf => salt.to_vec(),
-        SaltMode::RawHmacSecret => prf_input_to_hmac_salt(salt).to_vec(),
-    };
-    let mut global = WEBAUTHN_HMAC_SECRET_SALT {
-        cbFirst: first.len() as u32,
-        pbFirst: first.as_mut_ptr(),
-        cbSecond: 0,
-        pbSecond: std::ptr::null_mut(),
-    };
-    let mut salts = WEBAUTHN_HMAC_SECRET_SALT_VALUES {
-        pGlobalHmacSalt: &mut global,
-        cCredWithHmacSecretSaltList: 0,
-        pCredWithHmacSecretSaltList: std::ptr::null_mut(),
-    };
-
-    let mut attempts = Vec::new();
-    // Newer struct versions first; older webauthn.dll rejects unknown versions.
-    for version in [7u32, 6] {
-        let options = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
-            dwVersion: version,
-            dwTimeoutMilliseconds: 60_000,
-            CredentialList: WEBAUTHN_CREDENTIALS {
-                cCredentials: creds.len() as u32,
-                pCredentials: if creds.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    creds.as_mut_ptr()
-                },
-            },
-            dwAuthenticatorAttachment: WEBAUTHN_AUTHENTICATOR_ATTACHMENT_ANY,
-            dwUserVerificationRequirement: WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
-            dwFlags: match mode {
-                SaltMode::Prf => 0,
-                SaltMode::RawHmacSecret => WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG,
-            },
-            pHmacSecretSaltValues: &mut salts,
-            ..Default::default()
-        };
-        // SAFETY: every pointer above outlives the call; the result is freed below.
-        let result = unsafe { WebAuthNAuthenticatorGetAssertion(hwnd, &HSTRING::from(rp_id), &client, Some(&options)) };
-        match result {
-            Ok(assertion) if !assertion.is_null() => {
-                // SAFETY: non-null assertion from webauthn.dll, freed right after reading.
-                let out = unsafe {
-                    let a = &*assertion;
-                    let cred_id = std::slice::from_raw_parts(a.Credential.pbId, a.Credential.cbId as usize);
-                    let prf = if a.dwVersion >= 3 && !a.pHmacSecret.is_null() && (*a.pHmacSecret).cbFirst > 0 {
-                        let s = &*a.pHmacSecret;
-                        Some(std::slice::from_raw_parts(s.pbFirst, s.cbFirst as usize).to_vec())
-                    } else {
-                        None
-                    };
-                    let v = json!({
-                        "options_version": version,
-                        "assertion_version": a.dwVersion,
-                        "credential_id": URL_SAFE_NO_PAD.encode(cred_id),
-                        "used_transport": if a.dwVersion >= 4 { Some(a.dwUsedTransport) } else { None },
-                        "prf_returned": prf.is_some(),
-                        "prf_len": prf.as_ref().map(Vec::len),
-                        // SHA-256 prefix of the 32-byte PRF output: compare with the browser snippet.
-                        "prf_fingerprint": prf.as_ref().map(|p| fingerprint(p)),
-                        // What the vault would use: libsodium crypto_kdf subkey 1 of the PRF output.
-                        "mk_kek_fingerprint": prf.as_ref().and_then(|p| {
-                            murmurvault_core::kdf::derive_kek_from_prf(p, murmurvault_core::kdf::PrfPurpose::MasterKey)
-                                .ok()
-                                .map(|k| fingerprint(k.expose()))
-                        }),
-                    });
-                    WebAuthNFreeAssertion(assertion);
-                    if let Some(mut p) = prf {
-                        p.zeroize();
-                    }
-                    v
-                };
-                return json!({ "ok": true, "result": out, "rejected_versions": attempts });
+    match get_assertion(hwnd, rp_id, salt, cred_ids, mode) {
+        Ok((assertion, version)) => match assertion.read() {
+            Ok(read) => {
+                let prf = read.prf.as_ref();
+                json!({ "ok": true, "result": {
+                    "options_version": version,
+                    "assertion_version": read.version,
+                    "credential_id": URL_SAFE_NO_PAD.encode(&read.credential_id),
+                    "prf_returned": prf.is_some(),
+                    "prf_len": prf.map(|p| p.len()),
+                    // SHA-256 prefix of the 32-byte PRF output: compare with the browser snippet.
+                    "prf_fingerprint": prf.map(|p| fingerprint(p)),
+                    // What the vault would use: libsodium crypto_kdf subkey 1 of the PRF output.
+                    "mk_kek_fingerprint": prf.and_then(|p| {
+                        murmurvault_core::kdf::derive_kek_from_prf(p, murmurvault_core::kdf::PrfPurpose::MasterKey)
+                            .ok()
+                            .map(|k| fingerprint(k.expose()))
+                    }),
+                }})
             }
-            Ok(_) => return json!({ "ok": false, "error": "E_NULL_ASSERTION" }),
-            Err(e) => {
-                // SAFETY: returns a static string for any HRESULT.
-                let name = unsafe { WebAuthNGetErrorName(e.code()) };
-                let name = if name.is_null() {
-                    String::new()
-                } else {
-                    unsafe { name.to_string() }.unwrap_or_default()
-                };
-                attempts.push(
-                    json!({ "options_version": version, "hresult": format!("{:#010x}", e.code().0), "name": name }),
-                );
-                // Only retry the older struct when the DLL rejected the arguments.
-                if name != "InvalidParameter" && e.code().0 != 0x8007_0057_u32 as i32 {
-                    break;
-                }
-            }
-        }
+            Err(e) => json!({ "ok": false, "error": format!("{e:?}") }),
+        },
+        Err(refused) => json!({ "ok": false, "error": "E_ASSERTION", "attempts": attempts(&refused) }),
     }
-    first.zeroize();
-    json!({ "ok": false, "error": "E_ASSERTION", "attempts": attempts })
 }
 
 pub fn webauthn_prf_probe<R: Runtime>(

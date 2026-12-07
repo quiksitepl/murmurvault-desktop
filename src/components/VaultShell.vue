@@ -18,8 +18,24 @@ const props = defineProps<{ status: SessionStatus; probe: boolean }>();
 const emit = defineEmits<{ probe: [] }>();
 
 const shell = useVaultShell();
-const { lists, unlocked, selected, current, items, itemsOf, skipped, query, hits, shownItem, unlocking, syncing } =
-  shell;
+const {
+  lists,
+  unlocked,
+  selected,
+  current,
+  items,
+  itemsOf,
+  skipped,
+  query,
+  hits,
+  shownItem,
+  unlocking,
+  syncing,
+  quick,
+  quickBusy,
+  quickAvailable,
+  quickOffered,
+} = shell;
 const passphrase = ref("");
 const pageError = ref<string | null>(null);
 const touch = createToucher();
@@ -46,6 +62,15 @@ const submitUnlock = async () => {
   passphrase.value = "";
   if (secret) await shell.unlock(secret);
 };
+
+/** "Touch ID" / "Windows Hello": product names, not translated. */
+const quickMethod = computed(() => (quick.value?.method === "windowsHello" ? "Windows Hello" : "Touch ID"));
+/** Quick unlock is on for the selected vault on this computer. */
+const quickOnHere = computed(() => selected.value !== null && shell.quickOn(selected.value));
+const vaultName = computed(() => current.value?.name ?? "");
+// The OS prompt's text (macOS shows "MurmurVault is trying to …").
+const unlockQuick = () => shell.unlockQuick(t("unlock the vault “:name”", { name: vaultName.value }));
+const enableQuick = () => shell.enableQuick(t("turn on :method for the vault “:name”", { method: quickMethod.value, name: vaultName.value }));
 
 const guard = async (fn: () => Promise<unknown>) => {
   pageError.value = null;
@@ -175,20 +200,59 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
       </div>
 
       <!-- Locked -->
-      <form v-else-if="current && !isOpen" class="space-y-3 p-4" data-test="unlock-form" @submit.prevent="submitUnlock">
-        <p class="text-muted-foreground">{{ t("Enter the vault passphrase to unlock it.") }}</p>
-        <TextInput
-          v-model="passphrase"
-          type="password"
-          data-test="unlock-passphrase"
-          :placeholder="t('Vault passphrase')"
-          :autofocus="true"
-        />
-        <Button type="submit" class="w-full" data-test="unlock-submit" :disabled="unlocking || !passphrase">
-          <Icon name="lock-open" />
-          {{ unlocking ? t("Unlocking…") : t("Unlock") }}
+      <div v-else-if="current && !isOpen" class="space-y-3 p-4" data-test="unlock">
+        <Button
+          v-if="quickOnHere && quickAvailable"
+          class="w-full"
+          data-test="unlock-quick"
+          :disabled="unlocking"
+          @click="unlockQuick"
+        >
+          <Icon name="fingerprint" />
+          {{ t("Unlock with :method", { method: quickMethod }) }}
         </Button>
-      </form>
+        <Button
+          v-if="current.passkeys > 0"
+          variant="outline"
+          class="w-full"
+          data-test="unlock-passkey"
+          :disabled="unlocking"
+          @click="shell.unlockPasskey"
+        >
+          <Icon name="key" />
+          {{ t("Unlock with a passkey") }}
+        </Button>
+        <form class="space-y-3" data-test="unlock-form" @submit.prevent="submitUnlock">
+          <p class="text-muted-foreground">{{ t("Enter the vault passphrase to unlock it.") }}</p>
+          <TextInput
+            v-model="passphrase"
+            type="password"
+            data-test="unlock-passphrase"
+            :placeholder="t('Vault passphrase')"
+            :autofocus="!(quickOnHere && quickAvailable)"
+          />
+          <Button
+            type="submit"
+            class="w-full"
+            :variant="quickOnHere && quickAvailable ? 'outline' : undefined"
+            data-test="unlock-submit"
+            :disabled="unlocking || !passphrase"
+          >
+            <Icon name="lock-open" />
+            {{ unlocking ? t("Unlocking…") : t("Unlock") }}
+          </Button>
+        </form>
+        <button
+          v-if="quickOnHere"
+          type="button"
+          class="text-xs text-muted-foreground underline"
+          data-test="quick-off"
+          :disabled="quickBusy"
+          @click="shell.disableQuick"
+        >
+          {{ t("Turn off :method for this vault", { method: quickMethod }) }}
+        </button>
+      </div>
 
       <!-- Unlocked: search + list -->
       <template v-else-if="isOpen">
@@ -226,6 +290,39 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
             {{ query.trim() ? t("Nothing matches.") : t("This vault is empty.") }}
           </li>
         </ul>
+        <div v-if="quickAvailable" class="border-t border-border px-4 py-3 text-xs" data-test="quick-row">
+          <template v-if="quickOffered">
+            <p>{{ t("Unlock this vault with :method next time?", { method: quickMethod }) }}</p>
+            <div class="mt-2 flex gap-2">
+              <Button size="sm" data-test="quick-on" :disabled="quickBusy" @click="enableQuick">
+                <Icon name="fingerprint" />
+                {{ t("Use :method", { method: quickMethod }) }}
+              </Button>
+              <Button size="sm" variant="ghost" data-test="quick-not-now" @click="shell.dismissOffer">
+                {{ t("Not now") }}
+              </Button>
+            </div>
+          </template>
+          <p v-else class="flex items-center gap-2 text-muted-foreground">
+            <Icon name="fingerprint" />
+            <span class="flex-1">
+              {{
+                quickOnHere
+                  ? t(":method unlock is on for this vault on this computer.", { method: quickMethod })
+                  : t(":method unlock is off for this vault.", { method: quickMethod })
+              }}
+            </span>
+            <button
+              type="button"
+              class="underline"
+              data-test="quick-toggle"
+              :disabled="quickBusy"
+              @click="quickOnHere ? shell.disableQuick() : enableQuick()"
+            >
+              {{ quickOnHere ? t("Turn off") : t("Turn on") }}
+            </button>
+          </p>
+        </div>
         <p v-if="skipped > 0 && !query.trim()" class="px-4 pb-3 text-xs text-warning">
           {{
             t(":count entry could not be read on this computer.|:count entries could not be read on this computer.", {
