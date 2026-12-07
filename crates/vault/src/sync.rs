@@ -630,9 +630,14 @@ impl<R: Remote> Syncer<R> {
             if self.barred(ticket, r) {
                 return Ok(None);
             }
-            // An answer that couldn't be written may have revoked rows: the
-            // vault reads as gone until a write settles it.
-            let applied = apply().inspect_err(|_| self.cache.deny_vault(r))?;
+            // An answer that couldn't be written may have revoked rows or
+            // rekeyed the vault: it reads as gone until a write settles it,
+            // and that denial is a barrier as of now, so no list asked
+            // before it (with the old state and wrap) settles it.
+            let applied = apply().inspect_err(|_| {
+                self.cache.deny_vault(r);
+                self.record(self.ticket(), [r]);
+            })?;
             if applied {
                 self.record(ticket, [r]);
             }

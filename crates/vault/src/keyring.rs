@@ -22,7 +22,8 @@
 //! cache changes can't leave an older list in place.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use murmurvault_client::types::{ApiSecret, TeamCan, TeamMember, VaultKind, VaultRef, VaultState};
@@ -136,6 +137,15 @@ struct Resident {
     /// (macOS's monotonic clock stops then).
     last_mono: Instant,
     last_wall: SystemTime,
+    /// Set once this key leaves the keyring (any lock): work done with a
+    /// copy of it outside the keyring lock stops.
+    revoked: Arc<AtomicBool>,
+}
+
+impl Drop for Resident {
+    fn drop(&mut self) {
+        self.revoked.store(true, Ordering::Release);
+    }
 }
 
 impl Resident {
@@ -382,6 +392,7 @@ impl Keyring {
                     idle: idle_for(state.auto_lock_minutes),
                     last_mono: Instant::now(),
                     last_wall: SystemTime::now(),
+                    revoked: Arc::new(AtomicBool::new(false)),
                 },
             );
             Ok(())
@@ -438,32 +449,66 @@ impl Keyring {
     /// [`Self::refresh`] for the cache, which calls it under its own lock
     /// right after a commit, so no read sees the committed rows before the
     /// keyring does.
+    ///
+    /// The list is rebuilt without the keyring lock (decrypting every row
+    /// takes a while), from a copy of the key: a lock meanwhile (sleep,
+    /// screen lock) gets the keyring at once, and the rebuild stops at its
+    /// next row and drops that copy. The result goes in only if the same
+    /// key is still resident.
     pub fn refresh_quiet(&self, r: VaultRef, snap: Option<&Snapshot>) -> Changes {
-        let (locked, mut changes) = self.live_quiet(|inner| {
-            let res = inner.vaults.get_mut(&r)?;
+        enum Step {
+            Done(Option<LockReason>),
+            Rebuild(LockedKey, Arc<AtomicBool>),
+        }
+        let (step, mut changes) = self.live_quiet(|inner| {
+            let Some(res) = inner.vaults.get(&r) else {
+                return Step::Done(None);
+            };
             let Some(snap) = snap else {
                 inner.evict(r);
-                return Some(LockReason::Removed);
+                return Step::Done(Some(LockReason::Removed));
             };
             if snap.revision <= res.revision {
-                return None;
+                return Step::Done(None);
             }
-            let stale = !opens_verifier(res.key.key(), &snap.state.verifier) || access_of(&snap.state) != res.access;
-            // Fresh membership keys that don't open lock it too.
-            let index = if stale {
-                None
-            } else {
-                build_index(res.key.key(), r, &snap.state, &snap.rows).ok()
-            };
-            let Some(index) = index else {
+            if !opens_verifier(res.key.key(), &snap.state.verifier) || access_of(&snap.state) != res.access {
                 inner.evict(r);
-                return Some(LockReason::KeyChanged);
-            };
-            res.idle = idle_for(snap.state.auto_lock_minutes);
-            res.index = Some(index);
-            res.revision = snap.revision;
-            None
+                return Step::Done(Some(LockReason::KeyChanged));
+            }
+            Step::Rebuild(LockedKey::copy_of(res.key.key()), res.revoked.clone())
         });
+        let locked = match (step, snap) {
+            (Step::Done(reason), _) => reason,
+            (Step::Rebuild(key, revoked), Some(snap)) => {
+                let built = build_index_while(key.key(), r, &snap.state, &snap.rows, || {
+                    !revoked.load(Ordering::Acquire)
+                });
+                drop(key);
+                let mut inner = self.lock_inner();
+                match inner.vaults.get_mut(&r) {
+                    // Locked meanwhile (and maybe unlocked again): not ours.
+                    Some(res) if !Arc::ptr_eq(&res.revoked, &revoked) => None,
+                    None => None,
+                    Some(res) => match built {
+                        Ok(Some(index)) => {
+                            if snap.revision > res.revision {
+                                res.idle = idle_for(snap.state.auto_lock_minutes);
+                                res.index = Some(index);
+                                res.revision = snap.revision;
+                            }
+                            None
+                        }
+                        Ok(None) => None,
+                        // Fresh membership keys that don't open lock it too.
+                        Err(_) => {
+                            inner.evict(r);
+                            Some(LockReason::KeyChanged)
+                        }
+                    },
+                }
+            }
+            (Step::Rebuild(..), None) => None,
+        };
         if let Some(reason) = locked {
             changes.push(KeyringChange::Locked { vault: r, reason });
         }
@@ -619,6 +664,17 @@ impl Keyring {
 /// vault's own keys not opening (a team's membership keys) is an error.
 fn build_index(key: &Key32, r: VaultRef, state: &VaultState, rows: &[ApiSecret]) -> Result<VaultIndex, CryptoError> {
     Opener::new(key, r, state).map(|opener| index::build(&opener, rows))
+}
+
+/// [`build_index`] that stops (`Ok(None)`) once `keep_going` says no.
+fn build_index_while(
+    key: &Key32,
+    r: VaultRef,
+    state: &VaultState,
+    rows: &[ApiSecret],
+    keep_going: impl Fn() -> bool,
+) -> Result<Option<VaultIndex>, CryptoError> {
+    Opener::new(key, r, state).map(|opener| index::build_while(&opener, rows, keep_going))
 }
 
 /// Whether `key` opens the vault's verifier. Opening copies the key into

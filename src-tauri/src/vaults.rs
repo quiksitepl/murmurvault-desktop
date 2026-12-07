@@ -108,20 +108,43 @@ impl CacheStore {
     }
 }
 
-/// Delete the cache file and its `-wal` / `-shm` / `-denied` companions.
-/// Ok only when none is left.
+/// Delete the cache file and its `-wal` / `-shm` companions, then its
+/// denial file and quarantine marker. Ok only when none is left. The
+/// markers go only once the data is confirmed gone (and, on Unix, its
+/// removal durable): a file Windows keeps open for a moment must not
+/// outlive the denials that hide its revoked vaults.
 fn remove_cache_files(path: &Path) -> Result<(), ()> {
-    let mut ok = true;
-    for suffix in ["", "-wal", "-shm", "-denied"] {
+    let gone = |p: PathBuf| match std::fs::remove_file(&p) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let with = |suffix: &str| {
         let mut p = path.as_os_str().to_owned();
         p.push(suffix);
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => ok = false,
-        }
+        PathBuf::from(p)
+    };
+    // Every file is tried (arrays map eagerly), then judged.
+    let data = ["", "-wal", "-shm"].map(|s| gone(with(s)));
+    if !data.iter().all(|&ok| ok) || !durable_dir(path) {
+        return Err(());
     }
-    ok.then_some(()).ok_or(())
+    let markers = [Cache::denied_path_of(path), Cache::quarantine_path_of(path)].map(gone);
+    markers.iter().all(|&ok| ok).then_some(()).ok_or(())
+}
+
+/// Make removals in `file`'s directory durable (Unix; elsewhere the
+/// directory entry needs no sync).
+fn durable_dir(file: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        file.parent()
+            .is_some_and(|dir| std::fs::File::open(dir).and_then(|d| d.sync_all()).is_ok())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        true
+    }
 }
 
 /// The cache file for this server, owner-only. A file that won't open
