@@ -173,8 +173,13 @@ fn open_cache(dir: &Path, path: &Path) -> CacheStore {
         return persistent(cache);
     }
     // Cleanup that didn't finish leaves files a later start could read
-    // without what protects them: run in memory instead.
+    // without what protects them: run in memory instead, and quarantine
+    // what's left, since this run's revocations and new passphrases only
+    // reach memory. If even the marker can't be made durable, a later
+    // offline start may read the old file until a list settles it (the
+    // case of a denial that can't be saved).
     if remove_cache_files(path).is_err() {
+        let _ = Cache::mark_quarantined(path);
         return in_memory();
     }
     match Cache::open(path) {

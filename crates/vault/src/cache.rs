@@ -365,6 +365,9 @@ pub struct ListWrite {
     pub written: Vec<VaultRef>,
     /// Team vaults whose access narrowed: rows dropped, key locked.
     pub narrowed: Vec<VaultRef>,
+    /// Vaults whose unlock terms (passphrase wrap, KDF, passkey wraps,
+    /// verifier) this write changed.
+    pub rekeyed: Vec<VaultRef>,
 }
 
 impl Cache {
@@ -659,12 +662,7 @@ impl Cache {
         use std::sync::atomic::Ordering;
         let Some(path) = &self.path else { return };
         self.quarantined.store(true, Ordering::Release);
-        let marker = Self::quarantine_path_of(path);
-        // Only a marker whose directory entry is durable counts.
-        let marked = owner_only(&marker)
-            .and_then(|f| f.sync_all())
-            .and_then(|()| sync_dir(&marker))
-            .is_ok();
+        let marked = Self::mark_quarantined(path);
         #[cfg(not(unix))]
         let _ = marked;
         #[cfg(unix)]
@@ -676,6 +674,19 @@ impl Cache {
             }
             let _ = sync_dir(path);
         }
+    }
+
+    /// Put a durable quarantine marker beside the cache at `path` (one this
+    /// run can't use or remove, e.g. held open by another process): when it
+    /// opens again, every vault stays hidden until committed list writes
+    /// settle each kind. Only a marker whose directory entry is durable
+    /// counts; false if it couldn't be made so.
+    pub fn mark_quarantined(path: &Path) -> bool {
+        let marker = Self::quarantine_path_of(path);
+        owner_only(&marker)
+            .and_then(|f| f.sync_all())
+            .and_then(|()| sync_dir(&marker))
+            .is_ok()
     }
 
     fn is_denied(&self, r: VaultRef) -> bool {
@@ -934,11 +945,13 @@ impl Cache {
     /// updated or added (a team narrowing still drops their rows). Returns
     /// the removed refs, every ref whose row this wrote with a different
     /// value (added, moved, resource changed, removed), and the narrowed.
+    /// Written vaults whose unlock terms changed go to `rekeyed`.
     fn replace<T: Serialize>(
         tx: &rusqlite::Transaction<'_>,
         kind: VaultKind,
         items: &[(u64, i64, T)],
         skip: &HashSet<VaultRef>,
+        rekeyed: &mut Vec<VaultRef>,
     ) -> Result<(Vec<VaultRef>, Vec<VaultRef>, Vec<VaultRef>)> {
         let (vaults, secrets) = tables(kind);
         let mut narrowed = Vec::new();
@@ -981,6 +994,12 @@ impl Cache {
             // keys…): its rows may no longer be the member's to hold.
             // Drop them with the change; the next full sync brings back
             // what the new access allows.
+            if existing
+                .get(id)
+                .is_some_and(|(_, old)| unlock_terms_changed(old, &json))
+            {
+                rekeyed.push(VaultRef { kind, id: *id });
+            }
             if kind == VaultKind::Team {
                 if let Some((_, old)) = existing.get(id) {
                     if team_narrowed(old, &json) {
@@ -1031,22 +1050,23 @@ impl Cache {
         }
         // `None`: the private list didn't arrive; leave private vaults as
         // they are and still apply the team answer.
+        let mut rekeyed = Vec::new();
         let (mut removed, mut written, mut narrowed) = match private {
             Some(private) => {
                 let items: Vec<_> = private.iter().map(|v| (v.id, v.position, v)).collect();
-                Self::replace(&tx, VaultKind::Private, &items, skip)?
+                Self::replace(&tx, VaultKind::Private, &items, skip, &mut rekeyed)?
             }
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
         let available = match team {
             TeamList::Rows(rows) => {
                 let items: Vec<_> = rows.iter().map(|v| (v.id, v.position, v)).collect();
-                Some((Self::replace(&tx, VaultKind::Team, &items, skip)?, true))
+                Some((Self::replace(&tx, VaultKind::Team, &items, skip, &mut rekeyed)?, true))
             }
             // Team vaults switched off: every team vault goes, newer
             // answers or not (a sync can't outrank the feature being off).
             TeamList::Off => Some((
-                Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new())?,
+                Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new(), &mut rekeyed)?,
                 false,
             )),
             TeamList::Keep => None,
@@ -1112,6 +1132,7 @@ impl Cache {
             removed,
             written,
             narrowed,
+            rekeyed,
         })
     }
 
@@ -1120,7 +1141,8 @@ impl Cache {
     pub fn drop_team(&self) -> Result<Vec<VaultRef>> {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
-        let (removed, _, _) = Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new())?;
+        let (removed, _, _) =
+            Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new(), &mut Vec::new())?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('team_available', '0')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1163,7 +1185,7 @@ impl Cache {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
-        let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Private, &items, skip)?;
+        let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Private, &items, skip, &mut Vec::new())?;
         tx.commit()?;
         self.publish(conn, Touched::All, &narrowed, &removed);
         Ok(removed)
@@ -1174,7 +1196,7 @@ impl Cache {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
-        let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Team, &items, skip)?;
+        let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Team, &items, skip, &mut Vec::new())?;
         tx.commit()?;
         self.publish(conn, Touched::All, &narrowed, &removed);
         Ok(removed)

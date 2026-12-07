@@ -139,31 +139,32 @@ struct Resident {
     /// Which unlock this key came from: unique per adopt, so it changes
     /// only when this vault's key does (never when another vault locks).
     unlock: u64,
-    /// The keys a rebuild outside the keyring lock decrypts with. Emptied
-    /// (the keys zeroed) the moment this key leaves the keyring.
-    rebuild: RebuildSlot,
 }
 
-/// What a rebuild decrypts with, outside the keyring lock: a copy of the
-/// vault key, or a team's derived keys. It lives in the resident's slot,
-/// not with the rebuild, so a lock drops it at once; the rebuild borrows
-/// it for one row at a time.
-enum RebuildKeys {
-    Private(LockedKey),
-    Team(Opener<'static>),
+/// Keys used outside the keyring lock to decrypt a vault's rows (an
+/// unlock's first list, a rebuild after a sync): the vault key (a
+/// candidate, or a copy of the resident one) and a team's derived keys.
+/// They sit in a slot the keyring registers for the vault, never with the
+/// work itself, so any lock of the vault empties the slot (zeroing them) at
+/// once; the work borrows them for one row at a time.
+struct WorkKeys {
+    key: LockedKey,
+    team: Option<Opener<'static>>,
 }
 
-type RebuildSlot = Arc<Mutex<Option<RebuildKeys>>>;
+type WorkSlot = Arc<Mutex<Option<WorkKeys>>>;
 
-fn slot(s: &RebuildSlot) -> std::sync::MutexGuard<'_, Option<RebuildKeys>> {
+fn held(s: &WorkSlot) -> std::sync::MutexGuard<'_, Option<WorkKeys>> {
     s.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Drop for Resident {
-    fn drop(&mut self) {
-        // Under the keyring lock (every lock path): waits for at most one
-        // row's decrypt in a rebuild.
-        *slot(&self.rebuild) = None;
+impl WorkKeys {
+    fn new(key: LockedKey, r: VaultRef, state: &VaultState) -> Result<Self, CryptoError> {
+        let team = match &state.team {
+            Some(t) => Some(Opener::team_owned(key.key(), r, t)?),
+            None => None,
+        };
+        Ok(Self { key, team })
     }
 }
 
@@ -178,6 +179,8 @@ impl Resident {
 #[derive(Default)]
 struct Inner {
     vaults: HashMap<VaultRef, Resident>,
+    /// Work in progress outside the lock per vault ([`WorkKeys`]).
+    work: HashMap<VaultRef, Vec<WorkSlot>>,
     epochs: HashMap<VaultRef, u64>,
     /// Bumped by `lock_all`: a ticket from before it is stale for every vault.
     era: u64,
@@ -195,10 +198,41 @@ impl Inner {
         *self.epochs.entry(r).or_default() += 1;
     }
 
-    /// Lock one vault in place (its key drops, unlocks in flight go stale).
+    /// Lock one vault in place (its key drops, unlocks in flight go stale,
+    /// keys lent to work on it are zeroed).
     fn evict(&mut self, r: VaultRef) -> bool {
         self.bump(r);
+        self.revoke_work(|v| v == r);
         self.vaults.remove(&r).is_some()
+    }
+
+    /// Lend `keys` to work on `r` outside the lock.
+    fn lend(&mut self, r: VaultRef, keys: WorkKeys) -> WorkSlot {
+        let slot = Arc::new(Mutex::new(Some(keys)));
+        self.work.entry(r).or_default().push(slot.clone());
+        slot
+    }
+
+    /// Take back what was lent: the keys, unless a lock took them first.
+    fn take_back(&mut self, r: VaultRef, slot: &WorkSlot) -> Option<WorkKeys> {
+        let list = self.work.get_mut(&r)?;
+        let at = list.iter().position(|s| Arc::ptr_eq(s, slot))?;
+        list.swap_remove(at);
+        if list.is_empty() {
+            self.work.remove(&r);
+        }
+        held(slot).take()
+    }
+
+    /// Zero the keys lent for every vault `which` picks.
+    fn revoke_work(&mut self, which: impl Fn(VaultRef) -> bool) {
+        let refs: Vec<VaultRef> = self.work.keys().copied().filter(|r| which(*r)).collect();
+        for r in refs {
+            for slot in self.work.remove(&r).unwrap_or_default() {
+                // Waits for at most one row's decrypt.
+                *held(&slot) = None;
+            }
+        }
     }
 
     /// Lock every vault idle past its timeout.
@@ -395,14 +429,31 @@ impl Keyring {
             return Err(UnlockError::VerifierMismatch);
         }
         // Membership keys that don't open leave nothing readable: no unlock.
-        let index = build_index(key.key(), r, state, rows).map_err(|_| UnlockError::Crypto)?;
+        let keys = WorkKeys::new(key, r, state).map_err(|_| UnlockError::Crypto)?;
+        // The candidate is lent, not held, while its list is built: a lock
+        // meanwhile zeroes it at once instead of waiting for every row.
+        let work = {
+            let mut inner = self.lock_inner();
+            if inner.epoch(r) != ticket.epoch {
+                return Err(UnlockError::Superseded);
+            }
+            inner.lend(r, keys)
+        };
+        let built = rebuild_index(&work, rows);
         let (adopted, mut changes) = self.live_quiet(|inner| {
+            let keys = inner.take_back(r, &work);
+            let (Some(index), Some(WorkKeys { key, team })) = (built, keys) else {
+                return Err(UnlockError::Superseded);
+            };
+            drop(team);
             if inner.epoch(r) != ticket.epoch {
                 return Err(UnlockError::Superseded);
             }
             if !allowed() {
                 return Err(UnlockError::SessionClosed);
             }
+            // A replaced key's work (a rebuild with the old key) ends here.
+            inner.revoke_work(|v| v == r);
             inner.unlocks += 1;
             let unlock = inner.unlocks;
             inner.vaults.insert(
@@ -416,7 +467,6 @@ impl Keyring {
                     last_mono: Instant::now(),
                     last_wall: SystemTime::now(),
                     unlock,
-                    rebuild: Arc::new(Mutex::new(None)),
                 },
             );
             Ok(())
@@ -482,7 +532,7 @@ impl Keyring {
     pub fn refresh_quiet(&self, r: VaultRef, snap: Option<&Snapshot>) -> Changes {
         enum Step {
             Done(Option<LockReason>),
-            Rebuild(RebuildSlot),
+            Rebuild(WorkSlot),
         }
         let (step, mut changes) = self.live_quiet(|inner| {
             let Some(res) = inner.vaults.get(&r) else {
@@ -499,40 +549,32 @@ impl Keyring {
                 inner.evict(r);
                 return Step::Done(Some(LockReason::KeyChanged));
             }
-            let keys = match &snap.state.team {
-                None => RebuildKeys::Private(LockedKey::copy_of(res.key.key())),
-                Some(t) => match Opener::team_owned(res.key.key(), r, t) {
-                    Ok(opener) => RebuildKeys::Team(opener),
-                    // Fresh membership keys that don't open lock it too.
-                    Err(_) => {
-                        inner.evict(r);
-                        return Step::Done(Some(LockReason::KeyChanged));
-                    }
-                },
-            };
-            *slot(&res.rebuild) = Some(keys);
-            Step::Rebuild(res.rebuild.clone())
-        });
-        let locked = match (step, snap) {
-            (Step::Done(reason), _) => reason,
-            (Step::Rebuild(rebuild), Some(snap)) => {
-                let built = rebuild_index(&rebuild, &snap.rows);
-                let mut inner = self.lock_inner();
-                // Done with the keys whatever happens next.
-                *slot(&rebuild) = None;
-                match (inner.vaults.get_mut(&r), built) {
-                    // Still the same key (not locked, maybe unlocked again).
-                    (Some(res), Some(index)) if Arc::ptr_eq(&res.rebuild, &rebuild) && snap.revision > res.revision => {
-                        res.idle = idle_for(snap.state.auto_lock_minutes);
-                        res.index = Some(index);
-                        res.revision = snap.revision;
-                    }
-                    _ => {}
+            match WorkKeys::new(LockedKey::copy_of(res.key.key()), r, &snap.state) {
+                Ok(keys) => Step::Rebuild(inner.lend(r, keys)),
+                // Fresh membership keys that don't open lock it too.
+                Err(_) => {
+                    inner.evict(r);
+                    Step::Done(Some(LockReason::KeyChanged))
                 }
-                None
             }
-            (Step::Rebuild(rebuild), None) => {
-                *slot(&rebuild) = None;
+        });
+        let locked = match step {
+            Step::Done(reason) => reason,
+            Step::Rebuild(work) => {
+                let built = snap.and_then(|snap| Some((snap, rebuild_index(&work, &snap.rows)?)));
+                let mut inner = self.lock_inner();
+                // Still lent: no lock of this vault since (each rebuild has
+                // its own slot, so another refresh never ends this one).
+                let current = inner.take_back(r, &work).is_some();
+                if let (true, Some((snap, index))) = (current, built) {
+                    if let Some(res) = inner.vaults.get_mut(&r) {
+                        if snap.revision > res.revision {
+                            res.idle = idle_for(snap.state.auto_lock_minutes);
+                            res.index = Some(index);
+                            res.revision = snap.revision;
+                        }
+                    }
+                }
                 None
             }
         };
@@ -566,6 +608,7 @@ impl Keyring {
         let mut refs: Vec<VaultRef> = {
             let mut inner = self.lock_inner();
             inner.era += 1;
+            inner.revoke_work(|r| r.kind == kind);
             let refs: Vec<VaultRef> = inner.vaults.keys().filter(|r| r.kind == kind).copied().collect();
             for r in &refs {
                 inner.vaults.remove(r);
@@ -584,6 +627,7 @@ impl Keyring {
         let mut refs: Vec<VaultRef> = {
             let mut inner = self.lock_inner();
             inner.era += 1;
+            inner.revoke_work(|_| true);
             inner.vaults.drain().map(|(r, _)| r).collect()
         };
         refs.sort();
@@ -720,26 +764,29 @@ impl Keyring {
     }
 }
 
-/// The decrypted list. Rows that don't open are skipped (counted); the
-/// vault's own keys not opening (a team's membership keys) is an error.
-fn build_index(key: &Key32, r: VaultRef, state: &VaultState, rows: &[ApiSecret]) -> Result<VaultIndex, CryptoError> {
-    Opener::new(key, r, state).map(|opener| index::build(&opener, rows))
-}
-
-/// [`build_index`] with the keys in `rebuild`, borrowed for one row at a
-/// time: `None` once a lock emptied the slot.
-fn rebuild_index(rebuild: &RebuildSlot, rows: &[ApiSecret]) -> Option<VaultIndex> {
+/// The decrypted list, with the keys lent in `work`, borrowed for one row
+/// at a time: `None` once a lock emptied the slot.
+fn rebuild_index(work: &WorkSlot, rows: &[ApiSecret]) -> Option<VaultIndex> {
     let mut index = VaultIndex::default();
     for row in rows {
-        let keys = slot(rebuild);
-        let item = match keys.as_ref()? {
-            RebuildKeys::Private(key) => Opener::Private(key.key()).item(row),
-            RebuildKeys::Team(opener) => opener.item(row),
-        };
+        let keys = held(work);
+        let item = open_row(keys.as_ref()?, row);
+        // Keys and plaintext the decrypt left on this thread's stack go
+        // before the keys are let go (a lock may drop them elsewhere).
+        crate::locked::wipe_stack();
         drop(keys);
         index.add(item);
     }
     Some(index)
+}
+
+/// One row, in its own frame (below the caller's, for its wipe).
+#[inline(never)]
+fn open_row(keys: &WorkKeys, row: &ApiSecret) -> Result<index::Item, CryptoError> {
+    match &keys.team {
+        Some(opener) => opener.item(row),
+        None => Opener::Private(keys.key.key()).item(row),
+    }
 }
 
 /// Whether `key` opens the vault's verifier. Opening copies the key into
@@ -1157,18 +1204,19 @@ pub(crate) mod tests {
         let r = VaultRef::private(1);
         let (state, mk, _) = fixture(r);
         k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
-        // As a refresh leaves it while it rebuilds outside the keyring lock.
-        let rebuild = {
-            let inner = k.lock_inner();
-            let res = &inner.vaults[&r];
-            *slot(&res.rebuild) = Some(RebuildKeys::Private(LockedKey::copy_of(res.key.key())));
-            res.rebuild.clone()
+        // As a refresh (or an unlock's first list) leaves it while it
+        // decrypts outside the keyring lock.
+        let work = {
+            let mut inner = k.lock_inner();
+            let copy = LockedKey::copy_of(inner.vaults[&r].key.key());
+            inner.lend(r, WorkKeys::new(copy, r, &state).unwrap())
         };
         let rows = [crate::cache::tests::soft(1, "2026-01-01")];
-        assert_eq!(rebuild_index(&rebuild, &rows).unwrap().skipped, 1);
+        assert_eq!(rebuild_index(&work, &rows).unwrap().skipped, 1);
         k.lock(r, LockReason::Sleep);
-        assert!(slot(&rebuild).is_none(), "the lock dropped the rebuild's keys");
-        assert!(rebuild_index(&rebuild, &rows).is_none(), "and the rebuild stops");
+        assert!(held(&work).is_none(), "the lock zeroed the lent keys");
+        assert!(rebuild_index(&work, &rows).is_none(), "and the work stops");
+        assert!(k.lock_inner().work.is_empty());
     }
 
     #[test]
