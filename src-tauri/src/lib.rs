@@ -10,9 +10,11 @@ mod entries;
 mod hotkeys;
 mod lock_triggers;
 mod native;
+mod native_auth;
 #[cfg(feature = "probe")]
 mod platform;
 mod probe_log;
+mod quick_unlock;
 mod quit;
 mod selftest;
 mod shell;
@@ -116,6 +118,11 @@ pub fn run() {
         vaults::vaults_refresh,
         vaults::vault_sync,
         unlock::vault_unlock_passphrase,
+        unlock::vault_unlock_passkey,
+        quick_unlock::vault_unlock_quick,
+        quick_unlock::quick_unlock_status,
+        quick_unlock::vault_quick_unlock_enable,
+        quick_unlock::vault_quick_unlock_disable,
         unlock::vault_lock,
         unlock::vault_lock_all,
         unlock::vault_touch,
@@ -146,6 +153,11 @@ pub fn run() {
         vaults::vaults_refresh,
         vaults::vault_sync,
         unlock::vault_unlock_passphrase,
+        unlock::vault_unlock_passkey,
+        quick_unlock::vault_unlock_quick,
+        quick_unlock::quick_unlock_status,
+        quick_unlock::vault_quick_unlock_enable,
+        quick_unlock::vault_quick_unlock_disable,
         unlock::vault_lock,
         unlock::vault_lock_all,
         unlock::vault_touch,
@@ -181,6 +193,7 @@ pub fn run() {
             // the cache too.
             account::init(app.handle()).map_err(|e| format!("session init failed: {}", e.code))?;
             vaults::init(app.handle()).map_err(|e| format!("vault cache init failed: {}", e.code))?;
+            quick_unlock::init(app.handle()).map_err(|e| format!("quick unlock init failed: {}", e.code))?;
             account::boot(app.handle());
             vaults::after_boot(app.handle());
             lock_triggers::start(app.handle());

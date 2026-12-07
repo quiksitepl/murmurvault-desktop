@@ -55,6 +55,7 @@ security-framework-sys = { version = "2.17.0", features = ["OSX_10_15"] }
 core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"
 objc2-authentication-services = "0.3.2"
+objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext", "LAError"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

@@ -58,6 +58,9 @@ pub enum UnlockError {
     /// The OS session refused keys at the moment of insertion (screen
     /// locked, another session in front, or lock watching not up).
     SessionClosed,
+    /// A quick-unlock wrap that no longer opens (or whose key no longer
+    /// opens the vault): the enrolment is dropped.
+    QuickStale,
 }
 
 impl UnlockError {
@@ -72,6 +75,7 @@ impl UnlockError {
             Self::BadState => "E_VAULT_STATE",
             Self::Crypto => "E_CRYPTO",
             Self::SessionClosed => "E_LOCK_WATCH",
+            Self::QuickStale => "E_QUICK_STALE",
         }
     }
 }
@@ -817,6 +821,25 @@ impl Keyring {
                     .and_then(|o| o.open_soft(row))
                     .map(|rec| f(rec, unlock)),
             )
+        })
+    }
+
+    /// Which unlock the vault's resident key came from ([`Self::unlocked_at`]);
+    /// `None` when locked.
+    pub fn unlock_of(&self, r: VaultRef) -> Option<u64> {
+        self.live(|inner| inner.vaults.get(&r).map(|res| res.unlock))
+    }
+
+    /// [`Self::with_key`], only while the resident key is still the one from
+    /// `unlock`: work begun under one unlock (a quick-unlock enrolment
+    /// waiting for Touch ID) never uses the key of a later one.
+    pub fn with_key_at<T>(&self, r: VaultRef, unlock: u64, f: impl FnOnce(&Key32) -> T) -> Option<T> {
+        self.live(|inner| {
+            inner
+                .vaults
+                .get(&r)
+                .filter(|res| res.unlock == unlock)
+                .map(|res| f(res.key.key()))
         })
     }
 
