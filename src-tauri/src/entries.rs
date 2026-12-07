@@ -69,6 +69,12 @@ fn with_record<T>(
     let locked = || CommandError::from(UnlockError::Superseded);
     let (generation, _) = vaults.session.credential().ok_or_else(locked)?;
     let read = |snap: Option<murmurvault_vault::cache::Snapshot>| {
+        // The OS session, asked under the locks right before decrypting: a
+        // screen lock whose notice hasn't locked the keyring yet answers
+        // nothing.
+        if !crate::lock_triggers::ready() {
+            return Err(locked());
+        }
         // State and row from one read, under the cache lock: the row is
         // opened with the keys of its own revision, and no commit (with
         // its keyring refresh) lands in between.
@@ -147,8 +153,9 @@ pub struct EntryView {
 }
 
 /// An entry's detail at `revision`: unmasked fields with values, secret
-/// fields as "present or empty" only.
-#[tauri::command]
+/// fields as "present or empty" only. Off the main thread: it waits for
+/// the session and cache locks, which a sync holds while it commits.
+#[tauri::command(async)]
 pub fn vault_entry(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
@@ -204,8 +211,9 @@ pub fn vault_entry(
 
 /// Explicit reveal of one secret field: its value, for display only.
 /// `unlock` is the entry view's (`EntryView::unlock`): a reveal asked from
-/// a view of an earlier unlock is refused, like a copy.
-#[tauri::command]
+/// a view of an earlier unlock is refused, like a copy. Off the main
+/// thread, like [`vault_entry`].
+#[tauri::command(async)]
 pub fn vault_entry_reveal(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
