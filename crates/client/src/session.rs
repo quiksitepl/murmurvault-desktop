@@ -1312,14 +1312,21 @@ mod tests {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let mut seen = Vec::new();
                 let mut buf = [0u8; 1024];
-                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let whole = loop {
+                    if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break true;
+                    }
                     match sock.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => break false,
                         Ok(n) => seen.extend_from_slice(&buf[..n]),
                     }
-                }
+                };
+                // Only the revoke itself, headers whole, counts as arrived.
+                let revoke = seen.to_ascii_lowercase().starts_with(b"delete /api/v1/auth/token ");
                 h.lock().await.push(sock);
-                let _ = arrived.send(());
+                if whole && revoke {
+                    let _ = arrived.send(());
+                }
             }
         });
         let server = MockServer {

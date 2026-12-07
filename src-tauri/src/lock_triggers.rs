@@ -253,12 +253,17 @@ mod imp {
 
     static ON_LOCK: OnceLock<OnLock> = OnceLock::new();
 
-    /// Timer that retries a failed session-notification registration.
+    /// Timer that retries a failed notification registration.
     const RETRY_TIMER: usize = 1;
     /// Fast retries (5 s apart) before slowing to one a minute.
     const FAST_RETRIES: u32 = 24;
     static FAILURES: AtomicU32 = AtomicU32::new(0);
-    /// Session notifications registered: unlocks may proceed.
+    /// Session notifications registered.
+    static SESSION: AtomicBool = AtomicBool::new(false);
+    /// Suspend/resume notifications registered (Modern Standby sends these
+    /// only to registered windows).
+    static SUSPEND: AtomicBool = AtomicBool::new(false);
+    /// Both registered: unlocks may proceed.
     static READY: AtomicBool = AtomicBool::new(false);
 
     pub fn ready() -> bool {
@@ -275,15 +280,26 @@ mod imp {
         let _ = (event, failures);
     }
 
-    /// Register for session notifications; on failure schedule a retry.
-    /// The timer stays armed (same id, so re-arming replaces it) until a
-    /// registration succeeds.
+    /// Register for session and suspend/resume notifications, whichever
+    /// isn't yet; unless both are, schedule a retry. The timer stays armed
+    /// (same id, so re-arming replaces it) until both succeed. Unlocks wait
+    /// for both: without suspend notices a short Modern Standby sleep would
+    /// keep a key resident.
     ///
     /// SAFETY: `hwnd` is this thread's live window.
-    unsafe fn register_session(hwnd: HWND) {
-        // SAFETY: per the function contract.
-        let ok = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
-        if ok {
+    unsafe fn register(hwnd: HWND) {
+        // SAFETY (both calls): per the function contract.
+        if !SESSION.load(Ordering::Acquire)
+            && unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok()
+        {
+            SESSION.store(true, Ordering::Release);
+        }
+        if !SUSPEND.load(Ordering::Acquire)
+            && unsafe { RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE) }.is_ok()
+        {
+            SUSPEND.store(true, Ordering::Release);
+        }
+        if SESSION.load(Ordering::Acquire) && SUSPEND.load(Ordering::Acquire) {
             READY.store(true, Ordering::Release);
             let failures = FAILURES.swap(0, Ordering::AcqRel);
             if failures > 0 {
@@ -296,7 +312,12 @@ mod imp {
         let failures = FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
         let every = if failures <= FAST_RETRIES { 5_000 } else { 60_000 };
         if failures == 1 || failures == FAST_RETRIES + 1 {
-            note("registration_failed", failures);
+            let event = if SESSION.load(Ordering::Acquire) {
+                "suspend_registration_failed"
+            } else {
+                "registration_failed"
+            };
+            note(event, failures);
         }
         // SAFETY: our window; WM_TIMER comes back to `wndproc`.
         if unsafe { SetTimer(Some(hwnd), RETRY_TIMER, every, None) } == 0 {
@@ -354,7 +375,7 @@ mod imp {
                 fire(LockReason::Sleep)
             }
             // SAFETY: `hwnd` is the window this procedure serves.
-            WM_TIMER if wparam.0 == RETRY_TIMER => unsafe { register_session(hwnd) },
+            WM_TIMER if wparam.0 == RETRY_TIMER => unsafe { register(hwnd) },
             _ => {}
         }
         // SAFETY: forwarding the message this procedure was given.
@@ -403,12 +424,7 @@ mod imp {
                     note("setup_failed", 1);
                     return;
                 };
-                register_session(hwnd);
-                if RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE).is_err() {
-                    // Sleep then still locks through the idle timers (the
-                    // wall clock keeps counting while asleep).
-                    note("suspend_registration_failed", 1);
-                }
+                register(hwnd);
                 let mut msg = MSG::default();
                 loop {
                     // 0: WM_QUIT; -1: error (invalid arguments, nothing to

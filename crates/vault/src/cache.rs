@@ -1749,7 +1749,7 @@ pub(crate) mod tests {
         c.attach_keyring(k.clone());
         let r = VaultRef::team(4);
         let (mut state, mk, _) = fixture(r);
-        state.team = Some(team_details("edit"));
+        state.team = Some(team_details(&mk, "edit"));
         let mut tv = team_vault(4);
         tv.state = state;
         c.write_team_vaults(std::slice::from_ref(&tv), &HashSet::new()).unwrap();
@@ -1782,7 +1782,7 @@ pub(crate) mod tests {
         c.bind_owner("o").unwrap();
         let r = VaultRef::team(4);
         let (mut state, mk, _) = fixture(r);
-        state.team = Some(team_details("edit"));
+        state.team = Some(team_details(&mk, "edit"));
         let mut tv = team_vault(4);
         tv.state = state;
         let none = HashSet::new();
