@@ -525,10 +525,10 @@ impl Keyring {
     /// keyring does.
     ///
     /// The list is rebuilt without the keyring lock (decrypting every row
-    /// takes a while), with keys kept in the resident's slot: a lock
-    /// meanwhile (sleep, screen lock) gets the keyring after at most one
-    /// row and zeroes them there, and the rebuild stops. The result goes in
-    /// only if the same key is still resident.
+    /// takes a while), with keys lent through a slot the keyring registers
+    /// for the vault ([`WorkKeys`]): a lock meanwhile (sleep, screen lock)
+    /// gets the keyring after at most one row and zeroes them there, and
+    /// the rebuild stops. The result goes in only if no lock came between.
     pub fn refresh_quiet(&self, r: VaultRef, snap: Option<&Snapshot>) -> Changes {
         enum Step {
             Done(Option<LockReason>),
