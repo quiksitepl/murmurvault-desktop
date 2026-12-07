@@ -34,6 +34,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::account::CommandError;
+use crate::entries::Typed;
 use crate::vaults::Vaults;
 use crate::AppState;
 
@@ -231,7 +232,7 @@ fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Tar
             crate::palette::open_search(app, target.title().map(str::to_string), Notice::code("NO_MATCH"))
         }
         Decision::Type(c) => {
-            if let Err(n) = type_candidate(&vaults, &target, &c, Options::default()) {
+            if let Err(n) = type_candidate(&vaults, &target, &c, Options::default(), Kinds::Logins) {
                 crate::palette::open_notice(app, n);
             }
         }
@@ -274,19 +275,35 @@ impl Picker {
     }
 }
 
-/// Type `{USERNAME}{TAB}{PASSWORD}{ENTER}` of `c` into `target`. Top logins
-/// need a full reveal first (M3): refused here.
+/// Which entries a run may type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kinds {
+    /// The chord and the palette: logins only (plan Q12).
+    Logins,
+    /// In-app V: any type, a login's sequence or another type's value.
+    Any,
+}
+
+/// Type `{USERNAME}{TAB}{PASSWORD}{ENTER}` of `c` into `target` (with
+/// [`Kinds::Any`], another type's one-line value). Top entries need a full
+/// reveal first (M3): refused here.
 fn type_candidate(
     vaults: &Vaults,
     target: &Target,
     c: &Candidate,
     options: Options,
+    kinds: Kinds,
 ) -> Result<autotype::Report, Notice> {
     if c.tier == Tier::Top {
         return Err(Notice::code("E_TOP_SECRET"));
     }
-    let (username, password) = crate::entries::login_credentials(vaults, c.vault, c.id, &c.revision, c.unlock)?;
-    let steps = sequence(username.expose(), password.expose())?;
+    let typed = crate::entries::typed_values(vaults, c.vault, c.id, &c.revision, c.unlock)?;
+    let steps = match &typed {
+        Typed::Login(username, password) => sequence(username.expose(), password.expose())?,
+        // In-app V on another type: its value, no Enter.
+        Typed::Value(value) if kinds == Kinds::Any => vec![Step::Text(value.expose())],
+        Typed::Value(_) => return Err(Notice::code("E_VALIDATION")),
+    };
     let still_unlocked = || vaults.keyring.unlocked_at(c.vault, c.unlock);
     let report = autotype::type_sequence(target, &steps, options, &still_unlocked).map_err(|e| Notice::from(&e))?;
     vaults.keyring.touch(c.vault);
@@ -351,7 +368,7 @@ fn type_picked<R: Runtime>(app: &AppHandle<R>, target: &Target, c: &Candidate) -
         focus_wait: FOCUS_BACK,
         ..Options::default()
     };
-    type_candidate(&vaults, target, c, options).map(|_| ())
+    type_candidate(&vaults, target, c, options, Kinds::Logins).map(|_| ())
 }
 
 /// Wait for `previous` to be in front again, capture its focused field and
@@ -362,18 +379,27 @@ fn type_picked<R: Runtime>(app: &AppHandle<R>, target: &Target, c: &Candidate) -
 fn type_over<R: Runtime>(app: &AppHandle<R>, previous: Frontmost, c: &Candidate) -> Result<(), Notice> {
     let vaults = app.try_state::<Vaults>().ok_or_else(|| Notice::code("E_LOCKED"))?;
     let target = capture_back(previous).map_err(|e| Notice::from(&e))?;
-    type_candidate(&vaults, &target, c, Options::default()).map(|_| ())
+    type_candidate(&vaults, &target, c, Options::default(), Kinds::Logins).map(|_| ())
 }
 
 /// Wait (up to [`FOCUS_BACK`]) for `previous` to be in front again after
 /// the palette closed, then capture its focused field there.
 fn capture_back(previous: Frontmost) -> Result<Target, AutoTypeError> {
+    capture_when(|pid| pid == previous.pid)
+}
+
+/// Wait (up to [`FOCUS_BACK`]) for an app `wanted` accepts to be in front,
+/// then capture its focused field. A capture that just built the app's
+/// accessibility tree is taken once more after a short wait: there is no
+/// "field the hotkey was pressed in" to lose here, only the field focus
+/// came back to, and the second capture must still be stable on its own.
+fn capture_when(wanted: impl Fn(i32) -> bool) -> Result<Target, AutoTypeError> {
     let moved = || AutoTypeError::Aborted {
         reason: autotype::AbortReason::ForegroundChanged,
         events_posted: 0,
     };
     let start = std::time::Instant::now();
-    while murmurvault_input::focus::frontmost().map(|f| f.pid) != Some(previous.pid) {
+    while !murmurvault_input::focus::frontmost().is_some_and(|f| wanted(f.pid)) {
         if start.elapsed() >= FOCUS_BACK {
             return Err(moved());
         }
@@ -386,10 +412,53 @@ fn capture_back(previous: Frontmost) -> Result<Target, AutoTypeError> {
         }
         other => other,
     }?;
-    if target.info.pid != previous.pid {
+    if !wanted(target.info.pid) {
         return Err(moved());
     }
     Ok(target)
+}
+
+/// In-app V (plan Q9): type the selected entry into the window that was in
+/// front before MurmurVault. The main window steps aside (macOS hides the
+/// app, so the system activates the previous one; Windows minimises the
+/// window, which activates the next one down), then the first other app to
+/// come to the front is captured and typed into. Failures open the palette
+/// with a notice, as for the chord.
+pub fn from_main<R: Runtime>(app: &AppHandle<R>, c: Candidate) -> Result<(), CommandError> {
+    let flight = app.state::<AppState>().autotype_flight.clone();
+    let slot = flight.try_begin().ok_or(CommandError {
+        code: "E_AUTOTYPE_BUSY",
+        status: 0,
+        message: None,
+    })?;
+    step_aside(app);
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new().name("autotype".into()).spawn(move || {
+        let _slot = slot;
+        let result = (|| {
+            let vaults = handle.try_state::<Vaults>().ok_or_else(|| Notice::code("E_LOCKED"))?;
+            let target = capture_when(|pid| !is_own(pid)).map_err(|e| Notice::from(&e))?;
+            type_candidate(&vaults, &target, &c, Options::default(), Kinds::Any).map(|_| ())
+        })();
+        if let Err(n) = result {
+            crate::palette::open_notice(&handle, n);
+        }
+    });
+    if spawned.is_err() {
+        crate::palette::open_notice(app, Notice::code("SPAWN_FAILED"));
+    }
+    Ok(())
+}
+
+fn step_aside<R: Runtime>(app: &AppHandle<R>) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.hide();
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.minimize();
+    }
 }
 
 #[cfg(test)]

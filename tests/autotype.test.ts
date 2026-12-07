@@ -21,7 +21,7 @@ describe("auto-type notices", () => {
     expect(noticeMessage(notice("INJECTION", null, 3))).toContain("Part of the entry");
     expect(noticeMessage(notice("ABORTED", "SOMETHING_NEW", 0))).toBe("Auto-type stopped.");
     expect(noticeMessage(notice("ABORTED", "NOT_TEXT_FIELD", 3))).toContain("not a text field");
-    expect(noticeMessage(notice("E_NOTHING_TO_TYPE"))).toContain("no password");
+    expect(noticeMessage(notice("E_NOTHING_TO_TYPE"))).toContain("nothing to type");
   });
 
   it("cover command errors and never name the Secure Input app", () => {

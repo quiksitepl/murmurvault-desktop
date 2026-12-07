@@ -201,7 +201,7 @@ fn normalise_key(key: &str) -> Option<String> {
 /// Chords the OS itself owns. Registration may "succeed" for some of them and
 /// never fire, so they are rejected up front. Not exhaustive: M0 checks the
 /// defaults on real machines, and registration failures surface in the UI.
-fn reserved(os: Os, chord: &Chord) -> bool {
+pub fn reserved(os: Os, chord: &Chord) -> bool {
     let k = chord.key.as_str();
     match os {
         Os::Macos => {
