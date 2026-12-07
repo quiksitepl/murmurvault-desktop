@@ -109,13 +109,27 @@ const reset = async () => {
   recording.value = null;
   try {
     const answer = await shortcutsReset();
-    if (alive) view.value = answer;
+    if (!alive) return;
+    view.value = answer;
+    // The OS refused a default, so the working custom chord stayed.
+    const kept = answer.bindings.find((b) => b.global && b.registered && !b.isDefault);
+    if (kept)
+      error.value = {
+        action: kept.action,
+        text: t("The default is used by another app or the system, so this shortcut was kept."),
+      };
   } catch (err) {
     if (alive) error.value = { action: null, text: refusal(err) };
   }
 };
 
+// Modal: nothing behind the dialog takes focus or clicks (Tab included).
+let background: HTMLElement | null = null;
+
 onMounted(async () => {
+  background = document.getElementById("app");
+  if (background?.inert) background = null;
+  if (background) background.inert = true;
   window.addEventListener("keydown", onKeydown, true);
   void nextTick(() => dialog.value?.focus());
   const stop = await onShortcutsChanged((v) => (view.value = v)).catch(() => null);
@@ -129,6 +143,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   alive = false;
+  if (background) background.inert = false;
   window.removeEventListener("keydown", onKeydown, true);
   off?.();
 });

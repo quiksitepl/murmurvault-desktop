@@ -109,6 +109,26 @@ fn refusal(e: &ChordError) -> &'static str {
     }
 }
 
+/// In-app chords the system or every app owns: they would quit, close,
+/// hide or switch instead of (or as well as) acting. ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z
+/// stay allowed (⌘C copies the password by default); the frontend leaves
+/// them to text fields (`editingChord`).
+fn app_staple(os: Os, chord: &Chord) -> bool {
+    let k = chord.key.as_str();
+    match os {
+        Os::Macos => {
+            let cmd_only = chord.meta && !chord.ctrl && !chord.alt && !chord.shift;
+            let cmd_shift = chord.meta && chord.shift && !chord.ctrl && !chord.alt;
+            // ⌘Q quit, ⌘W close, ⌘H hide, ⌘M minimise, ⌘Tab / ⌘Space switch
+            // and Spotlight; ⇧⌘Q log out, ⇧⌘3/4/5 screenshots.
+            (cmd_only && matches!(k, "Q" | "W" | "H" | "M" | "Tab" | "Space"))
+                || (cmd_shift && matches!(k, "Q" | "3" | "4" | "5"))
+        }
+        // Ctrl+Esc Start, Ctrl+Shift+Esc Task Manager, Ctrl+F4 close.
+        Os::Windows => chord.ctrl && matches!(k, "Escape" | "F4"),
+    }
+}
+
 /// Whether `chord` may be bound to `action` next to `bindings`.
 pub fn check(os: Os, bindings: &BTreeMap<Action, Chord>, action: Action, chord: &Chord) -> Result<(), &'static str> {
     if action.is_global() {
@@ -143,6 +163,9 @@ pub fn check(os: Os, bindings: &BTreeMap<Action, Chord>, action: Action, chord: 
         if editing.contains(&chord.key.as_str()) {
             return Err("E_SHORTCUT_EDITING");
         }
+        if app_staple(os, chord) {
+            return Err("E_SHORTCUT_RESERVED");
+        }
     }
     let taken = bindings.iter().any(|(a, c)| *a != action && c == chord);
     if taken {
@@ -162,6 +185,8 @@ pub struct Binding {
     /// Global only: the OS accepted it. In-app ones are always `true`.
     pub registered: bool,
     pub error: Option<String>,
+    /// The plan's default chord for this action.
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,6 +224,7 @@ impl Shortcuts {
 
     pub fn view(&self) -> ShortcutsView {
         let os = current_os();
+        let defaults = defaults(os);
         let inner = self.slot();
         ShortcutsView {
             os,
@@ -212,6 +238,7 @@ impl Shortcuts {
                     global: a.is_global(),
                     registered: !inner.failures.contains_key(a),
                     error: inner.failures.get(a).cloned(),
+                    is_default: defaults.get(a) == Some(c),
                 })
                 .collect(),
         }
@@ -275,7 +302,11 @@ fn save(inner: &Inner) -> Result<(), CommandError> {
         std::fs::create_dir_all(dir).map_err(failed)?;
     }
     let partial = file.with_extension("json.partial");
-    std::fs::write(&partial, json).map_err(failed)?;
+    let mut out = std::fs::File::create(&partial).map_err(failed)?;
+    std::io::Write::write_all(&mut out, json.as_bytes()).map_err(failed)?;
+    // On disk before the rename, so a power loss never leaves an empty file.
+    out.sync_all().map_err(failed)?;
+    drop(out);
     std::fs::rename(&partial, file).map_err(failed)
 }
 
@@ -355,6 +386,10 @@ pub fn shortcuts_get(shortcuts: State<'_, Shortcuts>) -> ShortcutsView {
 /// refuses it, the old one stays (`E_SHORTCUT_TAKEN`). The same chord again
 /// retries one the OS refused before. If the file can't be written nothing
 /// changes (`E_SHORTCUT_SAVE`).
+// Synchronous commands run on the main thread, like the hotkey handler that
+// takes the same lock (`hotkeys::action_for`), so holding it across the OS
+// (un)register calls is safe. Making these `async` would need the calls
+// moved out of the lock first.
 #[tauri::command]
 pub fn shortcuts_set<R: Runtime>(
     app: AppHandle<R>,
@@ -403,10 +438,12 @@ pub fn shortcuts_set<R: Runtime>(
     Ok(view)
 }
 
-/// Back to the plan's defaults. A default global chord the OS refuses
-/// leaves a working custom one in place (as a refused `shortcuts_set`
-/// would); with nothing working either, the default is kept and shown as
-/// not active, as at startup.
+/// Back to the plan's defaults. Our own global chords are released first,
+/// so swapped globals can take each other's defaults. A default the OS
+/// refuses leaves a working custom chord in place when no other action now
+/// uses it (the settings say so: `is_default` is false); otherwise the
+/// default is kept and shown as not active, as at startup. If the file
+/// can't be written, everything goes back as it was.
 #[tauri::command]
 pub fn shortcuts_reset<R: Runtime>(
     app: AppHandle<R>,
@@ -414,51 +451,70 @@ pub fn shortcuts_reset<R: Runtime>(
 ) -> Result<ShortcutsView, CommandError> {
     {
         let mut inner = shortcuts.slot();
-        let previous = (inner.bindings.clone(), inner.failures.clone());
-        let defaults = defaults(current_os());
-        // Taken back if the file can't be written.
-        let mut registered = Vec::new();
-        let mut released = Vec::new();
-        for action in Action::ALL {
-            let default = defaults[&action].clone();
-            let current = inner.bindings[&action].clone();
-            let active = !inner.failures.contains_key(&action);
-            if !action.is_global() || (current == default && active) {
-                inner.bindings.insert(action, default);
-                continue;
-            }
-            match crate::hotkeys::register(&app, &default) {
-                Ok(()) => {
-                    registered.push(default.clone());
-                    if active && current != default {
-                        released.push(current);
-                    }
-                    inner.failures.remove(&action);
-                    inner.bindings.insert(action, default);
-                }
-                // A working custom chord stays.
-                Err(_) if active => {}
-                Err(e) => {
-                    inner.failures.insert(action, e);
-                    inner.bindings.insert(action, default);
-                }
-            }
+        let (before, failed_before) = (inner.bindings.clone(), inner.failures.clone());
+        let active: Vec<Chord> = before
+            .iter()
+            .filter(|(a, _)| a.is_global() && !failed_before.contains_key(*a))
+            .map(|(_, c)| c.clone())
+            .collect();
+        for chord in &active {
+            crate::hotkeys::unregister(&app, chord);
         }
+        let (bindings, failures, registered) = reset_bindings(current_os(), &before, &failed_before, |c| {
+            crate::hotkeys::register(&app, c)
+        });
+        inner.bindings = bindings;
+        inner.failures = failures;
         if let Err(e) = save(&inner) {
             for chord in &registered {
                 crate::hotkeys::unregister(&app, chord);
             }
-            (inner.bindings, inner.failures) = previous;
+            for chord in &active {
+                let _ = crate::hotkeys::register(&app, chord);
+            }
+            (inner.bindings, inner.failures) = (before, failed_before);
             return Err(e);
-        }
-        for chord in &released {
-            crate::hotkeys::unregister(&app, chord);
         }
     }
     publish_status(&app);
     let view = shortcuts.view();
     let _ = app.emit(CHANGED_EVENT, view.clone());
     Ok(view)
+}
+
+/// The defaults with each global registered through `register` (none of
+/// ours held). Returns the bindings, the failures and the chords now
+/// registered.
+fn reset_bindings(
+    os: Os,
+    before: &BTreeMap<Action, Chord>,
+    failed_before: &BTreeMap<Action, String>,
+    mut register: impl FnMut(&Chord) -> Result<(), String>,
+) -> (BTreeMap<Action, Chord>, BTreeMap<Action, String>, Vec<Chord>) {
+    let defaults = defaults(os);
+    let mut bindings = defaults.clone();
+    let mut failures = BTreeMap::new();
+    let mut registered = Vec::new();
+    for action in Action::ALL.into_iter().filter(|a| a.is_global()) {
+        let default = &defaults[&action];
+        let Err(refused) = register(default) else {
+            registered.push(default.clone());
+            continue;
+        };
+        // A working custom chord stays if nothing else now has it.
+        let current = &before[&action];
+        let keep = !failed_before.contains_key(&action)
+            && current != default
+            && !bindings.iter().any(|(a, c)| *a != action && c == current)
+            && register(current).is_ok();
+        if keep {
+            registered.push(current.clone());
+            bindings.insert(action, current.clone());
+        } else {
+            failures.insert(action, refused);
+        }
+    }
+    (bindings, failures, registered)
 }
 
 #[cfg(test)]
@@ -555,6 +611,76 @@ mod tests {
         chords.sort();
         chords.dedup();
         assert_eq!(chords.len(), Action::ALL.len());
+    }
+
+    #[test]
+    fn reset_lets_swapped_globals_take_each_others_defaults() {
+        let os = Os::Macos;
+        let mut before = defaults(os);
+        before.insert(Action::Autotype, defaults(os)[&Action::Palette].clone());
+        before.insert(Action::Palette, defaults(os)[&Action::Autotype].clone());
+        // Ours are released first, so the OS takes both defaults.
+        let (b, f, r) = reset_bindings(os, &before, &BTreeMap::new(), |_| Ok(()));
+        assert_eq!(b, defaults(os));
+        assert!(f.is_empty());
+        assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn reset_keeps_a_working_custom_global_only_when_no_default_has_it() {
+        let os = Os::Macos;
+        let d = defaults(os);
+        let refuse = |default: &Chord| {
+            let default = default.clone();
+            move |c: &Chord| {
+                if *c == default {
+                    Err("taken".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        // The OS refuses the palette default: ⌃⌘J stays.
+        let mut before = d.clone();
+        before.insert(Action::Palette, chord("Ctrl+Cmd+J"));
+        let (b, f, _) = reset_bindings(os, &before, &BTreeMap::new(), refuse(&d[&Action::Palette]));
+        assert_eq!(b[&Action::Palette].label(os), "⌃⌘J");
+        assert!(f.is_empty());
+        // Palette on ⌘B, copy username's default: the default comes back and
+        // is shown as not active rather than two actions sharing ⌘B.
+        before.insert(Action::Palette, chord("Cmd+B"));
+        before.insert(Action::CopyUsername, chord("Cmd+J"));
+        let (b, f, _) = reset_bindings(os, &before, &BTreeMap::new(), refuse(&d[&Action::Palette]));
+        assert_eq!(b, d);
+        assert!(f.contains_key(&Action::Palette));
+        // A custom chord that wasn't working either: the default, not active.
+        before.insert(Action::Palette, chord("Ctrl+Cmd+J"));
+        let failed = BTreeMap::from([(Action::Palette, "taken".to_string())]);
+        let (b, f, _) = reset_bindings(os, &before, &failed, refuse(&d[&Action::Palette]));
+        assert_eq!(b, d);
+        assert!(f.contains_key(&Action::Palette));
+    }
+
+    #[test]
+    fn in_app_chords_leave_app_and_system_staples_alone() {
+        let m = defaults(Os::Macos);
+        for key in ["Cmd+Q", "Cmd+W", "Cmd+H", "Cmd+M", "Cmd+Tab", "Shift+Cmd+Q"] {
+            assert_eq!(
+                check(Os::Macos, &m, Action::Lock, &chord(key)),
+                Err("E_SHORTCUT_RESERVED"),
+                "{key}"
+            );
+        }
+        assert_eq!(check(Os::Macos, &m, Action::Lock, &chord("Cmd+K")), Ok(()));
+        let w = defaults(Os::Windows);
+        assert_eq!(
+            check(Os::Windows, &w, Action::Lock, &chord("Ctrl+Escape")),
+            Err("E_SHORTCUT_RESERVED")
+        );
+        assert_eq!(
+            check(Os::Windows, &w, Action::Lock, &chord("Ctrl+F4")),
+            Err("E_SHORTCUT_RESERVED")
+        );
     }
 
     #[test]

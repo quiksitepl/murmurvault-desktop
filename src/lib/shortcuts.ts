@@ -26,6 +26,8 @@ export type Binding = {
   /** Global only: the OS accepted it. */
   registered: boolean;
   error: string | null;
+  /** The plan's default chord for this action. */
+  isDefault: boolean;
 };
 export type ShortcutsView = { os: "macos" | "windows"; bindings: Binding[] };
 
@@ -85,7 +87,18 @@ const editable = (target: EventTarget | null) =>
     (target instanceof HTMLInputElement && TEXT_INPUTS.includes(target.type)));
 
 /** With the command modifier these move or delete by word and line in a text field. */
-const MOVING = ["Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
+const MOVING = [
+  "Backspace",
+  "Delete",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+];
 
 /**
  * Whether `chord` belongs to text editing where the key went: in a text field, the platform's

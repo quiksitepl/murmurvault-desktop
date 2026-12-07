@@ -41,6 +41,7 @@ const binding = (action: Action, c: Chord, global = false, label = c.key): Bindi
   label,
   global,
   registered: true,
+  isDefault: true,
   error: null,
 });
 const macView = (): ShortcutsView => ({
@@ -218,6 +219,24 @@ describe("ShortcutsDialog", () => {
     expect(calls("shortcuts_reset")).toHaveLength(1);
     expect(w.find("[data-test=not-registered]").exists()).toBe(false);
     w.unmount();
+  });
+
+  it("says when reset kept a custom global chord, and keeps the app behind it inert", async () => {
+    const app = document.createElement("div");
+    app.id = "app";
+    document.body.appendChild(app);
+    const kept = macView();
+    kept.bindings[1] = { ...kept.bindings[1]!, label: "⌃⌘J", isDefault: false };
+    invoke.mockImplementation(async (cmd: string) => (cmd === "shortcuts_reset" ? kept : macView()));
+    const w = mount(ShortcutsDialog, { attachTo: document.body, global: { stubs: { teleport: true } } });
+    await flushPromises();
+    expect(app.inert).toBe(true);
+    await w.get("[data-test=shortcuts-reset]").trigger("click");
+    await flushPromises();
+    expect(w.get("[data-test=shortcut-palette] [data-test=shortcut-error]").text()).toMatch(/kept/);
+    w.unmount();
+    expect(app.inert).toBe(false);
+    app.remove();
   });
 });
 
