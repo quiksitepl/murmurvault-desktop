@@ -515,9 +515,18 @@ impl Cache {
 
     /// After a commit: bring the keyring up to date under the connection
     /// lock (`conn`), then release it and announce what changed.
-    fn publish(&self, conn: std::sync::MutexGuard<'_, Connection>, touched: Touched, narrowed: &[VaultRef]) {
+    fn publish(
+        &self,
+        conn: std::sync::MutexGuard<'_, Connection>,
+        touched: Touched,
+        narrowed: &[VaultRef],
+        removed: &[VaultRef],
+    ) {
         let Some(keyring) = self.keyring.get() else { return };
         let mut changes = Vec::new();
+        for r in removed {
+            changes.extend(keyring.evict_quiet(*r, crate::LockReason::Removed));
+        }
         for r in narrowed {
             changes.extend(keyring.invalidate_quiet(*r));
         }
@@ -1039,7 +1048,11 @@ impl Cache {
             .into_iter()
             .chain(matches!(team, TeamList::Rows(_) | TeamList::Off).then_some(VaultKind::Team))
             .collect();
-        let settled: Vec<VaultRef> = {
+        // A denial that came after this list was asked for (its barrier
+        // puts the vault in `skip`) isn't settled by it: the list is older
+        // for that vault and proves no access. It stays denied, rows and
+        // all, until a newer answer settles or removes it.
+        let (settled, held_back): (Vec<VaultRef>, Vec<VaultRef>) = {
             let d = self.denied();
             let mut held = Vec::new();
             for &kind in &covered {
@@ -1053,7 +1066,7 @@ impl Cache {
                     }
                 }
             }
-            held
+            held.into_iter().partition(|r| !skip.contains(r))
         };
         for r in &settled {
             Self::invalidate_ref(&tx, *r)?;
@@ -1069,9 +1082,11 @@ impl Cache {
             for kind in covered {
                 d.settle_kind(kind);
             }
+            // Kept denied by name, also those only a whole-kind denial held.
+            d.tainted.extend(held_back);
         });
         self.purge(&conn, true);
-        self.publish(conn, Touched::All, &narrowed);
+        self.publish(conn, Touched::All, &narrowed, &removed);
         Ok(ListWrite {
             removed,
             written,
@@ -1096,7 +1111,7 @@ impl Cache {
             d.tainted.retain(|r| r.kind != VaultKind::Team);
         });
         self.purge(&conn, !removed.is_empty());
-        self.publish(conn, Touched::All, &[]);
+        self.publish(conn, Touched::All, &[], &removed);
         Ok(removed)
     }
 
@@ -1129,7 +1144,7 @@ impl Cache {
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
         let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Private, &items, skip)?;
         tx.commit()?;
-        self.publish(conn, Touched::All, &narrowed);
+        self.publish(conn, Touched::All, &narrowed, &removed);
         Ok(removed)
     }
 
@@ -1140,7 +1155,7 @@ impl Cache {
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
         let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Team, &items, skip)?;
         tx.commit()?;
-        self.publish(conn, Touched::All, &narrowed);
+        self.publish(conn, Touched::All, &narrowed, &removed);
         Ok(removed)
     }
 
@@ -1157,7 +1172,10 @@ impl Cache {
             d.exempt.remove(&r);
         });
         self.purge(&conn, true);
-        self.publish(conn, Touched::Vault(r), &[]);
+        // Locked, and unlocks of it in flight superseded, in this commit: a
+        // vault that comes back (a fresh list, a new unlock) is never hit by
+        // a late lock of the removed one.
+        self.publish(conn, Touched::Vault(r), &[], &[r]);
         Ok(n > 0)
     }
 
@@ -1251,7 +1269,7 @@ impl Cache {
         // drop whatever it no longer offers): it settles a denial.
         self.lift(|d| d.settle_vault(r));
         self.purge(&conn, deleted);
-        self.publish(conn, Touched::Vault(r), &[]);
+        self.publish(conn, Touched::Vault(r), &[], &[]);
         Ok(true)
     }
 
@@ -1329,7 +1347,7 @@ impl Cache {
         // A busy checkpoint (a reader holding an old snapshot) leaves them
         // there, so the wipe counts as failed and is retried.
         let busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0));
-        self.publish(conn, Touched::All, &[]);
+        self.publish(conn, Touched::All, &[], &[]);
         if busy? != 0 {
             return Err(CacheError::Query);
         }
@@ -1735,8 +1753,10 @@ pub(crate) mod tests {
         assert_eq!(items(), 1, "visible as soon as the commit returns");
         c.apply_sync(&sync(v.clone(), vec![], vec![], Some("c2")), 2).unwrap();
         assert_eq!(items(), 0, "a deleted entry is gone as soon as the commit returns");
+        let pending = k.begin(r);
         c.remove_vault(r).unwrap();
         assert!(!k.is_unlocked(r), "a removed vault locks with the commit");
+        assert!(!k.is_current(pending), "and unlocks of it in flight are superseded");
     }
 
     #[test]
@@ -1850,8 +1870,10 @@ pub(crate) mod tests {
         c.apply_team_sync(&held, 3).unwrap();
         assert_eq!(c.snapshot(r).unwrap().unwrap().rows.len(), 2);
 
-        // A 404 whose delete fails hides it until a removal commits; a list
-        // skipped for it (a newer answer is out) doesn't bring it back.
+        // A 404 whose delete fails hides it until a removal commits or a
+        // newer answer settles it. A list asked before the 404 (its barrier
+        // skips the vault) proves nothing: the vault stays hidden, with its
+        // passphrase wrap out of reach.
         c.fail_changes("team_vaults");
         assert!(c.remove_vault(r).is_err());
         c.deny_vault(r);
@@ -1864,6 +1886,21 @@ pub(crate) mod tests {
             &HashSet::from([r]),
         )
         .unwrap();
+        assert!(c.snapshot(r).unwrap().is_none(), "an older list keeps the denial");
+        // A whole-kind denial too: the older list settles the kind, not
+        // this vault.
+        c.deny_team();
+        c.write_lists(
+            "o",
+            None,
+            TeamList::Rows(std::slice::from_ref(&tv)),
+            &HashSet::from([r]),
+        )
+        .unwrap();
+        assert!(c.snapshot(r).unwrap().is_none(), "still denied by name");
+        // A list asked after the 404 settles it, without its old rows.
+        c.write_lists("o", None, TeamList::Rows(std::slice::from_ref(&tv)), &none)
+            .unwrap();
         assert!(
             c.snapshot(r).unwrap().unwrap().rows.is_empty(),
             "settled without its old rows"

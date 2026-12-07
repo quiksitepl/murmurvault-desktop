@@ -26,6 +26,14 @@
 //! tracking notifications, means no dropped notification can leave unlocks
 //! refused (or allowed) for the rest of the run. A state that can't be read
 //! refuses.
+//!
+//! Sleep is the exception: the session stays open as the system goes to
+//! sleep, so the sleep notice closes unlock admission before it locks, and
+//! the wake notice locks again before it reopens it. An unlock between the
+//! two is refused instead of leaving a key resident through the sleep.
+
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use murmurvault_vault::LockReason;
 use tauri::{AppHandle, Runtime};
@@ -42,7 +50,35 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
 /// open. Checked after the unlock takes its ticket (a lock notified later
 /// supersedes the ticket) and again under the locks its key goes in under.
 pub fn ready() -> bool {
-    allows(imp::ready(), imp::session_open())
+    !asleep() && allows(imp::ready(), imp::session_open())
+}
+
+/// When the sleep notice came (`None`: awake). Bounded by [`SLEEP_HOLD`] so
+/// a wake notice that never comes (a suspend that failed without one) can't
+/// refuse unlocks for the rest of the run.
+static SLEEPING: Mutex<Option<Instant>> = Mutex::new(None);
+/// Longer than any system takes from the sleep notice to sleeping.
+const SLEEP_HOLD: Duration = Duration::from_secs(60);
+
+fn asleep() -> bool {
+    SLEEPING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|since| since.elapsed() < SLEEP_HOLD)
+}
+
+/// The system is going to sleep: admission closes first, then every vault
+/// locks (which supersedes unlocks in flight), so no unlock lands between.
+fn going_to_sleep(on_lock: impl Fn(LockReason)) {
+    *SLEEPING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    on_lock(LockReason::Sleep);
+}
+
+/// The system woke: lock again (a key let through as it went to sleep),
+/// then reopen admission.
+fn woke(on_lock: impl Fn(LockReason)) {
+    on_lock(LockReason::Sleep);
+    *SLEEPING.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// [`ready`] from its parts. `open`: `None` when the OS state couldn't be
@@ -152,9 +188,8 @@ mod imp {
         std::mem::forget(observer);
     }
 
-    fn observe(center: &NSNotificationCenter, name: &NSString, on_lock: &Arc<OnLock>, reason: LockReason) {
-        let on_lock = on_lock.clone();
-        let block = RcBlock::new(move |_: NonNull<NSNotification>| on_lock(reason));
+    fn observe(center: &NSNotificationCenter, name: &NSString, action: impl Fn() + 'static) {
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| action());
         // SAFETY: no object filter, no queue (delivered on the posting
         // thread), and the block only calls a Send + Sync closure.
         let token = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
@@ -178,11 +213,14 @@ mod imp {
                 NSWorkspaceSessionDidResignActiveNotification,
             )
         };
-        observe(&workspace, sleep, &on_lock, LockReason::Sleep);
+        let l = on_lock.clone();
+        observe(&workspace, sleep, move || super::going_to_sleep(|r| l(r)));
         // Wake too: an unlock let through as the system went to sleep (the
         // screen not locked yet) must not stay resident.
-        observe(&workspace, wake, &on_lock, LockReason::Sleep);
-        observe(&workspace, resign, &on_lock, LockReason::SessionSwitch);
+        let l = on_lock.clone();
+        observe(&workspace, wake, move || super::woke(|r| l(r)));
+        let l = on_lock.clone();
+        observe(&workspace, resign, move || l(LockReason::SessionSwitch));
     }
 }
 
@@ -371,9 +409,8 @@ mod imp {
             // Resume too: a critical suspend (battery, thermal) skips the
             // suspend notice, and an unlock let through as the system went
             // to sleep must not stay resident.
-            WM_POWERBROADCAST if matches!(wparam.0 as u32, PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC) => {
-                fire(LockReason::Sleep)
-            }
+            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => super::going_to_sleep(fire),
+            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => super::woke(fire),
             // SAFETY: `hwnd` is the window this procedure serves.
             WM_TIMER if wparam.0 == RETRY_TIMER => unsafe { register(hwnd) },
             _ => {}
@@ -461,6 +498,24 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_unlock_between_the_sleep_and_wake_notices() {
+        let order = Mutex::new(Vec::new());
+        going_to_sleep(|r| order.lock().unwrap().push((r, asleep())));
+        assert!(asleep(), "admission closed until wake");
+        woke(|r| order.lock().unwrap().push((r, asleep())));
+        assert!(!asleep());
+        assert_eq!(
+            *order.lock().unwrap(),
+            [(LockReason::Sleep, true), (LockReason::Sleep, true)],
+            "closed before the sleep lock, reopened after the wake lock"
+        );
+        // A wake notice that never comes holds admission only so long.
+        *SLEEPING.lock().unwrap() = Instant::now().checked_sub(SLEEP_HOLD);
+        assert!(!asleep());
+        *SLEEPING.lock().unwrap() = None;
+    }
 
     #[test]
     fn an_unlock_needs_the_watcher_and_an_open_session() {

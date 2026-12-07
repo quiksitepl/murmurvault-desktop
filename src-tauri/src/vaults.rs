@@ -185,10 +185,9 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
 
     let cache = store.cache.clone();
     let syncer = Arc::new(Syncer::new(session.clone(), cache.clone(), ApiRemote(session.clone())));
-    let removed = keyring.clone();
-    syncer.add_on_removed(move |r| {
-        removed.lock(r, LockReason::Removed);
-    });
+    // Removals lock their vault in the cache commit itself (below), not in
+    // a hook after it: a hook running late could lock a fresh unlock of a
+    // vault that came back meanwhile.
     // Every commit brings the unlocked vaults up to date under the cache
     // lock, before the UI hears of it.
     cache.attach_keyring(keyring.clone());
