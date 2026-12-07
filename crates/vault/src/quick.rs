@@ -128,6 +128,23 @@ fn derive_in(secret: &[u8], e: &Enrolment, owner: &str) -> Result<LockedKey, Unl
 struct Book {
     owner: String,
     entries: Vec<Enrolment>,
+    /// OS key names that may exist without an enrolment and are to be
+    /// deleted: a key being created (until `put` stores it), and keys of
+    /// dropped enrolments (until their deletion is confirmed). Kept so a
+    /// crash or a failed delete never loses a name: Windows Hello can't list
+    /// an app's keys, so a lost name is a key left behind.
+    #[serde(default)]
+    doomed: Vec<String>,
+}
+
+impl Book {
+    fn doom(&mut self, names: impl IntoIterator<Item = String>) {
+        for n in names {
+            if !self.doomed.contains(&n) {
+                self.doomed.push(n);
+            }
+        }
+    }
 }
 
 /// The enrolments file. Every change rewrites it whole (temp file, fsync,
@@ -159,7 +176,7 @@ impl QuickStore {
     }
 
     fn write(&self, book: &Book) -> std::io::Result<()> {
-        if book.entries.is_empty() {
+        if book.entries.is_empty() && book.doomed.is_empty() {
             return remove(&self.path);
         }
         let json = serde_json::to_vec(book).map_err(std::io::Error::other)?;
@@ -203,9 +220,49 @@ impl QuickStore {
         let (gone, kept): (Vec<_>, Vec<_>) = book.entries.into_iter().partition(|x| x.vault == e.vault);
         displaced.extend(gone.into_iter().filter(|x| x.key_name != e.key_name));
         book.entries = kept;
+        book.doomed.retain(|n| *n != e.key_name);
+        book.doom(displaced.iter().map(|x| x.key_name.clone()));
         book.entries.push(e);
         self.write(&book)?;
         Ok(displaced)
+    }
+
+    /// Note `name` before its OS key is created: until [`Self::put`] stores
+    /// an enrolment with it, it is a key to delete.
+    pub fn reserve(&self, name: &str) -> std::io::Result<()> {
+        let _g = self.guard();
+        let mut book = self.read();
+        book.doom([name.to_string()]);
+        self.write(&book)
+    }
+
+    /// Drop whatever uses OS key `name` (an enrolment stored by a `put` that
+    /// reported a failure) and note the key for deletion.
+    pub fn abandon(&self, name: &str) -> std::io::Result<()> {
+        let _g = self.guard();
+        let mut book = self.read();
+        book.entries.retain(|e| e.key_name != name);
+        book.doom([name.to_string()]);
+        self.write(&book)
+    }
+
+    /// The OS keys waiting to be deleted (left by a crash or a failed
+    /// delete), for a retry.
+    pub fn doomed(&self) -> Vec<String> {
+        let _g = self.guard();
+        self.read().doomed
+    }
+
+    /// `names`' OS keys are deleted: forget them.
+    pub fn deleted(&self, names: &[String]) -> std::io::Result<()> {
+        let _g = self.guard();
+        let mut book = self.read();
+        let before = book.doomed.len();
+        book.doomed.retain(|n| !names.contains(n));
+        if book.doomed.len() == before {
+            return Ok(());
+        }
+        self.write(&book)
     }
 
     /// Drop `owner`'s enrolments that `drop` picks. Returns them.
@@ -220,6 +277,7 @@ impl QuickStore {
             return Ok(gone);
         }
         book.entries = kept;
+        book.doom(gone.iter().map(|e| e.key_name.clone()));
         self.write(&book)?;
         Ok(gone)
     }
@@ -229,14 +287,16 @@ impl QuickStore {
     }
 
     /// Account wipe: every enrolment, of any session, and the file. Returns
-    /// the enrolments (for their OS keys) whether or not the file could be
-    /// removed, and how removing it went.
-    pub fn wipe(&self) -> (Vec<Enrolment>, std::io::Result<()>) {
+    /// every OS key name it knew (enrolments and doomed keys) whether or not
+    /// the file could be removed, and how removing it went.
+    pub fn wipe(&self) -> (Vec<String>, std::io::Result<()>) {
         let _g = self.guard();
-        let entries = self.read().entries;
+        let book = self.read();
+        let mut names: Vec<String> = book.entries.into_iter().map(|e| e.key_name).collect();
+        names.extend(book.doomed);
         let removed = remove(&self.path);
         let _ = remove(&with_suffix(&self.path, ".tmp"));
-        (entries, removed)
+        (names, removed)
     }
 }
 
@@ -348,6 +408,10 @@ mod tests {
         assert!(store.list("o1").is_empty());
         assert_eq!(store.remove("o1", a).unwrap().len(), 0, "not this session's");
         assert_eq!(store.remove("o2", a).unwrap().len(), 1);
+        // Every dropped enrolment's key waits in the book until deleted.
+        let doomed = store.doomed();
+        assert_eq!(doomed.len(), 4, "replaced, two displaced, removed");
+        store.deleted(&doomed).unwrap();
         assert!(!dir.join("quick.json").exists(), "an empty book is no file");
         store.put("o2", enrolment("o2", b, &key, &[1; 32])).unwrap();
         let (wiped, removed) = store.wipe();
@@ -355,6 +419,32 @@ mod tests {
         assert_eq!(wiped.len(), 1);
         assert!(!dir.join("quick.json").exists());
         assert!(store.list("o2").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_name_is_kept_until_stored_or_deleted() {
+        let (store, dir) = temp_store("doomed");
+        let key = Key32::from_bytes([5; 32]);
+        let a = VaultRef::private(1);
+        // Reserved before the OS key exists: a crash here leaves the name.
+        let e = enrolment("o1", a, &key, &[1; 32]);
+        store.reserve(&e.key_name).unwrap();
+        assert_eq!(store.doomed(), vec![e.key_name.clone()]);
+        assert!(store.list("o1").is_empty());
+        // Stored: no longer doomed.
+        let name = e.key_name.clone();
+        store.put("o1", e).unwrap();
+        assert!(store.doomed().is_empty());
+        // A put that reported a failure after writing: abandoned, doomed.
+        store.abandon(&name).unwrap();
+        assert!(store.list("o1").is_empty());
+        assert_eq!(store.doomed(), vec![name.clone()]);
+        // A sign-out names it too, even with no enrolment left.
+        let (wiped, removed) = store.wipe();
+        removed.unwrap();
+        assert_eq!(wiped, vec![name]);
+        assert!(!dir.join("quick.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -49,9 +49,25 @@ pub struct Assertion(*mut WEBAUTHN_ASSERTION);
 
 impl Drop for Assertion {
     fn drop(&mut self) {
+        let a = self.0;
         // SAFETY: a non-null assertion from WebAuthNAuthenticatorGetAssertion,
-        // freed exactly once.
-        unsafe { WebAuthNFreeAssertion(self.0) };
+        // freed exactly once. Its hmac-secret buffers (the PRF output) are
+        // zeroed first, whether or not it was read: read by `dwVersion` the
+        // same way as `read`, each buffer bounded.
+        unsafe {
+            if addr_of!((*a).dwVersion).read() >= WEBAUTHN_ASSERTION_VERSION_3 {
+                let secret = addr_of!((*a).pHmacSecret).read();
+                if !secret.is_null() {
+                    let salt = secret.read();
+                    for (p, len) in [(salt.pbFirst, salt.cbFirst), (salt.pbSecond, salt.cbSecond)] {
+                        if buffer(p, len, MAX_HMAC_OUTPUT).is_some() {
+                            std::slice::from_raw_parts_mut(p, len as usize).zeroize();
+                        }
+                    }
+                }
+            }
+            WebAuthNFreeAssertion(a);
+        }
     }
 }
 
@@ -78,9 +94,8 @@ unsafe fn buffer<'a>(ptr: *const u8, len: u32, max: u32) -> Option<&'a [u8]> {
 
 impl Assertion {
     /// Read the credential id and the PRF output. Fields the assertion's
-    /// `dwVersion` doesn't cover are never touched.
-    /// Takes the assertion: the DLL's PRF buffer is zeroed by the read, so
-    /// there is no second one. Freed when this returns.
+    /// `dwVersion` doesn't cover are never touched. Takes the assertion:
+    /// it is zeroed and freed (on drop) when this returns, on every path.
     pub fn read(self) -> Result<Read, AuthError> {
         let a = self.0;
         // SAFETY: `a` is non-null (checked on construction) and every
@@ -105,12 +120,6 @@ impl Assertion {
                     if let Some(first) = buffer(salt.pbFirst, salt.cbFirst, MAX_HMAC_OUTPUT) {
                         if first.len() == PRF_LEN {
                             prf = Some(Zeroizing::new(first.to_vec()));
-                        }
-                    }
-                    // The DLL's copies go before they are freed.
-                    for (p, len) in [(salt.pbFirst, salt.cbFirst), (salt.pbSecond, salt.cbSecond)] {
-                        if buffer(p, len, MAX_HMAC_OUTPUT).is_some() {
-                            std::slice::from_raw_parts_mut(p, len as usize).zeroize();
                         }
                     }
                 }
@@ -350,7 +359,8 @@ fn sign(credential: &KeyCredential, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, A
     Ok(out)
 }
 
-/// Create the Hello key for `name` (replacing one of that name) and sign
+/// Create the Hello key for `name` (names are new per enrolment;
+/// `ReplaceExisting` only as a defence) and sign
 /// a fresh random challenge with it. Hello may prompt twice (create, sign).
 pub fn quick_enrol(name: &str) -> Result<Enrolled, AuthError> {
     let fail = |_| AuthError::Failed;

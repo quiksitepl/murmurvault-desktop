@@ -49,33 +49,43 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     let wipe = store.clone();
     let handle = app.clone();
     account.session.add_wiper("quick-unlock", move || {
-        let (gone, removed) = wipe.wipe();
+        let (names, removed) = wipe.wipe();
         // The OS keys after the file, and even when the file couldn't go
         // (the wiper is retried; the keys it named would be lost). Off this
         // thread (the wiper holds the session lock; Hello waits on WinRT),
         // best effort.
-        let names: Vec<String> = gone.into_iter().map(|e| e.key_name).collect();
         let app = handle.clone();
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("quick-unlock-wipe".into())
-            .spawn(move || native_auth::quick_delete(&app, &names, true));
+            .spawn(move || native_auth::quick_delete(&app, &names, true))
+            .map_err(|_| ())?;
         removed.map_err(|_| ())
     });
+    // Keys a crash or a failed delete left behind.
+    forget_names(app, &store, store.doomed());
     app.manage(QuickUnlock { store });
     Ok(())
 }
 
 /// Delete OS keys of dropped enrolments, off the caller's thread.
-fn forget_keys<R: Runtime>(app: &AppHandle<R>, gone: Vec<Enrolment>) {
-    forget_names(app, gone.into_iter().map(|e| e.key_name).collect());
+fn forget_keys<R: Runtime>(app: &AppHandle<R>, store: &Arc<QuickStore>, gone: Vec<Enrolment>) {
+    forget_names(app, store, gone.into_iter().map(|e| e.key_name).collect());
 }
 
-fn forget_names<R: Runtime>(app: &AppHandle<R>, names: Vec<String>) {
+/// Delete the OS keys `names` (doomed in the store), off the caller's
+/// thread; each one deleted is forgotten, the rest wait for the next start.
+fn forget_names<R: Runtime>(app: &AppHandle<R>, store: &Arc<QuickStore>, names: Vec<String>) {
     if names.is_empty() {
         return;
     }
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || native_auth::quick_delete(&app, &names, false));
+    let (app, store) = (app.clone(), store.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let deleted: Vec<String> = names
+            .into_iter()
+            .filter(|n| native_auth::quick_delete(&app, std::slice::from_ref(n), false))
+            .collect();
+        let _ = store.deleted(&deleted);
+    });
 }
 
 /// Drop the session's enrolments of vaults the cache no longer holds
@@ -110,7 +120,7 @@ pub fn on_vaults_change<R: Runtime>(app: &AppHandle<R>, change: &Change) {
             })
             .flatten()
             .unwrap_or_default();
-        forget_keys(&app, gone);
+        forget_keys(&app, &quick.store, gone);
     });
 }
 
@@ -191,11 +201,19 @@ pub async fn vault_quick_unlock_enable<R: Runtime>(
     }
     let _one = ceremony()?;
     let name = quick::key_name(&owner, vault);
+    // Noted before the key exists, so no crash can leave it unnamed.
+    quick.store.reserve(&name).map_err(|_| code("E_QUICK_FAILED"))?;
     let (a, n, why) = (app.clone(), name.clone(), reason(&prompt));
-    let enrolled = tauri::async_runtime::spawn_blocking(move || native_auth::quick_enrol(&a, &n, &why))
-        .await
-        .map_err(|_| code("E_QUICK_FAILED"))?
-        .map_err(quick_error)?;
+    let enrolled = match tauri::async_runtime::spawn_blocking(move || native_auth::quick_enrol(&a, &n, &why)).await {
+        Ok(Ok(enrolled)) => enrolled,
+        failed => {
+            forget_names(&app, &quick.store, vec![name]);
+            return Err(match failed {
+                Ok(Err(e)) => quick_error(e),
+                _ => code("E_QUICK_FAILED"),
+            });
+        }
+    };
     // Wrapped and stored under the session it began in, with the key of
     // the same unlock: a sign-out's wipe can't interleave.
     // Keyring events (an idle lock found by `with_key_at`) go out after the
@@ -223,12 +241,14 @@ pub async fn vault_quick_unlock_enable<R: Runtime>(
     drop(enrolled);
     match stored.unwrap_or_else(|| Err(locked())) {
         Ok(displaced) => {
-            forget_keys(&app, displaced);
+            forget_keys(&app, &quick.store, displaced);
             Ok(())
         }
         Err(e) => {
-            // Nothing stored: the new OS key opens nothing; remove it.
-            forget_names(&app, vec![name]);
+            // Not stored, or stored by a write that then failed: whatever
+            // uses the new OS key goes, then the key.
+            let _ = quick.store.abandon(&name);
+            forget_names(&app, &quick.store, vec![name]);
             Err(e)
         }
     }
@@ -245,7 +265,7 @@ pub async fn vault_quick_unlock_disable<R: Runtime>(
 ) -> Result<(), CommandError> {
     let (_, owner) = owner_of(&vaults).ok_or_else(locked)?;
     let gone = quick.store.remove(&owner, vault).map_err(|_| code("E_QUICK_FAILED"))?;
-    forget_keys(&app, gone);
+    forget_keys(&app, &quick.store, gone);
     Ok(())
 }
 
@@ -270,7 +290,7 @@ pub async fn vault_unlock_quick<R: Runtime>(
         .ok_or_else(|| code("E_QUICK_NOT_SET_UP"))?;
     let drop_enrolment = || {
         if let Ok(gone) = quick.store.remove(&owner, vault) {
-            forget_keys(&app, gone);
+            forget_keys(&app, &quick.store, gone);
         }
     };
     let Ok(material) = from_b64(&enrolment.material) else {
