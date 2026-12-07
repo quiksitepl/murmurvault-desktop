@@ -69,13 +69,14 @@ pub fn forward_events<R: Runtime>(app: &AppHandle<R>, keyring: &Keyring) {
     keyring.set_on_change(move |change: KeyringChange| {
         // A value copied from a vault doesn't outlive its unlock. The lock
         // may be announced late (after a re-unlock and a new copy): only a
-        // copy whose unlock is over is cleared.
-        if let KeyringChange::Locked { vault, .. } = change {
-            let vaults = handle.try_state::<Vaults>();
-            crate::clipboard::clear_from(vault, |unlock| {
-                vaults.as_ref().is_some_and(|v| v.keyring.unlocked_at(vault, unlock))
-            });
-        }
+        // copy whose unlock is over is cleared. A replacing unlock (a second
+        // one admitted before the first finished) ends the first without a
+        // lock, so it is checked too.
+        let (KeyringChange::Locked { vault, .. } | KeyringChange::Unlocked { vault }) = change;
+        let vaults = handle.try_state::<Vaults>();
+        crate::clipboard::clear_from(vault, |unlock| {
+            vaults.as_ref().is_some_and(|v| v.keyring.unlocked_at(vault, unlock))
+        });
         let _ = handle.emit(KEYRING_EVENT, change);
     });
 }

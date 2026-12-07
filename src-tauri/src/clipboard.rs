@@ -404,7 +404,13 @@ mod imp {
         window: Option<&WebviewWindow<R>>,
         still_wanted: impl FnOnce() -> bool,
     ) -> Result<Staged, String> {
-        let hwnd = window.map(hwnd_of).transpose()?;
+        // Opened without an owner, the clipboard would be emptied and then
+        // refuse the value: the user's previous contents lost for nothing.
+        let hwnd = hwnd_of(window.ok_or("E_WINDOW")?)?;
+        if hwnd.is_invalid() {
+            return Err("E_WINDOW".into());
+        }
+        let hwnd = Some(hwnd);
         let formats = Formats::register()?;
         // SAFETY: plain Win32 clipboard call; closed by `finish` or `drop`.
         unsafe { OpenClipboard(hwnd) }.map_err(|e| format!("E_OPEN_CLIPBOARD {e}"))?;
