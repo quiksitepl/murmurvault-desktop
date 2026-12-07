@@ -28,10 +28,11 @@ use crate::vaults::Vaults;
 
 /// The palette window's label (`tauri.conf.json`, `capabilities/palette.json`).
 pub const LABEL: &str = "palette";
-/// Sent to the palette when it opens: `{ query: string | null }` (a query
-/// to start with, e.g. a window title from auto-type; `null`: empty).
+/// Sent to the palette when it opens: [`View`] (the opening's generation and
+/// a query to start with, e.g. a window title from auto-type).
 pub const OPENED_EVENT: &str = "palette-opened";
-/// Sent to the palette when it closes: it drops its query and results.
+/// Sent to the palette when it closes, `{ generation }`: it drops its query
+/// and results.
 pub const CLOSED_EVENT: &str = "palette-closed";
 
 /// The window's size in logical pixels (as in `tauri.conf.json`).
@@ -52,6 +53,19 @@ struct Inner {
     previous: Option<Frontmost>,
     /// The query it opened with, for a webview that missed `palette-opened`.
     query: Option<String>,
+    /// The palette window has focus, as its `Focused` events say. Kept here
+    /// rather than asked of the window: on Windows the focus sits in the
+    /// WebView2 child, and the top-level window reports itself unfocused.
+    focused: bool,
+}
+
+/// How a close ended: where focus may go back to, and whether the palette
+/// was in front (only then may it hand focus on).
+#[derive(Debug, PartialEq, Eq)]
+struct Closed {
+    previous: Option<Frontmost>,
+    in_front: bool,
+    generation: u64,
 }
 
 impl Inner {
@@ -64,16 +78,26 @@ impl Inner {
         self.generation
     }
 
-    /// Closes it: where focus may go back to. `None` when it was not open
-    /// (a second close does nothing).
-    fn closed(&mut self) -> Option<Option<Frontmost>> {
+    /// Closes it. `None` when it was not open (a second close does nothing).
+    fn closed(&mut self) -> Option<Closed> {
         if !self.open {
             return None;
         }
         self.open = false;
         self.generation += 1;
         self.query = None;
-        Some(self.previous.take())
+        Some(Closed {
+            previous: self.previous.take(),
+            in_front: self.focused,
+            generation: self.generation,
+        })
+    }
+
+    fn view(&self) -> View {
+        View {
+            generation: self.generation,
+            query: self.query.clone(),
+        }
     }
 
     /// Still the opening `generation`.
@@ -96,6 +120,18 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
     app.manage(Palette::default());
 }
 
+/// The palette window gained or lost focus (its `Focused` events). Losing
+/// it (a click elsewhere) closes the palette without moving focus again.
+pub fn focus_changed<R: Runtime>(app: &AppHandle<R>, focused: bool) {
+    let Some(state) = app.try_state::<Palette>() else {
+        return;
+    };
+    state.slot().focused = focused;
+    if !focused {
+        close(app, false);
+    }
+}
+
 /// The palette chord: open the palette; when it is open and in front, close
 /// it (focus back to the previous app); when it is open but something else
 /// took focus without closing it (Windows' foreground lock can refuse
@@ -104,15 +140,27 @@ pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
     let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return;
     };
-    let open = state.slot().open;
+    let (open, focused) = {
+        let inner = state.slot();
+        (inner.open, inner.focused)
+    };
     if !open {
         open_with(app, None);
-    } else if window.is_focused().unwrap_or(false) {
+    } else if focused {
         close(app, true);
     } else {
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+/// What the palette shows (`palette-opened`, `palette_state`).
+#[derive(Debug, Clone, Serialize)]
+pub struct View {
+    /// The opening it belongs to: the page ignores anything older than
+    /// what it has already seen.
+    pub generation: u64,
+    pub query: Option<String>,
 }
 
 /// Open the palette with `query` (or empty). The app in front is read
@@ -122,11 +170,15 @@ pub fn open_with<R: Runtime>(app: &AppHandle<R>, query: Option<String>) {
         return;
     };
     let previous = focus::frontmost().filter(|f| !f.is_own());
-    state.slot().opened(previous, query.clone());
+    let view = {
+        let mut inner = state.slot();
+        inner.opened(previous, query);
+        inner.view()
+    };
     place_under_cursor(app, &window);
     let _ = window.show();
     let _ = window.set_focus();
-    let _ = app.emit_to(LABEL, OPENED_EVENT, serde_json::json!({ "query": query }));
+    let _ = app.emit_to(LABEL, OPENED_EVENT, view);
 }
 
 /// Centre the window horizontally on the monitor under the cursor, a
@@ -155,17 +207,21 @@ pub fn close<R: Runtime>(app: &AppHandle<R>, restore: bool) {
     let Some(state) = app.try_state::<Palette>() else {
         return;
     };
-    let Some(previous) = state.slot().closed() else {
+    let Some(closed) = state.slot().closed() else {
         return;
     };
-    let _ = app.emit_to(LABEL, CLOSED_EVENT, ());
+    let _ = app.emit_to(
+        LABEL,
+        CLOSED_EVENT,
+        serde_json::json!({ "generation": closed.generation }),
+    );
     let handle = app.clone();
+    let restore = restore && closed.in_front;
+    let previous = closed.previous;
     // On the main thread (AppKit), in this order: the previous app comes
     // back while the palette still has focus, then the palette hides.
     let _ = app.run_on_main_thread(move || {
         let window = handle.get_webview_window(LABEL);
-        let in_front = window.as_ref().and_then(|w| w.is_focused().ok()).unwrap_or(false);
-        let restore = restore && in_front;
         let restored = restore && previous.is_some_and(|p| p.restore());
         if let Some(window) = window {
             let _ = window.hide();
@@ -186,12 +242,13 @@ pub fn close<R: Runtime>(app: &AppHandle<R>, restore: bool) {
     });
 }
 
-/// Whether the palette is open, and the query it opened with: for a
-/// webview that loaded after `palette-opened` was sent.
+/// Whether the palette is open, and what it shows: for a webview that
+/// loaded after `palette-opened` was sent.
 #[derive(Debug, Serialize)]
 pub struct PaletteState {
     pub open: bool,
-    pub query: Option<String>,
+    #[serde(flatten)]
+    pub view: View,
 }
 
 #[tauri::command]
@@ -199,7 +256,7 @@ pub fn palette_state(palette: State<'_, Palette>) -> PaletteState {
     let inner = palette.slot();
     PaletteState {
         open: inner.open,
-        query: inner.query.clone(),
+        view: inner.view(),
     }
 }
 
@@ -398,11 +455,16 @@ mod tests {
     fn opening_and_closing() {
         let mut inner = Inner::default();
         assert_eq!(inner.closed(), None, "closing a closed palette does nothing");
-        let previous = Frontmost::for_tests(42);
-        let first = inner.opened(Some(previous), Some("title".into()));
+        let previous = focus::frontmost();
+        let first = inner.opened(previous, Some("title".into()));
         assert!(inner.is_open_as(first));
-        assert_eq!(inner.query.as_deref(), Some("title"));
-        assert_eq!(inner.closed(), Some(Some(previous)));
+        assert_eq!(inner.view().query.as_deref(), Some("title"));
+        assert_eq!(inner.view().generation, first);
+        inner.focused = true;
+        let closed = inner.closed().unwrap();
+        assert_eq!(closed.previous, previous);
+        assert!(closed.in_front);
+        assert!(closed.generation > first, "the close is newer than the opening");
         assert!(!inner.is_open_as(first), "work of a closed opening stops");
         assert_eq!(inner.query, None);
         // Blur after Escape: the second close finds nothing to hand back.
@@ -410,7 +472,10 @@ mod tests {
         let second = inner.opened(None, None);
         assert!(!inner.is_open_as(first), "nor does it resume in a later opening");
         assert!(inner.is_open_as(second));
-        assert_eq!(inner.closed(), Some(None));
+        inner.focused = false;
+        let closed = inner.closed().unwrap();
+        assert_eq!(closed.previous, None);
+        assert!(!closed.in_front, "not in front: focus is not handed on");
     }
 
     #[test]

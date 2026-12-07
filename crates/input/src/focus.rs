@@ -22,12 +22,6 @@ impl Frontmost {
         i64::from(self.pid) == i64::from(std::process::id())
     }
 
-    /// A value for tests elsewhere (no window).
-    #[doc(hidden)]
-    pub fn for_tests(pid: i32) -> Self {
-        Self { pid, window: 0 }
-    }
-
     /// Bring it back to the front. False when it is gone or the OS refused.
     /// macOS: call it on the main thread.
     pub fn restore(&self) -> bool {

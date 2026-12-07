@@ -52,7 +52,7 @@ afterEach(() => {
 const mountOpen = async (query: string | null = null) => {
   const w = mount(PaletteApp, { attachTo: document.body });
   await flushPromises();
-  emit("palette-opened", { query });
+  emit("palette-opened", { generation: 1, query });
   await flushPromises();
   return w;
 };
@@ -65,7 +65,7 @@ describe("PaletteApp", () => {
     await flushPromises();
     // Hidden at startup: nothing decrypted is asked for.
     expect(calls("palette_search")).toEqual([]);
-    emit("palette-opened", { query: null });
+    emit("palette-opened", { generation: 1, query: null });
     await flushPromises();
     expect(calls("palette_search")).toEqual([{ query: "" }]);
     expect(names(w)[0]).toContain("API");
@@ -74,7 +74,7 @@ describe("PaletteApp", () => {
     // The account's language.
     expect(w.text()).toContain("Kopiuj");
 
-    emit("palette-closed");
+    emit("palette-closed", { generation: 2 });
     await flushPromises();
     expect(w.findAll("[data-test=palette-hit]")).toHaveLength(0);
     expect((w.get("[data-test=palette-query]").element as HTMLInputElement).value).toBe("");
@@ -181,7 +181,7 @@ describe("PaletteApp", () => {
   });
 
   it("catches up when it was opened before it was listening", async () => {
-    let state = { open: true, query: "Mail" as string | null };
+    let state = { open: true, generation: 3, query: "Mail" as string | null };
     invoke.mockImplementation(async (cmd: string) => {
       if (cmd === "palette_state") return state;
       return cmd === "palette_search" ? results : null;
@@ -191,11 +191,57 @@ describe("PaletteApp", () => {
     expect(calls("palette_search")).toEqual([{ query: "Mail" }]);
     w.unmount();
     // Closed: a fresh page asks nothing.
-    state = { open: false, query: null };
+    state = { open: false, generation: 4, query: null };
     invoke.mockClear();
     mount(PaletteApp).unmount();
     await flushPromises();
     expect(calls("palette_search")).toEqual([]);
+  });
+
+  it("ignores stale openings and state answers", async () => {
+    let answer: (v: unknown) => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      // The catch-up answer arrives late, after the events below.
+      if (cmd === "palette_state") return new Promise((r) => (answer = r));
+      return cmd === "palette_search" ? results : null;
+    });
+    const w = mount(PaletteApp);
+    await flushPromises();
+    emit("palette-opened", { generation: 5, query: "a" });
+    emit("palette-closed", { generation: 6 });
+    // Opened (5) and closed (6) before the answer came: it stays closed.
+    answer({ open: true, generation: 5, query: "a" });
+    await flushPromises();
+    expect(calls("palette_search")).toEqual([{ query: "a" }]);
+    expect(w.findAll("[data-test=palette-hit]")).toHaveLength(0);
+    // A repeated event for an opening already handled starts nothing.
+    emit("palette-opened", { generation: 7, query: "b" });
+    emit("palette-opened", { generation: 7, query: "b" });
+    await flushPromises();
+    expect(calls("palette_search")).toEqual([{ query: "a" }, { query: "b" }]);
+    w.unmount();
+  });
+
+  it("drops a copy answer from an earlier opening", async () => {
+    Object.defineProperty(navigator, "userAgent", { value: "Macintosh", configurable: true });
+    let fail: (e: unknown) => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "palette_copy") return new Promise((_, reject) => (fail = reject));
+      return cmd === "palette_search" ? results : null;
+    });
+    const w = await mountOpen();
+    const root = w.get("[data-test=palette]");
+    await root.trigger("keydown", { key: "c", metaKey: true });
+    emit("palette-closed", { generation: 2 });
+    emit("palette-opened", { generation: 3, query: null });
+    await flushPromises();
+    // The new opening may copy at once; the old answer neither blocks it nor shows an error.
+    fail({ code: "E_SUPERSEDED", status: 0, message: null });
+    await flushPromises();
+    expect(w.find("[data-test=palette-error]").exists()).toBe(false);
+    await root.trigger("keydown", { key: "c", metaKey: true });
+    expect(calls("palette_copy")).toHaveLength(2);
+    w.unmount();
   });
 
   it("drops the listed hits when a search fails", async () => {

@@ -13,10 +13,11 @@ import {
   paletteOpenMain,
   paletteSearch,
   paletteState,
+  type PaletteView,
   type Standing,
 } from "../lib/palette";
 import { typeOf } from "../lib/secretTypes";
-import { onSessionChanged, sessionStatus } from "../lib/session";
+import { isCommandError, onSessionChanged, sessionStatus } from "../lib/session";
 import { onKeyringChanged } from "../lib/unlock";
 import { onVaultsChanged } from "../lib/vaults";
 import Icon from "../ui/Icon.vue";
@@ -39,6 +40,10 @@ const input = ref<HTMLInputElement | null>(null);
 const list = ref<HTMLElement | null>(null);
 const mod = isMac() ? "⌘" : "Ctrl+";
 let asked = 0;
+/** Bumped on every close: a copy answer from an earlier opening is dropped. */
+let copies = 0;
+/** The newest opening or close seen: older events and state answers are stale. */
+let seen = -1;
 let alive = true;
 const unlisteners: Array<() => void> = [];
 
@@ -74,6 +79,7 @@ const setQuery = (q: string) => {
 const reset = () => {
   // A search still out is dropped; nothing decrypted stays in a hidden window.
   asked++;
+  copies++;
   open.value = false;
   query.value = "";
   hits.value = [];
@@ -83,7 +89,11 @@ const reset = () => {
   copying.value = false;
 };
 
-const opened = (q: string | null) => {
+const opened = (view: PaletteView) => {
+  // A late event or state answer for an opening already handled (or closed).
+  if (view.generation <= seen) return;
+  seen = view.generation;
+  const q = view.query;
   open.value = true;
   void useAccountLanguage();
   setQuery(q ?? "");
@@ -116,15 +126,18 @@ const copy = async (what: CopyWhat) => {
     return;
   }
   if (!canCopy(hit, what)) return;
+  const mine = copies;
   copying.value = true;
   error.value = null;
   try {
     // On success Rust closes the palette (`palette-closed` resets it).
     await paletteCopy(hit.vault, hit.item.id, hit.item.revision, hit.unlock, what);
   } catch (e) {
-    if (alive && open.value) error.value = errorMessage(e);
+    // Closed meanwhile (the copy was called off), or an answer for an earlier opening.
+    if (!alive || mine !== copies || (isCommandError(e) && e.code === "E_SUPERSEDED")) return;
+    error.value = errorMessage(e);
   } finally {
-    if (alive) copying.value = false;
+    if (alive && mine === copies) copying.value = false;
   }
 };
 
@@ -156,14 +169,19 @@ onMounted(async () => {
     else off();
   };
   await listen(onPaletteOpened(opened));
-  await listen(onPaletteClosed(reset));
+  await listen(
+    onPaletteClosed((generation) => {
+      seen = Math.max(seen, generation);
+      reset();
+    }),
+  );
   // Locks, unlocks, syncs and sign-outs change what can be found.
   await listen(onKeyringChanged(() => void search()));
   await listen(onVaultsChanged(() => void search()));
   await listen(onSessionChanged(() => void search()));
   // Opened before this page was listening (right after launch): catch up.
   const state = await paletteState().catch(() => null);
-  if (alive && state?.open && !open.value) opened(state.query);
+  if (alive && state?.open) opened(state);
 });
 onBeforeUnmount(() => {
   alive = false;

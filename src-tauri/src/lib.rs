@@ -171,11 +171,14 @@ pub fn run() {
 
     builder
         .on_window_event(|window, event| match event {
-            // The palette closes when it loses focus (a click elsewhere),
-            // leaving focus where the person put it; its close button and
-            // ⌘W only hide it.
-            tauri::WindowEvent::Focused(false) if window.label() == palette::LABEL => {
-                palette::close(window.app_handle(), false)
+            // The palette tracks its focus and closes when it loses it (a
+            // click elsewhere), leaving focus where the person put it; its
+            // close button and ⌘W only hide it.
+            tauri::WindowEvent::Focused(focused) if window.label() == palette::LABEL => {
+                palette::focus_changed(window.app_handle(), *focused);
+                if *focused {
+                    vaults::on_focus(window.app_handle());
+                }
             }
             tauri::WindowEvent::CloseRequested { api, .. } if window.label() == palette::LABEL => {
                 api.prevent_close();

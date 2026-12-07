@@ -14,8 +14,13 @@ export type PaletteResults = { standing: Standing; hits: PaletteHit[] };
 export type CopyWhat = "secret" | "username";
 export type Copied = { clearAfterSecs: number };
 
-/** Whether the palette is open, and its starting query (for a page that loaded after `palette-opened`). */
-export const paletteState = () => invoke<{ open: boolean; query: string | null }>("palette_state");
+/**
+ * What an opening shows. `generation` orders openings and closes: anything older than what the
+ * page has already seen is stale.
+ */
+export type PaletteView = { generation: number; query: string | null };
+/** Whether the palette is open, and what it shows (for a page that loaded after `palette-opened`). */
+export const paletteState = () => invoke<PaletteView & { open: boolean }>("palette_state");
 /** Search every unlocked vault; an empty query lists everything (up to a limit). */
 export const paletteSearch = (query: string) => invoke<PaletteResults>("palette_search", { query });
 /**
@@ -30,9 +35,10 @@ export const paletteHide = () => invoke<void>("palette_hide");
 export const paletteOpenMain = () => invoke<void>("palette_open_main");
 
 /** The palette opened (`query`: text to start with, else empty). */
-export const onPaletteOpened = (cb: (query: string | null) => void): Promise<UnlistenFn> =>
-  listen<{ query: string | null }>("palette-opened", (e) => cb(e.payload?.query ?? null));
+export const onPaletteOpened = (cb: (view: PaletteView) => void): Promise<UnlistenFn> =>
+  listen<PaletteView>("palette-opened", (e) => cb(e.payload));
 /** The palette closed: forget the query and results. */
-export const onPaletteClosed = (cb: () => void): Promise<UnlistenFn> => listen("palette-closed", () => cb());
+export const onPaletteClosed = (cb: (generation: number) => void): Promise<UnlistenFn> =>
+  listen<{ generation: number }>("palette-closed", (e) => cb(e.payload.generation));
 
 export const isMac = () => /Mac/i.test(navigator.userAgent);
