@@ -427,7 +427,7 @@ fn capture_when(wanted: impl Fn(i32) -> bool) -> Result<Target, AutoTypeError> {
 pub fn from_main<R: Runtime>(app: &AppHandle<R>, c: Candidate) -> Result<(), CommandError> {
     let flight = app.state::<AppState>().autotype_flight.clone();
     let slot = flight.try_begin().ok_or(CommandError {
-        code: "E_BUSY",
+        code: "E_AUTOTYPE_BUSY",
         status: 0,
         message: None,
     })?;

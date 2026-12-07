@@ -39,9 +39,31 @@ const MESSAGES: Record<string, () => string> = {
     t("Nothing was copied, and the clipboard was cleared: the entry changed, its vault locked, or the clipboard refused the copy."),
   E_TOP_SECRET: () => t("Top secrets are revealed on the web for now."),
   E_URL: () => t("This URL can't be opened. Only http and https addresses open in the browser."),
-  E_BUSY: () => t("Auto-type is already running."),
+  E_AUTOTYPE_BUSY: () => t("Auto-type is already running."),
   E_CACHE: () => t("Could not read this computer’s copy of the vault. Sync it and try again."),
   E_VAULT_STATE: () => t("This vault needs attention on the web before it can be opened here."),
+  E_BUSY: () => t("Another unlock prompt is already open. Finish or cancel it first."),
+  E_PASSKEY_CANCELLED: () => t("The passkey prompt was cancelled or timed out. Try again."),
+  E_PASSKEY_NO_CREDENTIAL: () => t("No passkey for murmurvault was found on this computer."),
+  E_PASSKEY_UNSUPPORTED: () => t("Passkeys are not available on this computer."),
+  E_PASSKEY_FAILED: () => t("The passkey sign-in failed. Try again, or use your passphrase."),
+  E_PASSKEY_NONE_LINKED: () => t("No passkey is linked to this vault."),
+  E_PASSKEY_NOT_LINKED: () => t("That passkey is not linked to this vault."),
+  E_PRF_UNSUPPORTED: () =>
+    t(
+      "This passkey cannot unlock vaults on this computer: its provider does not support the PRF extension. Use your passphrase.",
+    ),
+  E_QUICK_CANCELLED: () => t("Quick unlock was cancelled."),
+  E_QUICK_LOCKOUT: () => t("Too many failed attempts. Use your passphrase or try again later."),
+  E_QUICK_UNAVAILABLE: () => t("Quick unlock is not available on this computer right now."),
+  E_QUICK_INVALIDATED: () =>
+    t(
+      "The fingerprints or the Windows Hello sign-in on this computer changed, so quick unlock was turned off for this vault. Unlock another way and turn it on again.",
+    ),
+  E_QUICK_NOT_SET_UP: () => t("Quick unlock is not set up for this vault."),
+  E_QUICK_STALE: () =>
+    t("This vault changed since quick unlock was set up. Unlock another way and turn it on again."),
+  E_QUICK_FAILED: () => t("Quick unlock failed. Try again or use your passphrase."),
 };
 
 /** Human text for any thrown value; null for a cancelled sign-in. */

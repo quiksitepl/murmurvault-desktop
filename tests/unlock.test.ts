@@ -30,6 +30,7 @@ const lists: VaultLists = {
       secretsTotal: 1,
       topEnabled: false,
       autoLockMinutes: 10,
+      passkeys: 0,
       syncedAt: null,
       team: null,
     },
@@ -43,6 +44,7 @@ const lists: VaultLists = {
       secretsTotal: 0,
       topEnabled: false,
       autoLockMinutes: 10,
+      passkeys: 0,
       syncedAt: null,
       team: {
         ownerName: "Ada",
@@ -426,5 +428,124 @@ describe("activity", () => {
     touch(a);
     touch(null);
     expect(calls("vault_touch")).toEqual([{ vault: a }, { vault: b }, { vault: a }]);
+  });
+});
+
+describe("passkey and quick unlock", () => {
+  /**
+   * The fake backend with a linked passkey and quick unlock (Touch ID)
+   * available. `quickOn` starts the vault enrolled; `quickFails` makes the
+   * next quick unlock answer that code (stale/invalidated drop the enrolment).
+   */
+  const nativeBackend = (opts: { quickOn?: boolean; quickFails?: string } = {}) => {
+    let unlocked = false;
+    let enrolled = !!opts.quickOn;
+    let fails = opts.quickFails;
+    const withPasskey: VaultLists = { ...lists, vaults: [{ ...lists.vaults[0]!, passkeys: 1 }] };
+    invoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "vaults_list":
+          return withPasskey;
+        case "vaults_unlocked":
+          return unlocked ? [{ kind: "private", id: 1 }] : [];
+        case "vault_items":
+          if (!unlocked) throw { code: "E_LOCKED", status: 0, message: null };
+          return { items: [item], skipped: 0 };
+        case "vault_unlock_passkey":
+          unlocked = true;
+          return null;
+        case "quick_unlock_status":
+          return { method: "touchId", available: true, enrolled: enrolled ? [{ kind: "private", id: 1 }] : [] };
+        case "vault_unlock_quick":
+          if (fails) {
+            const code = fails;
+            fails = undefined;
+            if (code === "E_QUICK_STALE" || code === "E_QUICK_INVALIDATED") enrolled = false;
+            throw { code, status: 0, message: null };
+          }
+          unlocked = true;
+          return null;
+        case "vault_quick_unlock_enable":
+          enrolled = true;
+          return null;
+        case "vault_quick_unlock_disable":
+          enrolled = false;
+          return null;
+        case "vault_lock":
+          unlocked = false;
+          return null;
+        case "vault_sync":
+          return { synced: true, syncedAt: 1 };
+        default:
+          return null;
+      }
+    });
+  };
+
+  it("unlocks with a passkey, then offers Touch ID and turns it on", async () => {
+    nativeBackend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    expect(w.find("[data-test=unlock-quick]").exists()).toBe(false);
+    await w.get("[data-test=unlock-passkey]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_unlock_passkey")).toEqual([{ vault: { kind: "private", id: 1 } }]);
+    expect(w.findAll("[data-test=item-row]")).toHaveLength(1);
+
+    expect(w.get("[data-test=quick-row]").text()).toContain("Unlock this vault with Touch ID next time?");
+    await w.get("[data-test=quick-on]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_quick_unlock_enable")).toEqual([
+      { vault: { kind: "private", id: 1 }, prompt: "turn on Touch ID for the vault “Personal”" },
+    ]);
+    expect(w.get("[data-test=quick-row]").text()).toContain("Touch ID unlock is on for this vault on this computer.");
+  });
+
+  it("“Not now” keeps the offer away for the vault; it can still be turned on", async () => {
+    nativeBackend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passkey]").trigger("click");
+    await flushPromises();
+    await w.get("[data-test=quick-not-now]").trigger("click");
+    expect(w.get("[data-test=quick-row]").text()).toContain("Touch ID unlock is off for this vault.");
+    await w.get("[data-test=quick-toggle]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_quick_unlock_enable")).toHaveLength(1);
+  });
+
+  it("unlocks with Touch ID when it is on, and turns it off from the locked screen", async () => {
+    nativeBackend({ quickOn: true });
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    expect(w.get("[data-test=unlock-quick]").text()).toBe("Unlock with Touch ID");
+    await w.get("[data-test=quick-off]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_quick_unlock_disable")).toEqual([{ vault: { kind: "private", id: 1 } }]);
+    expect(w.find("[data-test=unlock-quick]").exists()).toBe(false);
+  });
+
+  it("a stale enrolment is gone after the failed try, with its reason shown", async () => {
+    nativeBackend({ quickOn: true, quickFails: "E_QUICK_STALE" });
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-quick]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_unlock_quick")).toEqual([
+      { vault: { kind: "private", id: 1 }, prompt: "unlock the vault “Personal”" },
+    ]);
+    expect(w.get("[data-test=error]").text()).toBe(
+      "This vault changed since quick unlock was set up. Unlock another way and turn it on again.",
+    );
+    expect(w.find("[data-test=unlock-quick]").exists()).toBe(false);
+    expect(w.find("[data-test=unlock-form]").exists()).toBe(true);
+  });
+
+  it("offers no passkey button for a vault without passkeys", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    expect(w.find("[data-test=unlock-passkey]").exists()).toBe(false);
+    expect(w.find("[data-test=quick-row]").exists()).toBe(false);
   });
 });
