@@ -103,6 +103,15 @@ describe("chords", () => {
     expect(editingChord(chord("C", { meta: true }), onPage, "macos")).toBe(false);
     expect(editingChord(chord("C", { ctrl: true }), inInput, "windows")).toBe(true);
     expect(editingChord(chord("C", { ctrl: true }), inInput, "macos")).toBe(false);
+    // Moving and deleting by word or line stay the field's.
+    expect(editingChord(chord("Backspace", { ctrl: true }), inInput, "windows")).toBe(true);
+    expect(editingChord(chord("ArrowLeft", { meta: true, shift: true }), inInput, "macos")).toBe(true);
+    // A checkbox is not a text field.
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    const onBox = new KeyboardEvent("keydown");
+    Object.defineProperty(onBox, "target", { value: box });
+    expect(editingChord(chord("C", { meta: true }), onBox, "macos")).toBe(false);
   });
 });
 
@@ -179,6 +188,13 @@ describe("ShortcutsDialog", () => {
     key({ code: "KeyK", key: "˚", altKey: true });
     await flushPromises();
     expect(row().get("[data-test=shortcut-error]").text()).toContain("Option alone");
+
+    // Not recording: in-app shortcuts don't act behind the dialog.
+    const behind = vi.fn();
+    window.addEventListener("keydown", behind);
+    key({ code: "KeyV", key: "v", metaKey: true });
+    expect(behind).not.toHaveBeenCalled();
+    window.removeEventListener("keydown", behind);
 
     // Escape stops recording first, then closes.
     await row().get("[data-test=change-palette]").trigger("click");

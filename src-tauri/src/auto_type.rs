@@ -232,7 +232,7 @@ fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Tar
             crate::palette::open_search(app, target.title().map(str::to_string), Notice::code("NO_MATCH"))
         }
         Decision::Type(c) => {
-            if let Err(n) = type_candidate(&vaults, &target, &c, Options::default()) {
+            if let Err(n) = type_candidate(&vaults, &target, &c, Options::default(), Kinds::Logins) {
                 crate::palette::open_notice(app, n);
             }
         }
@@ -275,13 +275,24 @@ impl Picker {
     }
 }
 
-/// Type `{USERNAME}{TAB}{PASSWORD}{ENTER}` of `c` into `target`. Top logins
-/// need a full reveal first (M3): refused here.
+/// Which entries a run may type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kinds {
+    /// The chord and the palette: logins only (plan Q12).
+    Logins,
+    /// In-app V: any type, a login's sequence or another type's value.
+    Any,
+}
+
+/// Type `{USERNAME}{TAB}{PASSWORD}{ENTER}` of `c` into `target` (with
+/// [`Kinds::Any`], another type's one-line value). Top entries need a full
+/// reveal first (M3): refused here.
 fn type_candidate(
     vaults: &Vaults,
     target: &Target,
     c: &Candidate,
     options: Options,
+    kinds: Kinds,
 ) -> Result<autotype::Report, Notice> {
     if c.tier == Tier::Top {
         return Err(Notice::code("E_TOP_SECRET"));
@@ -290,7 +301,8 @@ fn type_candidate(
     let steps = match &typed {
         Typed::Login(username, password) => sequence(username.expose(), password.expose())?,
         // In-app V on another type: its value, no Enter.
-        Typed::Value(value) => vec![Step::Text(value.expose())],
+        Typed::Value(value) if kinds == Kinds::Any => vec![Step::Text(value.expose())],
+        Typed::Value(_) => return Err(Notice::code("E_VALIDATION")),
     };
     let still_unlocked = || vaults.keyring.unlocked_at(c.vault, c.unlock);
     let report = autotype::type_sequence(target, &steps, options, &still_unlocked).map_err(|e| Notice::from(&e))?;
@@ -356,7 +368,7 @@ fn type_picked<R: Runtime>(app: &AppHandle<R>, target: &Target, c: &Candidate) -
         focus_wait: FOCUS_BACK,
         ..Options::default()
     };
-    type_candidate(&vaults, target, c, options).map(|_| ())
+    type_candidate(&vaults, target, c, options, Kinds::Logins).map(|_| ())
 }
 
 /// Wait for `previous` to be in front again, capture its focused field and
@@ -367,7 +379,7 @@ fn type_picked<R: Runtime>(app: &AppHandle<R>, target: &Target, c: &Candidate) -
 fn type_over<R: Runtime>(app: &AppHandle<R>, previous: Frontmost, c: &Candidate) -> Result<(), Notice> {
     let vaults = app.try_state::<Vaults>().ok_or_else(|| Notice::code("E_LOCKED"))?;
     let target = capture_back(previous).map_err(|e| Notice::from(&e))?;
-    type_candidate(&vaults, &target, c, Options::default()).map(|_| ())
+    type_candidate(&vaults, &target, c, Options::default(), Kinds::Logins).map(|_| ())
 }
 
 /// Wait (up to [`FOCUS_BACK`]) for `previous` to be in front again after
@@ -426,7 +438,7 @@ pub fn from_main<R: Runtime>(app: &AppHandle<R>, c: Candidate) -> Result<(), Com
         let result = (|| {
             let vaults = handle.try_state::<Vaults>().ok_or_else(|| Notice::code("E_LOCKED"))?;
             let target = capture_when(|pid| !is_own(pid)).map_err(|e| Notice::from(&e))?;
-            type_candidate(&vaults, &target, &c, Options::default()).map(|_| ())
+            type_candidate(&vaults, &target, &c, Options::default(), Kinds::Any).map(|_| ())
         })();
         if let Err(n) = result {
             crate::palette::open_notice(&handle, n);

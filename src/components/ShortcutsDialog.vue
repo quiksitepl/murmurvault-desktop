@@ -62,6 +62,10 @@ const refusal = (e: unknown) => {
       return t("Another app or the system already uses this shortcut. Choose another one.");
     case "E_SHORTCUT_INVALID":
       return t("That key can't be used in a shortcut.");
+    case "E_SHORTCUT_EDITING":
+      return t("This key moves or deletes text in the search field. Choose another one.");
+    case "E_SHORTCUT_SAVE":
+      return t("Could not save the shortcuts on this computer. Nothing changed.");
     default:
       return errorMessage(e) ?? "";
   }
@@ -80,7 +84,11 @@ const onKeydown = async (e: KeyboardEvent) => {
     return;
   }
   const action = recording.value;
-  if (!action) return;
+  if (!action) {
+    // The dialog is modal: no in-app shortcut acts behind it.
+    if (e.metaKey || e.ctrlKey) e.stopPropagation();
+    return;
+  }
   // Every key goes to the recorder, never to the page.
   e.preventDefault();
   e.stopPropagation();

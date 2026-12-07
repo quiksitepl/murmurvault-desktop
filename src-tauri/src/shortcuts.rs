@@ -126,6 +126,23 @@ pub fn check(os: Os, bindings: &BTreeMap<Action, Chord>, action: Action, chord: 
         if !command {
             return Err("E_SHORTCUT_MODIFIER");
         }
+        // With ⌘ / Ctrl these move or delete by word and line in a text
+        // field (the search field): never an action.
+        let editing = [
+            "Backspace",
+            "Delete",
+            "ArrowLeft",
+            "ArrowRight",
+            "ArrowUp",
+            "ArrowDown",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+        ];
+        if editing.contains(&chord.key.as_str()) {
+            return Err("E_SHORTCUT_EDITING");
+        }
     }
     let taken = bindings.iter().any(|(a, c)| *a != action && c == chord);
     if taken {
@@ -205,35 +222,61 @@ pub fn current_os() -> Os {
     Os::current().unwrap_or(Os::Windows)
 }
 
-/// Saved bindings over the defaults: an unknown action, a missing one or a
-/// chord that no longer passes [`check`] falls back to its default.
+/// A chord as `shortcuts_set` stores it (`Chord::parse` of its
+/// accelerator): a hand-edited `"l"` becomes `"L"`.
+fn normalised(chord: &Chord) -> Option<Chord> {
+    Chord::parse(&chord.accelerator()).ok()
+}
+
+/// Saved bindings over the defaults. Each saved chord is checked on its
+/// own (an unknown action, a missing one or a chord that no longer passes
+/// [`check`] keeps its default); then, while two actions share a chord, one
+/// that differs from its default goes back to it (the later one when both
+/// do). Defaults never clash, so this ends with every chord distinct, and
+/// swaps (A takes B's default, B something else) survive a restart.
 fn load(os: Os, saved: Option<&str>) -> BTreeMap<Action, Chord> {
-    let mut bindings = defaults(os);
+    let defaults = defaults(os);
+    let mut bindings = defaults.clone();
     let Some(saved) = saved.and_then(|s| serde_json::from_str::<BTreeMap<String, Chord>>(s).ok()) else {
         return bindings;
     };
     for action in Action::ALL {
-        let Some(chord) = saved.get(action.name()) else {
+        let Some(chord) = saved.get(action.name()).and_then(normalised) else {
             continue;
         };
-        if check(os, &bindings, action, chord).is_ok() {
-            bindings.insert(action, chord.clone());
+        if check(os, &BTreeMap::new(), action, &chord).is_ok() {
+            bindings.insert(action, chord);
+        }
+    }
+    loop {
+        let clash = Action::ALL.iter().rev().find(|a| {
+            bindings[*a] != defaults[*a] && Action::ALL.iter().any(|b| b != *a && bindings[b] == bindings[*a])
+        });
+        match clash {
+            Some(a) => {
+                bindings.insert(*a, defaults[a].clone());
+            }
+            None => break,
         }
     }
     bindings
 }
 
-fn save(inner: &Inner) {
+/// Write the bindings: to a temporary file first, then renamed over the
+/// old one, so a crash never leaves half a file.
+fn save(inner: &Inner) -> Result<(), CommandError> {
     let Some(file) = &inner.file else {
-        return;
+        return Ok(());
     };
+    let failed = |_| error("E_SHORTCUT_SAVE", None);
     let saved: BTreeMap<&str, &Chord> = inner.bindings.iter().map(|(a, c)| (a.name(), c)).collect();
-    if let Ok(json) = serde_json::to_string_pretty(&saved) {
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(file, json);
+    let json = serde_json::to_string_pretty(&saved).map_err(|_| error("E_SHORTCUT_SAVE", None))?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(failed)?;
     }
+    let partial = file.with_extension("json.partial");
+    std::fs::write(&partial, json).map_err(failed)?;
+    std::fs::rename(&partial, file).map_err(failed)
 }
 
 /// Load the saved bindings (before the global ones are registered).
@@ -309,7 +352,9 @@ pub fn shortcuts_get(shortcuts: State<'_, Shortcuts>) -> ShortcutsView {
 }
 
 /// Bind `chord` to `action`. A global chord is registered first: if the OS
-/// refuses it, the old one stays (`E_SHORTCUT_TAKEN`).
+/// refuses it, the old one stays (`E_SHORTCUT_TAKEN`). The same chord again
+/// retries one the OS refused before. If the file can't be written nothing
+/// changes (`E_SHORTCUT_SAVE`).
 #[tauri::command]
 pub fn shortcuts_set<R: Runtime>(
     app: AppHandle<R>,
@@ -323,19 +368,34 @@ pub fn shortcuts_set<R: Runtime>(
         let mut inner = shortcuts.slot();
         check(os, &inner.bindings, action, &chord).map_err(|code| error(code, None))?;
         let old = inner.bindings.get(&action).cloned();
+        let old_active = action.is_global() && old.is_some() && !inner.failures.contains_key(&action);
         if old.as_ref() == Some(&chord) {
-            drop(inner);
-            return Ok(shortcuts.view());
-        }
-        if action.is_global() {
-            crate::hotkeys::register(&app, &chord).map_err(|e| error("E_SHORTCUT_TAKEN", Some(e)))?;
-            if let Some(old) = &old {
-                crate::hotkeys::unregister(&app, old);
+            if action.is_global() && !old_active {
+                crate::hotkeys::register(&app, &chord).map_err(|e| error("E_SHORTCUT_TAKEN", Some(e)))?;
+                inner.failures.remove(&action);
             }
-            inner.failures.remove(&action);
+        } else {
+            if action.is_global() {
+                crate::hotkeys::register(&app, &chord).map_err(|e| error("E_SHORTCUT_TAKEN", Some(e)))?;
+            }
+            inner.bindings.insert(action, chord.clone());
+            if let Err(e) = save(&inner) {
+                // Back to how it was: the old binding, still registered.
+                if let Some(old) = old {
+                    inner.bindings.insert(action, old);
+                }
+                if action.is_global() {
+                    crate::hotkeys::unregister(&app, &chord);
+                }
+                return Err(e);
+            }
+            if action.is_global() {
+                if let (Some(old), true) = (&old, old_active) {
+                    crate::hotkeys::unregister(&app, old);
+                }
+                inner.failures.remove(&action);
+            }
         }
-        inner.bindings.insert(action, chord);
-        save(&inner);
     }
     publish_status(&app);
     let view = shortcuts.view();
@@ -343,25 +403,62 @@ pub fn shortcuts_set<R: Runtime>(
     Ok(view)
 }
 
-/// Back to the plan's defaults. A default global chord the OS refuses is
-/// recorded as a failure, as at startup.
+/// Back to the plan's defaults. A default global chord the OS refuses
+/// leaves a working custom one in place (as a refused `shortcuts_set`
+/// would); with nothing working either, the default is kept and shown as
+/// not active, as at startup.
 #[tauri::command]
-pub fn shortcuts_reset<R: Runtime>(app: AppHandle<R>, shortcuts: State<'_, Shortcuts>) -> ShortcutsView {
+pub fn shortcuts_reset<R: Runtime>(
+    app: AppHandle<R>,
+    shortcuts: State<'_, Shortcuts>,
+) -> Result<ShortcutsView, CommandError> {
     {
         let mut inner = shortcuts.slot();
-        for (action, chord) in &inner.bindings {
-            if action.is_global() && !inner.failures.contains_key(action) {
-                crate::hotkeys::unregister(&app, chord);
+        let previous = (inner.bindings.clone(), inner.failures.clone());
+        let defaults = defaults(current_os());
+        // Taken back if the file can't be written.
+        let mut registered = Vec::new();
+        let mut released = Vec::new();
+        for action in Action::ALL {
+            let default = defaults[&action].clone();
+            let current = inner.bindings[&action].clone();
+            let active = !inner.failures.contains_key(&action);
+            if !action.is_global() || (current == default && active) {
+                inner.bindings.insert(action, default);
+                continue;
+            }
+            match crate::hotkeys::register(&app, &default) {
+                Ok(()) => {
+                    registered.push(default.clone());
+                    if active && current != default {
+                        released.push(current);
+                    }
+                    inner.failures.remove(&action);
+                    inner.bindings.insert(action, default);
+                }
+                // A working custom chord stays.
+                Err(_) if active => {}
+                Err(e) => {
+                    inner.failures.insert(action, e);
+                    inner.bindings.insert(action, default);
+                }
             }
         }
-        inner.bindings = defaults(current_os());
-        inner.failures.clear();
-        save(&inner);
+        if let Err(e) = save(&inner) {
+            for chord in &registered {
+                crate::hotkeys::unregister(&app, chord);
+            }
+            (inner.bindings, inner.failures) = previous;
+            return Err(e);
+        }
+        for chord in &released {
+            crate::hotkeys::unregister(&app, chord);
+        }
     }
-    register_all(&app);
+    publish_status(&app);
     let view = shortcuts.view();
     let _ = app.emit(CHANGED_EVENT, view.clone());
-    view
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -440,6 +537,47 @@ mod tests {
     }
 
     #[test]
+    fn swapped_bindings_survive_a_restart() {
+        let os = Os::Macos;
+        // Copy password moved to ⌘P, then copy username to ⌘C (password's default).
+        let saved = r#"{
+            "copyPassword": {"ctrl": false, "alt": false, "shift": false, "meta": true, "key": "P"},
+            "copyUsername": {"ctrl": false, "alt": false, "shift": false, "meta": true, "key": "c"},
+            "palette": {"ctrl": true, "alt": false, "shift": false, "meta": true, "key": "J"},
+            "autotype": {"ctrl": true, "alt": false, "shift": false, "meta": true, "key": "K"}
+        }"#;
+        let b = load(os, Some(saved));
+        assert_eq!(b[&Action::CopyPassword].label(os), "⌘P");
+        assert_eq!(b[&Action::CopyUsername].label(os), "⌘C", "normalised and kept");
+        assert_eq!(b[&Action::Palette].label(os), "⌃⌘J");
+        assert_eq!(b[&Action::Autotype].label(os), "⌃⌘K");
+        let mut chords: Vec<_> = b.values().map(Chord::accelerator).collect();
+        chords.sort();
+        chords.dedup();
+        assert_eq!(chords.len(), Action::ALL.len());
+    }
+
+    #[test]
+    fn in_app_chords_never_take_text_editing_keys() {
+        let d = defaults(Os::Windows);
+        for key in [
+            "Ctrl+Backspace",
+            "Ctrl+Delete",
+            "Ctrl+Left",
+            "Ctrl+Shift+Right",
+            "Ctrl+Home",
+            "Ctrl+End",
+        ] {
+            assert_eq!(
+                check(Os::Windows, &d, Action::Lock, &chord(key)),
+                Err("E_SHORTCUT_EDITING"),
+                "{key}"
+            );
+        }
+        assert_eq!(check(Os::Windows, &d, Action::Lock, &chord("Ctrl+F5")), Ok(()));
+    }
+
+    #[test]
     fn saved_bindings_fall_back_to_defaults_when_they_no_longer_pass() {
         let os = Os::Macos;
         assert_eq!(load(os, None), defaults(os));
@@ -455,7 +593,7 @@ mod tests {
         assert_eq!(b[&Action::Find], defaults(os)[&Action::Find], "⌥F types a character");
         assert_eq!(b[&Action::Lock].label(os), "⇧⌘L");
         assert_eq!(b.len(), Action::ALL.len());
-        // A saved chord taken by an earlier one: that action keeps its default.
+        // Saved chords that clash: one goes back to its default.
         let clash = r#"{
             "find": {"ctrl": false, "alt": false, "shift": true, "meta": true, "key": "J"},
             "lock": {"ctrl": false, "alt": false, "shift": true, "meta": true, "key": "J"}

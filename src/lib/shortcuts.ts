@@ -76,9 +76,16 @@ export const chordOf = (e: KeyboardEvent): Chord | null => {
 export const sameChord = (a: Chord, b: Chord) =>
   a.key === b.key && a.ctrl === b.ctrl && a.alt === b.alt && a.shift === b.shift && a.meta === b.meta;
 
+const TEXT_INPUTS = ["text", "search", "password", "email", "url", "tel", "number"];
+
 const editable = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
-  (target.isContentEditable || target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement);
+  (target.isContentEditable ||
+    target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement && TEXT_INPUTS.includes(target.type)));
+
+/** With the command modifier these move or delete by word and line in a text field. */
+const MOVING = ["Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
 
 /**
  * Whether `chord` belongs to text editing where the key went: in a text field, the platform's
@@ -86,9 +93,13 @@ const editable = (target: EventTarget | null) =>
  * copy stays the page's.
  */
 export const editingChord = (chord: Chord, e: KeyboardEvent, os: ShortcutsView["os"]) => {
-  const command = os === "macos" ? chord.meta && !chord.ctrl : chord.ctrl && !chord.meta;
-  if (!command || chord.alt) return false;
-  const editing = ["A", "X", "C", "V", "Z", "Y"].includes(chord.key) && (!chord.shift || chord.key === "Z");
+  const command = os === "macos" ? chord.meta : chord.ctrl;
+  if (!command) return false;
+  if (MOVING.includes(chord.key) && editable(e.target)) return true;
+  if (chord.alt || (os === "macos" ? chord.ctrl : chord.meta)) return false;
+  const editing =
+    (["A", "X", "C", "V", "Z", "Y"].includes(chord.key) && (!chord.shift || chord.key === "Z")) ||
+    MOVING.includes(chord.key);
   if (editing && editable(e.target)) return true;
   return chord.key === "C" && !chord.shift && (window.getSelection?.()?.toString() ?? "") !== "";
 };
