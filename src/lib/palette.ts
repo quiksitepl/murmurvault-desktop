@@ -22,9 +22,16 @@ export type Notice = { code: string; reason: string | null; eventsPosted: number
 /**
  * What an opening shows. `generation` orders openings and closes: anything older than what the
  * page has already seen is stale. `picker`: auto-type offers only the logins matching the window
- * (Enter types the chosen one into the captured field). `notice`: why auto-type stopped.
+ * (Enter types the chosen one into the captured field). `waiting`: auto-type holds the field it
+ * was pressed in until a vault is unlocked here. `notice`: why auto-type stopped.
  */
-export type PaletteView = { generation: number; query: string | null; picker: boolean; notice: Notice | null };
+export type PaletteView = {
+  generation: number;
+  query: string | null;
+  picker: boolean;
+  waiting: boolean;
+  notice: Notice | null;
+};
 /** Whether the palette is open, and what it shows (for a page that loaded after `palette-opened`). */
 export const paletteState = () => invoke<PaletteView & { open: boolean }>("palette_state");
 /** Search every unlocked vault; an empty query lists everything (up to a limit). */
@@ -44,6 +51,12 @@ export const paletteAutotype = (vault: VaultRef, id: number, revision: string, u
   invoke<void>("palette_autotype", { vault, id, revision, unlock });
 /** Ask macOS for the Accessibility permission (its prompt leads to System Settings). */
 export const requestAccessibility = () => invoke<boolean>("request_accessibility");
+/**
+ * A vault was unlocked here, at opening `generation`: auto-type waiting for it goes on in Rust
+ * (types the one matching login and closes the palette, or reopens it as a picker or a search).
+ * Resolves once that is decided; without a waiting auto-type it does nothing.
+ */
+export const paletteResume = (generation: number) => invoke<void>("palette_resume", { generation });
 /** Close the palette and hand focus back to the previous app. */
 export const paletteHide = () => invoke<void>("palette_hide");
 /** Close the palette and show the main window. */

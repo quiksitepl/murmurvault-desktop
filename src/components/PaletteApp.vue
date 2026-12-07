@@ -14,6 +14,7 @@ import {
   paletteCopy,
   paletteHide,
   paletteOpenMain,
+  paletteResume,
   paletteSearch,
   paletteState,
   type PaletteView,
@@ -25,6 +26,7 @@ import { isCommandError, onSessionChanged, sessionStatus } from "../lib/session"
 import { onKeyringChanged } from "../lib/unlock";
 import { onVaultsChanged } from "../lib/vaults";
 import Icon from "../ui/Icon.vue";
+import PaletteUnlock from "./PaletteUnlock.vue";
 
 /**
  * The palette window (plan Q17): search every unlocked vault, copy from a
@@ -35,6 +37,9 @@ import Icon from "../ui/Icon.vue";
  * Auto-type opens it too: as a picker of the logins matching a window (only
  * those are listed), with the window title as the query when none matches,
  * and with a notice when a run could not go on.
+ *
+ * With nothing unlocked it unlocks in place (`PaletteUnlock`). An auto-type
+ * chord pressed then waits in Rust and goes on once a vault unlocks here.
  */
 
 const query = ref("");
@@ -47,6 +52,10 @@ const open = ref(false);
 const copying = ref(false);
 /** Auto-type's picker: only the matching logins are listed; Enter types into the captured field. */
 const picker = ref(false);
+/** Auto-type holds the field it was pressed in until a vault is unlocked here. */
+const waiting = ref(false);
+/** Unlocked here with auto-type waiting: Rust is matching the window (and may type or reopen). */
+const resuming = ref(false);
 const notice = ref<Notice | null>(null);
 const input = ref<HTMLInputElement | null>(null);
 const list = ref<HTMLElement | null>(null);
@@ -60,6 +69,10 @@ let alive = true;
 const unlisteners: Array<() => void> = [];
 
 const selected = computed(() => hits.value[active.value] ?? null);
+/** Nothing unlocked (or auto-type is going on after an unlock): the unlock replaces the search. */
+const unlocking = computed(() => standing.value === "locked" || resuming.value);
+/** The hits are listed (and the list keys act). */
+const listing = computed(() => standing.value === "ready" && !resuming.value);
 
 const search = async () => {
   if (!open.value) return;
@@ -100,6 +113,8 @@ const reset = () => {
   error.value = null;
   copying.value = false;
   picker.value = false;
+  waiting.value = false;
+  resuming.value = false;
   notice.value = null;
 };
 
@@ -110,6 +125,8 @@ const opened = (view: PaletteView) => {
   const q = view.query;
   open.value = true;
   picker.value = view.picker;
+  waiting.value = view.waiting === true;
+  resuming.value = false;
   notice.value = view.notice;
   void useAccountLanguage();
   setQuery(q ?? "");
@@ -180,6 +197,24 @@ const type = async () => {
   }
 };
 
+/**
+ * A vault unlocked here. Auto-type waiting for it goes on in Rust: it closes the palette and
+ * types, or reopens it as a picker or a search (`palette-opened`). Until then the unlock stays
+ * on screen, so Enter can't race it on a hit.
+ */
+const unlocked = async () => {
+  const mine = copies;
+  if (waiting.value) resuming.value = true;
+  try {
+    await paletteResume(seen);
+  } catch {
+    // Nothing to go on with: the search below shows what unlocked.
+  } finally {
+    if (alive && mine === copies) resuming.value = false;
+  }
+  if (alive && mine === copies) void search();
+};
+
 const allowAccessibility = async () => {
   // macOS shows its own prompt, which leads to System Settings.
   await requestAccessibility().catch(() => false);
@@ -190,6 +225,8 @@ const onKeydown = (e: KeyboardEvent) => {
   if (e.key === "Escape") {
     e.preventDefault();
     void paletteHide();
+  } else if (!listing.value) {
+    // The unlock's fields and buttons keep their keys (Enter submits the passphrase).
   } else if (
     e.key === "Enter" &&
     !e.isComposing &&
@@ -252,7 +289,7 @@ onBeforeUnmount(() => {
     data-test="palette"
     @keydown="onKeydown"
   >
-    <div class="relative border-b border-border">
+    <div v-if="!unlocking" class="relative border-b border-border">
       <Icon name="search" class="pointer-events-none absolute top-3.5 left-4 text-muted-foreground" />
       <input
         ref="input"
@@ -290,13 +327,9 @@ onBeforeUnmount(() => {
       {{ t("Several logins match this window. Choose one to type.") }}
     </p>
 
-    <div v-if="standing === 'signedOut' || standing === 'locked'" class="m-auto max-w-80 space-y-3 p-6 text-center">
+    <div v-if="standing === 'signedOut'" class="m-auto max-w-80 space-y-3 p-6 text-center">
       <p class="text-muted-foreground" data-test="palette-standing">
-        {{
-          standing === "signedOut"
-            ? t("Sign in to MurmurVault to search your vaults here.")
-            : t("Unlock a vault in MurmurVault to search it here.")
-        }}
+        {{ t("Sign in to MurmurVault to search your vaults here.") }}
       </p>
       <button
         type="button"
@@ -307,6 +340,11 @@ onBeforeUnmount(() => {
         {{ t("Open MurmurVault") }}
       </button>
     </div>
+
+    <p v-else-if="resuming" class="m-auto p-6 text-center text-muted-foreground" data-test="palette-resuming">
+      {{ t("Unlocked. Looking for a login for this window…") }}
+    </p>
+    <PaletteUnlock v-else-if="unlocking" :waiting="waiting" @unlocked="unlocked" />
 
     <ul
       v-else

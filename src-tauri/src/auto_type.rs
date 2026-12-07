@@ -13,7 +13,10 @@
 //! 3. one match: types it. Two or more: the palette opens as a picker of
 //!    those entries near the cursor, holding the capture and the slot until
 //!    it closes. None: the palette opens with the title as its query.
-//!    Nothing unlocked or signed out: the palette says so.
+//!    Nothing unlocked: the palette asks for an unlock (passphrase, passkey,
+//!    Touch ID / Windows Hello), holding the capture and the slot; once a
+//!    vault unlocks there, the title is matched again and the run goes on
+//!    as above ([`resume`]). Signed out: the palette says so.
 //!
 //! Values are read under the locks for the unlock the entry was matched
 //! under (`entries::login_credentials`), typed with the M0 safety model
@@ -32,6 +35,7 @@ use murmurvault_input::focus::Frontmost;
 use murmurvault_vault::index::{self, Tier};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
+use zeroize::Zeroizing;
 
 use crate::account::CommandError;
 use crate::entries::Typed;
@@ -98,8 +102,8 @@ impl From<CommandError> for Notice {
 /// What the chord does once the title is matched.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// Signed out or nothing unlocked: the palette says so.
-    Palette,
+    /// Nothing unlocked: the palette asks for an unlock first.
+    Unlock,
     /// No match: the palette, the title as its query.
     Search,
     Type(Candidate),
@@ -108,7 +112,7 @@ pub enum Decision {
 
 pub fn decide(any_unlocked: bool, mut candidates: Vec<Candidate>) -> Decision {
     match candidates.len() {
-        _ if !any_unlocked => Decision::Palette,
+        _ if !any_unlocked => Decision::Unlock,
         0 => Decision::Search,
         1 => Decision::Type(candidates.remove(0)),
         _ => Decision::Pick(candidates),
@@ -149,7 +153,8 @@ fn candidates(vaults: &Vaults, title: Option<&str>) -> Option<(bool, Vec<Candida
 /// capture come first, `announce` (log, event) after.
 ///
 /// Over the palette the chord would capture the palette itself, so instead:
-/// over the picker it brings the picker to the front; over a search or a
+/// over the picker or an unlock it waits for, it brings the palette to the
+/// front (or, while an OS unlock prompt is up, does nothing); over a search or a
 /// notice ("press the shortcut again") it closes the palette, waits for
 /// focus to be back in the app it was opened over and captures there.
 /// While a run is typing a second press does nothing: opening the palette
@@ -157,7 +162,7 @@ fn candidates(vaults: &Vaults, title: Option<&str>) -> Option<(bool, Vec<Candida
 pub fn on_hotkey<R: Runtime>(app: &AppHandle<R>, announce: impl FnOnce()) {
     let flight = app.state::<AppState>().autotype_flight.clone();
     let worker = match crate::palette::chord_pressed(app) {
-        ChordOver::Picker => return announce(),
+        ChordOver::Held => return announce(),
         ChordOver::Palette(None) => {
             announce();
             return crate::palette::open_notice(app, Notice::code("OWN_WINDOW"));
@@ -191,8 +196,9 @@ pub fn on_hotkey<R: Runtime>(app: &AppHandle<R>, announce: impl FnOnce()) {
 pub enum ChordOver {
     /// Closed: capture the focused field as usual.
     Nothing,
-    /// Auto-type's picker: brought to the front, nothing else.
-    Picker,
+    /// Auto-type's picker, or the palette asking for an unlock with a
+    /// capture held: brought to the front, nothing else.
+    Held,
     /// A search or a notice, now closed: the app it was opened over (none:
     /// opened over MurmurVault itself, nothing to capture).
     Palette(Option<Frontmost>),
@@ -223,10 +229,12 @@ fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Tar
     let Some(vaults) = app.try_state::<Vaults>() else {
         return crate::palette::open_notice(app, Notice::code("E_LOCKED"));
     };
-    let found = candidates(&vaults, target.title());
-    let (any, found) = found.unwrap_or((false, Vec::new()));
+    let Some((any, found)) = candidates(&vaults, target.title()) else {
+        // Signed out (or the screen is locked): the palette says so.
+        return crate::palette::open_with(app, None);
+    };
     match decide(any, found) {
-        Decision::Palette => crate::palette::open_with(app, None),
+        Decision::Unlock => crate::palette::open_unlock(app, Waiting { target, slot }),
         // The title stays in Rust and the palette's own webview.
         Decision::Search => {
             crate::palette::open_search(app, target.title().map(str::to_string), Notice::code("NO_MATCH"))
@@ -237,6 +245,75 @@ fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Tar
             }
         }
         Decision::Pick(cs) => crate::palette::open_picker(app, Picker::new(target, slot, cs)),
+    }
+}
+
+/// The capture and the single-flight slot, held while the palette asks for
+/// an unlock (nothing was unlocked when the chord was pressed); dropped
+/// (slot freed) when it closes. Once a vault unlocks there, [`resume`]
+/// matches the title and goes on as the chord does.
+pub struct Waiting {
+    target: Target,
+    slot: FlightGuard,
+}
+
+impl Waiting {
+    /// The captured window title (a copy, wiped when dropped).
+    pub fn title(&self) -> Option<Zeroizing<String>> {
+        self.target.title().map(|t| Zeroizing::new(t.to_string()))
+    }
+}
+
+/// An unlock in the palette succeeded (`palette_resume`). When the palette,
+/// still at opening `generation`, holds a chord's capture waiting for it,
+/// the captured title is matched now and the run goes on as the chord's:
+/// one match is typed, several are offered in the picker, none opens the
+/// search with the title. The palette's focus is waited for first (an OS
+/// prompt just had it): only a palette in front hands focus back to the
+/// captured app, and the typing waits for that app's field to be in front
+/// again ([`type_picked`]). Still nothing unlocked (a lock overtook the
+/// unlock): it keeps waiting.
+pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
+    let Some(title) = crate::palette::waiting_title(app, generation) else {
+        return;
+    };
+    let handle = app.clone();
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        crate::palette::wait_for_focus(&handle, generation);
+        let vaults = handle.try_state::<Vaults>()?;
+        candidates(&vaults, title.as_deref().map(String::as_str))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((true, found)) = found else {
+        return;
+    };
+    let Some(waiting) = crate::palette::take_waiting(app, generation) else {
+        return;
+    };
+    match decide(true, found) {
+        Decision::Unlock => {}
+        Decision::Search => {
+            let title = waiting.target.title().map(str::to_string);
+            crate::palette::search_as(app, generation, title, Notice::code("NO_MATCH"));
+        }
+        Decision::Type(c) => {
+            crate::palette::close(app, true);
+            let handle = app.clone();
+            let spawned = std::thread::Builder::new().name("autotype".into()).spawn(move || {
+                let Waiting { target, slot: _slot } = waiting;
+                if let Err(n) = type_picked(&handle, &target, &c) {
+                    crate::palette::open_notice(&handle, n);
+                }
+            });
+            if spawned.is_err() {
+                crate::palette::open_notice(app, Notice::code("SPAWN_FAILED"));
+            }
+        }
+        Decision::Pick(cs) => {
+            crate::palette::picker_as(app, generation, Picker::new(waiting.target, waiting.slot, cs));
+        }
     }
 }
 
@@ -331,6 +408,9 @@ fn sequence<'a>(username: &'a str, password: &'a str) -> Result<Vec<Step<'a>>, N
 pub enum PaletteRun {
     /// The picker: the chord's capture.
     Picked(Picker),
+    /// A search the palette shows while it holds a chord's capture waiting
+    /// for an unlock: the chosen entry goes into that capture.
+    Captured(Waiting),
     /// A plain search: the app the palette was opened over, captured once
     /// focus is back there.
     Over(Frontmost),
@@ -348,6 +428,7 @@ pub fn from_palette<R: Runtime>(app: &AppHandle<R>, run: PaletteRun, c: Candidat
                 Some(matched) => type_picked(&handle, &picker.target, matched),
                 None => Err(Notice::code("E_VALIDATION")),
             },
+            PaletteRun::Captured(Waiting { target, slot: _slot }) => type_picked(&handle, &target, &c),
             PaletteRun::Over(previous) => match flight.try_begin() {
                 None => Err(Notice::from(&AutoTypeError::Busy)),
                 Some(_slot) => type_over(&handle, previous, &c),
@@ -477,7 +558,7 @@ mod tests {
 
     #[test]
     fn one_match_types_several_pick_none_searches() {
-        assert_eq!(decide(false, vec![c(1)]), Decision::Palette, "nothing unlocked");
+        assert_eq!(decide(false, vec![c(1)]), Decision::Unlock, "nothing unlocked");
         assert_eq!(decide(true, vec![]), Decision::Search);
         assert_eq!(decide(true, vec![c(1)]), Decision::Type(c(1)));
         assert_eq!(decide(true, vec![c(1), c(2)]), Decision::Pick(vec![c(1), c(2)]));
