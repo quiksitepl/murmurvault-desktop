@@ -19,13 +19,30 @@
         "height": 760,
         "minWidth": 640,
         "minHeight": 520
+      },
+      {
+        "label": "palette",
+        "url": "palette.html",
+        "title": "MurmurVault",
+        "width": 640,
+        "height": 400,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visibleOnAllWorkspaces": true,
+        "visible": false,
+        "focus": false,
+        "center": true
       }
     ],
     "security": {
       "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
       "devCsp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost ws://127.0.0.1:1420; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
       "freezePrototype": true,
-      "capabilities": ["main"]
+      "capabilities": ["main", "palette"]
     }
   },
   "bundle": {

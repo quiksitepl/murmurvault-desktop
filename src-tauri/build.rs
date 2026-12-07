@@ -12,7 +12,7 @@ fn main() {
         attributes = attributes.windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest());
     }
     // Only commands listed here exist as permissions; capabilities/main.json
-    // grants them to the main window explicitly.
+    // and capabilities/palette.json grant them to their window explicitly.
     tauri_build::try_build(attributes.app_manifest(tauri_build::AppManifest::new().commands(&[
         "probe_status",
         "request_accessibility",
@@ -55,6 +55,11 @@ fn main() {
         "vault_entry",
         "vault_entry_reveal",
         "vault_entry_copy",
+        "palette_state",
+        "palette_search",
+        "palette_copy",
+        "palette_hide",
+        "palette_open_main",
     ])))
     .expect("Tauri build configuration failed");
 }

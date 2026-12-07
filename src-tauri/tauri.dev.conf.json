@@ -11,6 +11,7 @@
     "security": {
       "capabilities": [
         "main",
+        "palette",
         "probe"
       ]
     }

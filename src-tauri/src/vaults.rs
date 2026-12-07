@@ -392,7 +392,7 @@ fn team_summary(v: &ApiTeamVault, synced_at: Option<i64>) -> VaultSummary {
 
 /// The cached lists, read under the session lock while signed in: never
 /// rows of an account that just signed out (empty lists instead).
-fn lists(vaults: &Vaults) -> Result<VaultLists, CommandError> {
+pub(crate) fn lists(vaults: &Vaults) -> Result<VaultLists, CommandError> {
     let session = &vaults.session;
     let empty = || VaultLists {
         vaults: Vec::new(),

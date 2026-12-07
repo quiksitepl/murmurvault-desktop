@@ -824,8 +824,10 @@ impl Keyring {
         })
     }
 
-    /// Which unlock the vault's resident key came from ([`Self::unlocked_at`]);
-    /// `None` when locked.
+    /// Which unlock the vault's resident key came from ([`Self::unlocked_at`],
+    /// as handed to [`Self::open_soft_with`]); `None` when locked. Lets a
+    /// list shown outside an entry view (the palette) tie a later copy to
+    /// the unlock it was shown under.
     pub fn unlock_of(&self, r: VaultRef) -> Option<u64> {
         self.live(|inner| inner.vaults.get(&r).map(|res| res.unlock))
     }
