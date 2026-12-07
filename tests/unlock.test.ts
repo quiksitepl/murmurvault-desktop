@@ -13,7 +13,10 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-import UnlockCard from "../src/components/UnlockCard.vue";
+import VaultShell from "../src/components/VaultShell.vue";
+import { setLocale } from "../src/lib/i18n";
+import type { SessionStatus } from "../src/lib/session";
+import { createToucher } from "../src/lib/shell";
 import { vaultSearch, vaultUnlockPassphrase } from "../src/lib/unlock";
 import type { VaultLists } from "../src/lib/vaults";
 
@@ -31,8 +34,39 @@ const lists: VaultLists = {
       team: null,
     },
   ],
-  teamVaults: [],
-  teamAvailable: false,
+  teamVaults: [
+    {
+      kind: "team",
+      id: 4,
+      name: "Shared",
+      position: 0,
+      secretsTotal: 0,
+      topEnabled: false,
+      autoLockMinutes: 10,
+      syncedAt: null,
+      team: {
+        ownerName: "Ada",
+        role: "member",
+        permission: "edit",
+        status: "pending",
+        rekeyRequired: false,
+        can: null,
+      },
+    },
+  ],
+  teamAvailable: true,
+};
+
+const status: SessionStatus = {
+  revision: 2,
+  state: "signedIn",
+  me: { id: 1, name: "Ada", email: "ada@example.com", locale: null, has_passkeys: false, features: [] },
+  frozenUntil: null,
+  upgradeRequired: false,
+  signedOutReason: null,
+  server: "staging.murmurvault.com",
+  signingIn: false,
+  wipePending: false,
 };
 
 const item = {
@@ -65,7 +99,9 @@ const backend = () => {
         unlocked = false;
         return null;
       case "vault_search":
-        return unlocked ? [{ vault: { kind: "private", id: 1 }, item }] : [];
+        return unlocked && String(args?.query).startsWith("git") ? [{ vault: { kind: "private", id: 1 }, item }] : [];
+      case "vault_sync":
+        return { synced: true, syncedAt: 1 };
       default:
         return null;
     }
@@ -75,7 +111,14 @@ const backend = () => {
 beforeEach(() => {
   invoke.mockReset();
   listeners.clear();
+  setLocale("en");
 });
+
+const calls = (cmd: string) => invoke.mock.calls.filter(([c]) => c === cmd).map(([, a]) => a);
+const lockedEvent = () =>
+  listeners.get("keyring-changed")?.({
+    payload: { what: "locked", vault: { kind: "private", id: 1 }, reason: "idle" },
+  });
 
 describe("unlock wrappers", () => {
   it("send the vault ref and the passphrase to Rust", async () => {
@@ -94,97 +137,274 @@ describe("unlock wrappers", () => {
   });
 });
 
-describe("UnlockCard", () => {
-  it("unlocks, lists, searches and locks; the passphrase field is cleared", async () => {
+describe("VaultShell", () => {
+  it("selects the first vault, syncs it, unlocks with the passphrase and clears the field", async () => {
     backend();
-    const w = mount(UnlockCard);
+    const w = mount(VaultShell, { props: { status, probe: false } });
     await flushPromises();
-    await w.get("[data-test=unlock-select]").trigger("click");
-    await flushPromises();
+    expect(w.get("[data-test=vault-title]").text()).toBe("Personal");
+    expect(calls("vault_sync")).toContainEqual({ vault: { kind: "private", id: 1 } });
 
-    await w.get("[data-test=unlock-passphrase]").setValue("wrong");
-    await w.get("form").trigger("submit");
+    const field = w.get("[data-test=unlock-passphrase]");
+    await field.setValue("wrong");
+    await w.get("[data-test=unlock-form]").trigger("submit");
     await flushPromises();
-    expect(w.get("[data-test=unlock-error]").text()).toBe("E_PASSPHRASE_INCORRECT");
-    expect((w.get("[data-test=unlock-passphrase]").element as HTMLInputElement).value).toBe("");
+    expect((field.element as HTMLInputElement).value).toBe("");
+    expect(w.get("[data-test=error]").text()).toBe("Incorrect passphrase or corrupted vault.");
 
-    await w.get("[data-test=unlock-passphrase]").setValue("right");
-    await w.get("form").trigger("submit");
+    await field.setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
     await flushPromises();
-    expect(w.get("[data-test=unlock-items]").text()).toContain("GitHub");
+    expect(calls("vault_unlock_passphrase").at(-1)).toEqual({ vault: { kind: "private", id: 1 }, passphrase: "right" });
+    expect(w.find("[data-test=unlock-form]").exists()).toBe(false);
+    expect(w.find("[data-test=error]").exists()).toBe(false);
+    expect(w.findAll("[data-test=item-row]").map((r) => r.text())).toEqual([expect.stringContaining("GitHub")]);
 
-    await w.get("[data-test=unlock-search]").setValue("git");
-    await flushPromises();
-    expect(w.get("[data-test=unlock-hits]").text()).toContain("GitHub");
-
-    await w.get("[data-test=unlock-lock]").trigger("click");
-    await flushPromises();
-    expect(w.find("[data-test=unlock-items]").exists()).toBe(false);
+    await w.findAll("[data-test=item-row]")[0]!.trigger("click");
+    expect(w.get("[data-test=detail]").text()).toContain("GitHub");
+    expect(w.get("[data-test=detail]").text()).toContain("Login");
   });
 
-  it("drops a synced vault's hits and asks again", async () => {
+  it("searches every unlocked vault and locks on request", async () => {
     backend();
-    const w = mount(UnlockCard);
-    await flushPromises();
-    await w.get("[data-test=unlock-select]").trigger("click");
+    const w = mount(VaultShell, { props: { status, probe: false } });
     await flushPromises();
     await w.get("[data-test=unlock-passphrase]").setValue("right");
-    await w.get("form").trigger("submit");
+    await w.get("[data-test=unlock-form]").trigger("submit");
     await flushPromises();
-    await w.get("[data-test=unlock-search]").setValue("git");
+
+    await w.get("[data-test=search]").setValue("git");
     await flushPromises();
-    expect(w.get("[data-test=unlock-hits]").text()).toContain("GitHub");
-    // Deleted on the web; the sync dropped it.
+    expect(calls("vault_search").at(-1)).toEqual({ query: "git", limit: 200 });
+    expect(w.get("[data-test=item-row]").text()).toContain("Personal");
+    await w.get("[data-test=search]").setValue("zzz");
+    await flushPromises();
+    expect(w.get("[data-test=empty]").text()).toBe("Nothing matches.");
+
+    await w.get("[data-test=lock]").trigger("click");
+    lockedEvent();
+    await flushPromises();
+    expect(w.find("[data-test=unlock-form]").exists()).toBe(true);
+    expect(w.find("[data-test=detail] h2").exists()).toBe(false);
+  });
+
+  it("hides decrypted rows as soon as a lock lands", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    await w.findAll("[data-test=item-row]")[0]!.trigger("click");
+    // The idle timer fired in Rust.
+    await invoke("vault_lock", { vault: { kind: "private", id: 1 } });
+    lockedEvent();
+    await flushPromises();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+    expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
+  });
+
+  it("drops a locked vault's search hits at once, before the reload answers", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    await w.get("[data-test=search]").setValue("git");
+    await flushPromises();
+    expect(w.findAll("[data-test=item-row]")).toHaveLength(1);
+    // The reload after the lock never answers; the event alone must clear the rows.
+    const slow = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vaults_list" || cmd === "vault_search" ? new Promise(() => {}) : slow(cmd, args),
+    );
+    lockedEvent();
+    await w.vm.$nextTick();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+  });
+
+  it("drops a synced vault's hits until the fresh search answers", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    await w.get("[data-test=search]").setValue("git");
+    await flushPromises();
+    await w.findAll("[data-test=item-row]")[0]!.trigger("click");
+    const searches = calls("vault_search").length;
+    // The entry was deleted on the web; the sync dropped it.
     const before = invoke.getMockImplementation()!;
     invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
-      cmd === "vault_search" ? new Promise(() => {}) : before(cmd, args),
+      cmd === "vault_search"
+        ? Promise.resolve([])
+        : cmd === "vault_items"
+          ? Promise.resolve({ items: [], skipped: 0 })
+          : before(cmd, args),
     );
     listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
     await w.vm.$nextTick();
-    expect(w.find("[data-test=unlock-hits]").text()).not.toContain("GitHub");
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+    await flushPromises();
+    expect(calls("vault_search").length).toBe(searches + 1);
+    expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
   });
 
-  it("restarts the idle timer on typing, never on a background sync", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      backend();
-      const w = mount(UnlockCard);
-      await flushPromises();
-      await w.get("[data-test=unlock-select]").trigger("click");
-      await flushPromises();
-      await w.get("[data-test=unlock-passphrase]").setValue("right");
-      await w.get("form").trigger("submit");
-      await flushPromises();
-      const touches = () => invoke.mock.calls.filter(([c]) => c === "vault_touch").length;
-      const before = touches();
-      // Syncs every 5 min: none of them is activity.
-      for (let i = 0; i < 3; i++) {
-        vi.setSystemTime(Date.now() + 5 * 60_000);
-        listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
-        await flushPromises();
-      }
-      expect(touches()).toBe(before);
-      vi.setSystemTime(Date.now() + 60_000);
-      await w.get("[data-test=unlock-search]").setValue("git");
-      await flushPromises();
-      expect(touches()).toBe(before + 1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("shows why a vault locked", async () => {
+  it("hides the synced vault's list and open entry until the fresh list answers", async () => {
     backend();
-    const w = mount(UnlockCard);
+    const w = mount(VaultShell, { props: { status, probe: false } });
     await flushPromises();
-    listeners.get("keyring-changed")?.({
-      payload: {
-        what: "locked",
-        vault: { kind: "private", id: 1 },
-        reason: "screenLocked",
-      },
-    });
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
     await flushPromises();
-    expect(w.get("[data-test=unlock-last-lock]").text()).toContain("screenLocked");
+    await w.findAll("[data-test=item-row]")[0]!.trigger("click");
+    expect(w.get("[data-test=detail]").text()).toContain("GitHub");
+    const answers: Array<(v: unknown) => void> = [];
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_items" ? new Promise((resolve) => answers.push(resolve)) : before(cmd, args),
+    );
+    const sync = () =>
+      listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
+    // Still there after the sync: it comes back once the fresh list holds it.
+    sync();
+    await w.vm.$nextTick();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+    expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
+    answers.shift()!({ items: [item], skipped: 0 });
+    await flushPromises();
+    expect(w.get("[data-test=detail]").text()).toContain("GitHub");
+    // Deleted on the web: it never comes back.
+    sync();
+    await w.vm.$nextTick();
+    expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
+    answers.shift()!({ items: [], skipped: 0 });
+    await flushPromises();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+    expect(w.get("[data-test=detail]").text()).not.toContain("GitHub");
+  });
+
+  it("a list read answered after a lock never shows, even after a re-unlock", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    const answers: Array<(v: unknown) => void> = [];
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_items" ? new Promise((resolve) => answers.push(resolve)) : before(cmd, args),
+    );
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    // The first list read is out; the vault locks and is unlocked again
+    // before it answers.
+    const stale = answers.shift()!;
+    lockedEvent();
+    stale({ items: [{ ...item, name: "Stale" }], skipped: 0 });
+    await flushPromises();
+    listeners.get("keyring-changed")?.({ payload: { what: "unlocked", vault: { kind: "private", id: 1 } } });
+    await flushPromises();
+    expect(w.text()).not.toContain("Stale");
+    // The read asked after the re-unlock is the one that shows.
+    for (const answer of answers.splice(0)) answer({ items: [item], skipped: 0 });
+    await flushPromises();
+    expect(w.findAll("[data-test=item-row]")).toHaveLength(1);
+    expect(w.text()).not.toContain("Stale");
+  });
+
+  it("a search answered after a lock never shows the locked vault", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    // The search goes out with no hit on screen yet; the lock lands first.
+    let answer: (v: unknown) => void = () => {};
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_search" ? new Promise((resolve) => (answer = resolve)) : before(cmd, args),
+    );
+    await w.get("[data-test=search]").setValue("git");
+    const late = answer;
+    lockedEvent();
+    late([{ vault: { kind: "private", id: 1 }, item }]);
+    await w.vm.$nextTick();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+  });
+
+  it("a sync that brings the first match re-runs the search", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    await w.get("[data-test=search]").setValue("hub");
+    await flushPromises();
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_search" ? Promise.resolve([{ vault: { kind: "private", id: 1 }, item }]) : before(cmd, args),
+    );
+    listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
+    await flushPromises();
+    expect(w.findAll("[data-test=item-row]")).toHaveLength(1);
+  });
+
+  it("never shows one vault's rows under another while it loads", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    expect(w.findAll("[data-test=item-row]")).toHaveLength(1);
+    await w.get("[data-test=sidebar-vault-team-4]").trigger("click");
+    expect(w.find("[data-test=item-row]").exists()).toBe(false);
+  });
+
+  it("does not sync or offer unlock for a pending team membership", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    invoke.mockClear();
+    await w.get("[data-test=sidebar-vault-team-4]").trigger("click");
+    await flushPromises();
+    expect(w.get("[data-test=pending]").text()).toContain("Ada still has to confirm your access");
+    expect(w.find("[data-test=unlock-form]").exists()).toBe(false);
+    expect(calls("vault_sync")).toEqual([]);
+  });
+
+  it("lock all goes to Rust", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    await w.get("[data-test=lock-all]").trigger("click");
+    expect(invoke).toHaveBeenCalledWith("vault_lock_all");
+  });
+});
+
+describe("activity", () => {
+  it("restarts a vault's idle timer at most every 10 s per vault", () => {
+    invoke.mockResolvedValue(null);
+    let now = 0;
+    const touch = createToucher(() => now);
+    const a = { kind: "private" as const, id: 1 };
+    const b = { kind: "team" as const, id: 1 };
+    touch(a);
+    touch(a);
+    touch(b);
+    now = 9_999;
+    touch(a);
+    now = 10_000;
+    touch(a);
+    touch(null);
+    expect(calls("vault_touch")).toEqual([{ vault: a }, { vault: b }, { vault: a }]);
   });
 });

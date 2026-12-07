@@ -11,7 +11,8 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-import VaultsCard from "../src/components/VaultsCard.vue";
+import VaultShell from "../src/components/VaultShell.vue";
+import type { SessionStatus } from "../src/lib/session";
 import { type VaultLists, type VaultSummary, vaultSync } from "../src/lib/vaults";
 
 const row = (over: Partial<VaultSummary>): VaultSummary => ({
@@ -41,6 +42,27 @@ const lists = (over: Partial<VaultLists> = {}): VaultLists => ({
   ...over,
 });
 
+const status: SessionStatus = {
+  revision: 2,
+  state: "signedIn",
+  me: null,
+  frozenUntil: null,
+  upgradeRequired: false,
+  signedOutReason: null,
+  server: "staging.murmurvault.com",
+  signingIn: false,
+  wipePending: false,
+};
+
+/** Answers `vaults_list` from `read`, everything else plainly. */
+const backend = (read: () => Promise<VaultLists> | VaultLists, sync: () => unknown = () => ({ synced: true })) =>
+  invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "vaults_list") return read();
+    if (cmd === "vaults_unlocked") return [];
+    if (cmd === "vault_sync") return sync();
+    return null;
+  });
+
 beforeEach(() => {
   invoke.mockReset();
   listeners.clear();
@@ -54,43 +76,28 @@ describe("vault wrappers", () => {
   });
 });
 
-describe("VaultsCard", () => {
-  it("lists cached vaults and hides team vaults when the server has them off", async () => {
-    invoke.mockResolvedValue(lists());
-    const w = mount(VaultsCard);
+describe("VaultShell lists", () => {
+  it("lists private and team vaults, and drops team vaults when the server has them off", async () => {
+    backend(() => lists());
+    const w = mount(VaultShell, { props: { status, probe: false } });
     await flushPromises();
-    expect(w.findAll("[data-test=vault-row]")).toHaveLength(1);
-    expect(w.findAll("[data-test=team-vault-row]")).toHaveLength(1);
-    expect(w.text()).toContain("Ada");
+    expect(w.find("[data-test=sidebar-vault-private-1]").exists()).toBe(true);
+    expect(w.get("[data-test=sidebar-vault-team-1]").text()).toContain("Ada");
 
-    invoke.mockResolvedValue(lists({ teamAvailable: false }));
+    backend(() => lists({ teamAvailable: false }));
     listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
     await flushPromises();
-    expect(w.findAll("[data-test=team-vault-row]")).toHaveLength(0);
-  });
-
-  it("syncs a team vault by kind and shows errors by code", async () => {
-    invoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "vault_sync") throw { code: "E_NOT_FOUND", status: 404, message: null };
-      return lists();
-    });
-    const w = mount(VaultsCard);
-    await flushPromises();
-    await w.get("[data-test=team-vault-row] button").trigger("click");
-    await flushPromises();
-    expect(invoke).toHaveBeenCalledWith("vault_sync", { vault: { kind: "team", id: 1 } });
-    expect(w.get("[data-test=vaults-error]").text()).toBe("E_NOT_FOUND (HTTP 404)");
+    expect(w.find("[data-test=sidebar-vault-team-1]").exists()).toBe(false);
   });
 
   it("never lets an older list read replace a newer one", async () => {
-    invoke.mockResolvedValue(lists());
-    const w = mount(VaultsCard);
+    backend(() => lists());
+    const w = mount(VaultShell, { props: { status, probe: false } });
     await flushPromises();
     let first: (v: VaultLists) => void = () => {};
     let second: (v: VaultLists) => void = () => {};
-    invoke
-      .mockImplementationOnce(() => new Promise((resolve) => (first = resolve)))
-      .mockImplementationOnce(() => new Promise((resolve) => (second = resolve)));
+    let n = 0;
+    backend(() => new Promise<VaultLists>((resolve) => (n++ === 0 ? (first = resolve) : (second = resolve))));
     listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
     listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
     await flushPromises();
@@ -99,36 +106,98 @@ describe("VaultsCard", () => {
     await flushPromises();
     first(lists());
     await flushPromises();
-    expect(w.findAll("[data-test=vault-row]")).toHaveLength(0);
+    expect(w.find("[data-test=sidebar-vault-private-1]").exists()).toBe(false);
+    expect(w.find("[data-test=no-vaults]").exists()).toBe(true);
   });
 
-  it("drops the previous account's lists on a session change, including late answers", async () => {
-    invoke.mockResolvedValue(lists());
-    const w = mount(VaultsCard);
+  it("never shows the failure of a list read a newer one overtook", async () => {
+    backend(() => lists());
+    const w = mount(VaultShell, { props: { status, probe: false } });
     await flushPromises();
-    expect(w.findAll("[data-test=vault-row]")).toHaveLength(1);
-
-    // A refresh sent before sign-out answers after it.
-    let answer: (v: VaultLists) => void = () => {};
-    invoke.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    let failFirst: (e: unknown) => void = () => {};
+    let n = 0;
+    backend(() =>
+      n++ === 0 ? new Promise<VaultLists>((_, reject) => (failFirst = reject)) : Promise.resolve(lists()),
+    );
     listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
-    listeners.get("session-changed")?.({ payload: { state: "signedOut", revision: 3 } });
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
     await flushPromises();
-    expect(w.findAll("[data-test=vault-row]")).toHaveLength(0);
-    answer(lists());
+    failFirst({ code: "E_NETWORK", status: 0, message: null });
     await flushPromises();
-    expect(w.findAll("[data-test=vault-row]")).toHaveLength(0);
+    expect(w.find("[data-test=error]").exists()).toBe(false);
+  });
 
-    // Signing in again loads the new account's lists.
-    invoke.mockResolvedValue(lists({ vaults: [row({ id: 9, name: "Other" })], teamVaults: [] }));
-    listeners.get("session-changed")?.({ payload: { state: "signedIn", revision: 4 } });
+  it("selects the next vault when the selected one goes away", async () => {
+    backend(() => lists());
+    const w = mount(VaultShell, { props: { status, probe: false } });
     await flushPromises();
-    expect(w.text()).toContain("Other");
-    expect(w.text()).not.toContain("Personal");
+    expect(w.get("[data-test=vault-title]").text()).toBe("Personal");
+    backend(() => lists({ vaults: [] }));
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
+    await flushPromises();
+    expect(w.get("[data-test=vault-title]").text()).toBe("Shared");
+    // The vault picked in its place syncs, as a click would.
+    const syncs = invoke.mock.calls.filter(([cmd]) => cmd === "vault_sync").map(([, a]) => a);
+    expect(syncs).toContainEqual({ vault: { kind: "team", id: 1 } });
+  });
 
-    // A late event from before the sign-in changes nothing.
-    listeners.get("session-changed")?.({ payload: { state: "signedOut", revision: 3 } });
+  it("syncs a vault selected while another vault's sync is still out", async () => {
+    const held: Array<() => void> = [];
+    backend(
+      () => lists(),
+      () => new Promise((resolve) => held.push(() => resolve({ synced: true }))),
+    );
+    const w = mount(VaultShell, { props: { status, probe: false } });
     await flushPromises();
-    expect(w.text()).toContain("Other");
+    const syncs = () => invoke.mock.calls.filter(([cmd]) => cmd === "vault_sync").map(([, a]) => a);
+    expect(syncs()).toEqual([{ vault: { kind: "private", id: 1 } }]);
+
+    await w.get("[data-test=sidebar-vault-team-1]").trigger("click");
+    await flushPromises();
+    expect(syncs()).toEqual([{ vault: { kind: "private", id: 1 } }, { vault: { kind: "team", id: 1 } }]);
+
+    // Back to the first vault while its sync is still out: not asked twice.
+    await w.get("[data-test=sidebar-vault-private-1]").trigger("click");
+    await flushPromises();
+    expect(syncs()).toHaveLength(2);
+    held.forEach((done) => done());
+    await flushPromises();
+  });
+
+  it("syncs a selected invitation once it turns active", async () => {
+    const invited = (status: "pending" | "active") =>
+      lists({
+        vaults: [],
+        teamVaults: [
+          row({
+            kind: "team",
+            id: 1,
+            name: "Shared",
+            team: { ownerName: "Ada", role: "member", permission: "edit", status, rekeyRequired: false, can: null },
+          }),
+        ],
+      });
+    backend(() => invited("pending"));
+    mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    const syncs = () => invoke.mock.calls.filter(([cmd]) => cmd === "vault_sync");
+    expect(syncs()).toHaveLength(0);
+
+    backend(() => invited("active"));
+    listeners.get("vaults-changed")?.({ payload: { what: "lists" } });
+    await flushPromises();
+    expect(syncs().map(([, a]) => a)).toEqual([{ vault: { kind: "team", id: 1 } }]);
+  });
+
+  it("shows a failed sync by its meaning", async () => {
+    backend(
+      () => lists({ teamVaults: [] }),
+      () => {
+        throw { code: "E_NOT_FOUND", status: 404, message: null };
+      },
+    );
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    expect(w.get("[data-test=error]").text()).toBe("That no longer exists.");
   });
 });
