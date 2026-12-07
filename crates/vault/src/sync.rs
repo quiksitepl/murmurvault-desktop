@@ -384,6 +384,21 @@ impl<R: Remote> Syncer<R> {
     }
 
     async fn refresh_lists_now(&self, generation: u64) -> Result<bool> {
+        // A list that contradicted a newer sync's unlock terms left those
+        // vaults denied (which answer is newer can't be told): one more
+        // round, with a ticket after that sync, settles them.
+        for _ in 0..2 {
+            let (landed, conflicted) = self.refresh_lists_round(generation).await?;
+            if !conflicted {
+                return Ok(landed);
+            }
+        }
+        Ok(true)
+    }
+
+    /// One list request and its commit. True with whether a vault came out
+    /// conflicted.
+    async fn refresh_lists_round(&self, generation: u64) -> Result<(bool, bool)> {
         let owner = self.owner(generation).ok_or(SyncError::SessionChanged)?;
         let ticket = self.ticket();
         let (vaults, team) = tokio::join!(self.remote.vaults(generation), self.remote.team_vaults(generation));
@@ -397,8 +412,8 @@ impl<R: Remote> Syncer<R> {
         // showing what it revoked; then the other half's error is reported.
         match (vaults, team) {
             (Ok(vaults), Ok(team)) => {
-                self.commit_lists(generation, ticket, &owner, Some(&vaults), team)?;
-                Ok(true)
+                let conflicted = self.commit_lists(generation, ticket, &owner, Some(&vaults), team)?;
+                Ok((true, conflicted))
             }
             (Ok(vaults), Err(e)) => {
                 self.commit_lists(generation, ticket, &owner, Some(&vaults), TeamList::Keep)?;
@@ -425,36 +440,39 @@ impl<R: Remote> Syncer<R> {
         owner: &str,
         vaults: Option<&[ApiVault]>,
         team: TeamList<'_>,
-    ) -> Result<()> {
-        let removed = self
-            .under(generation, || -> std::result::Result<Vec<VaultRef>, CacheError> {
-                // Vaults with a newer committed change keep it: this list
-                // is older for them.
-                let skip = self.newer_than(ticket);
-                let write = self.cache.write_lists(owner, vaults, team, &skip).inspect_err(|_| {
-                    // The answer still stands: what it took away goes (keys
-                    // evicted, no unlock) until a write settles it, and no
-                    // sync already out may settle it with older rows.
-                    self.bar(self.cache.deny_lists(vaults, team));
-                })?;
-                // Only after the commit: a failed write records nothing.
-                self.record(ticket, write.written);
-                // Narrowed access is a barrier as of now: a sync that
-                // started before this commit (it may carry rows and access
-                // from before the narrowing) never lands for these vaults.
-                self.record(self.ticket(), write.narrowed);
-                // Same for removals: no sync already out may bring a removed
-                // vault's rows back.
-                self.record(self.ticket(), write.removed.iter().copied());
-                // And for new unlock terms: a sync already out may carry the
-                // old passphrase wrap, which must not come back.
-                self.record(self.ticket(), write.rekeyed.iter().copied());
-                Ok(write.removed)
-            })
+    ) -> Result<bool> {
+        let (removed, conflicted) = self
+            .under(
+                generation,
+                || -> std::result::Result<(Vec<VaultRef>, bool), CacheError> {
+                    // Vaults with a newer committed change keep it: this list
+                    // is older for them.
+                    let skip = self.newer_than(ticket);
+                    let write = self.cache.write_lists(owner, vaults, team, &skip).inspect_err(|_| {
+                        // The answer still stands: what it took away goes (keys
+                        // evicted, no unlock) until a write settles it, and no
+                        // sync already out may settle it with older rows.
+                        self.bar(self.cache.deny_lists(vaults, team));
+                    })?;
+                    // Only after the commit: a failed write records nothing.
+                    self.record(ticket, write.written);
+                    // Narrowed access is a barrier as of now: a sync that
+                    // started before this commit (it may carry rows and access
+                    // from before the narrowing) never lands for these vaults.
+                    self.record(self.ticket(), write.narrowed);
+                    // Same for removals: no sync already out may bring a removed
+                    // vault's rows back.
+                    self.record(self.ticket(), write.removed.iter().copied());
+                    // And for new unlock terms: a sync already out may carry the
+                    // old passphrase wrap, which must not come back.
+                    self.record(self.ticket(), write.rekeyed.iter().copied());
+                    Ok((write.removed, !write.conflicted.is_empty()))
+                },
+            )
             .ok_or(SyncError::SessionChanged)??;
         self.removed(&removed);
         self.changed(Change::Lists);
-        Ok(())
+        Ok(conflicted)
     }
 
     /// The server has team vaults off: drop every team vault (a barrier
@@ -996,6 +1014,36 @@ mod tests {
             "resource kept"
         );
         assert!(s.cache().secrets(r).unwrap().is_empty(), "rows dropped");
+        assert!(s.newer_than(old_sync).contains(&r), "the older sync can't land");
+    }
+
+    #[tokio::test]
+    async fn unlock_terms_a_newer_sync_contradicts_bar_syncs_already_out() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![vault(1, 0)])];
+        *fake.team.lock().unwrap() = vec![Ok(vec![])];
+        let (s, session) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        let r = VaultRef::private(1);
+        let (generation, bearer) = session.credential().unwrap();
+        // The list goes out; a sync commits the old terms; the list answers
+        // with new ones. Another sync with the old terms is still out.
+        let list = s.ticket();
+        s.record(s.ticket(), [r]);
+        let old_sync = s.ticket();
+        let mut rekeyed = vault(1, 0);
+        rekeyed.state.verifier = "rekeyed".into();
+        let conflicted = s
+            .commit_lists(
+                generation,
+                list,
+                &bearer.fingerprint(),
+                Some(std::slice::from_ref(&rekeyed)),
+                TeamList::Rows(&[]),
+            )
+            .unwrap();
+        assert!(conflicted);
+        assert!(s.cache().snapshot(r).unwrap().is_none(), "denied until settled");
         assert!(s.newer_than(old_sync).contains(&r), "the older sync can't land");
     }
 
