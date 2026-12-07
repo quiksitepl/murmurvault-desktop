@@ -8,13 +8,18 @@ use std::time::Duration;
 
 use murmurvault_client::session::Status;
 use murmurvault_client::types::{VaultRef, VaultState};
+use murmurvault_core::encoding::{from_b64, to_b64};
 use murmurvault_core::record::SecretString;
 use murmurvault_vault::cache::Snapshot;
 use murmurvault_vault::index::Tier;
-use murmurvault_vault::keyring::{self, Changes, KeyringChange};
+use murmurvault_vault::keyring::{self, Changes, KeyringChange, Ticket};
+use murmurvault_vault::locked::LockedKey;
 use murmurvault_vault::{Keyring, LockReason, UnlockError};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewWindow};
+use zeroize::Zeroizing;
+
+use crate::native_auth::AuthError;
 
 use crate::account::CommandError;
 use crate::vaults::Vaults;
@@ -38,7 +43,7 @@ impl From<UnlockError> for CommandError {
     }
 }
 
-fn locked() -> CommandError {
+pub(crate) fn locked() -> CommandError {
     UnlockError::Superseded.into()
 }
 
@@ -134,13 +139,18 @@ pub fn lock_all<R: Runtime>(app: &AppHandle<R>, reason: LockReason) {
 /// The fields a passphrase unlock depends on: if any changed while
 /// Argon2id ran (passphrase changed or vault re-created on the web), the
 /// typed passphrase is checked again against the fresh state.
-fn passphrase_terms(state: &VaultState) -> (&murmurvault_client::types::KdfDto, &str, &str) {
-    (&state.kdf, &state.mk_wrapped_by_passphrase, &state.verifier)
+fn same_passphrase_terms(a: &VaultState, b: &VaultState) -> bool {
+    (&a.kdf, &a.mk_wrapped_by_passphrase, &a.verifier) == (&b.kdf, &b.mk_wrapped_by_passphrase, &b.verifier)
 }
 
 /// The vault's snapshot, read under the signed-in session `generation`
 /// while the cache belongs to that session's account (`owner`).
-fn snapshot_for(vaults: &Vaults, generation: u64, owner: &str, r: VaultRef) -> Result<Snapshot, CommandError> {
+pub(crate) fn snapshot_for(
+    vaults: &Vaults,
+    generation: u64,
+    owner: &str,
+    r: VaultRef,
+) -> Result<Snapshot, CommandError> {
     vaults
         .session
         .with_access(generation, || {
@@ -159,13 +169,64 @@ fn snapshot_for(vaults: &Vaults, generation: u64, owner: &str, r: VaultRef) -> R
 
 /// Refused while the OS lock watcher isn't up or the OS session isn't
 /// open (see [`crate::lock_triggers::ready`]).
-fn lock_watch() -> CommandError {
+pub(crate) fn lock_watch() -> CommandError {
     CommandError {
         code: "E_LOCK_WATCH",
         status: 0,
         message: None,
     }
 }
+
+pub(crate) fn code(code: &'static str) -> CommandError {
+    CommandError {
+        code,
+        status: 0,
+        message: None,
+    }
+}
+
+/// One OS prompt at a time (passkey, Touch ID, Windows Hello): a second
+/// one asked meanwhile is refused with `E_BUSY`, not queued behind a sheet
+/// the person may not see.
+pub(crate) static CEREMONY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub(crate) fn ceremony() -> Result<tokio::sync::SemaphorePermit<'static>, CommandError> {
+    CEREMONY.try_acquire().map_err(|_| code("E_BUSY"))
+}
+
+/// An unlock admitted: its ticket, taken before anything is read (a lock,
+/// sign-out or removal from here on supersedes it), and the session it
+/// runs under (every read is under this generation, so a sign-out and a
+/// new sign-in meanwhile end it).
+pub(crate) struct Admitted {
+    pub ticket: Ticket,
+    pub generation: u64,
+    pub owner: String,
+}
+
+/// Admit an unlock of `vault`. `E_LOCK_WATCH` while the OS lock triggers
+/// aren't registered (Windows, moments after sign-in) or the OS says the
+/// screen is locked: a key mustn't be resident that a screen lock couldn't
+/// remove.
+pub(crate) fn admit(vaults: &Vaults, vault: VaultRef) -> Result<Admitted, CommandError> {
+    // Ticket first: a lock watcher that stops after this check also locks
+    // everything, which supersedes the ticket.
+    let ticket = vaults.keyring.begin(vault);
+    let (generation, bearer) = vaults.session.credential().ok_or_else(locked)?;
+    let owner = bearer.fingerprint();
+    drop(bearer);
+    if !crate::lock_triggers::ready() {
+        return Err(lock_watch());
+    }
+    Ok(Admitted {
+        ticket,
+        generation,
+        owner,
+    })
+}
+
+/// Derives the vault key from the vault's state, on a blocking worker.
+pub(crate) type Deriver = Arc<dyn Fn(&VaultState) -> Result<LockedKey, UnlockError> + Send + Sync>;
 
 enum Install {
     /// Installed; these keyring changes are announced once every lock is let go.
@@ -174,60 +235,41 @@ enum Install {
     Again(Box<Snapshot>),
 }
 
-/// Unlock with the vault's passphrase. Argon2id runs on a blocking thread
-/// with the vault's stored params and hands back the key already on its
-/// locked page; the passphrase is wiped when dropped.
+/// The common end of every unlock. `derive` runs on a blocking thread and
+/// hands back the key already on its locked page; it is registered with the
+/// keyring as its ticket is checked ([`Keyring::lend_candidate`]), so a lock
+/// from then on zeroes it wherever it is.
 ///
-/// Order matters: the ticket is taken before anything is read, so a lock,
-/// sign-out or removal during the unlock supersedes it. The key is then
-/// installed under the same signed-in session it was derived for and under
-/// the cache lock, against the state and rows as they are at that moment:
-/// no commit (whose keyring refresh would miss a vault not yet unlocked)
-/// can land in between. If the unlock terms changed while deriving (a
-/// passphrase change synced meanwhile), the passphrase is tried again on
-/// the fresh terms, whether or not the first derive succeeded. The vault
-/// then syncs in the background.
-///
-/// `E_LOCK_WATCH` while the OS lock triggers aren't registered (Windows,
-/// moments after sign-in): a key mustn't be resident that a screen lock
-/// couldn't remove. Also while the OS says the screen is locked or another
-/// session is in front, asked again as the key goes in: an unlock asked
-/// before a lock but run after it never installs a key on a locked screen
-/// ([`crate::lock_triggers::ready`]).
-#[tauri::command]
-pub async fn vault_unlock_passphrase(
-    vaults: State<'_, Vaults>,
+/// The key is installed under the same signed-in session it was derived
+/// for and under the cache lock, against the state and rows as they are at
+/// that moment: no commit (whose keyring refresh would miss a vault not yet
+/// unlocked) can land in between. If the unlock terms changed while
+/// deriving (`same_terms` says no: a passphrase change synced meanwhile),
+/// `derive` runs again on the fresh state, whether or not the first one
+/// succeeded. The OS is asked again as the key goes in (after the index is
+/// built): an unlock asked before a screen lock but finishing after it
+/// never installs a key on a locked screen. The vault then syncs in the
+/// background.
+pub(crate) async fn install(
+    vaults: &Vaults,
     vault: VaultRef,
-    passphrase: SecretString,
+    admitted: &Admitted,
+    mut snap: Snapshot,
+    derive: Deriver,
+    same_terms: impl Fn(&VaultState, &VaultState) -> bool,
 ) -> Result<(), CommandError> {
     let keyring: Arc<Keyring> = vaults.keyring.clone();
-    // Ticket first: a lock watcher that stops after this check also locks
-    // everything, which supersedes the ticket.
-    let ticket = keyring.begin(vault);
-    // The session too, at admission: a sign-out and a new sign-in while
-    // this waits its turn below end it (every read is under this
-    // generation), so a passphrase typed before never opens anything after.
-    let (generation, bearer) = vaults.session.credential().ok_or_else(locked)?;
-    let owner = bearer.fingerprint();
-    drop(bearer);
-    if !crate::lock_triggers::ready() {
-        return Err(lock_watch());
-    }
-    let _one = DERIVING.acquire().await.map_err(|_| locked())?;
-    // Queued behind another unlock: give up if this one was superseded.
-    if !keyring.is_current(ticket) {
-        return Err(locked());
-    }
-    let mut snap = snapshot_for(&vaults, generation, &owner, vault)?;
-    let passphrase = Arc::new(passphrase);
+    let Admitted {
+        ticket,
+        generation,
+        ref owner,
+    } = *admitted;
     // A change mid-derive costs one more derive; give up after a few.
     for _ in 0..3 {
-        let (state, pw, k) = (snap.state.clone(), passphrase.clone(), keyring.clone());
+        let (state, d, k) = (snap.state.clone(), derive.clone(), keyring.clone());
         let derived = tauri::async_runtime::spawn_blocking(move || {
-            let derived = keyring::derive_with_passphrase(&state, pw.expose().as_bytes())?;
-            // Registered with the keyring as its ticket is checked: a lock
-            // from here on zeroes it, wherever it is; one that came while
-            // deriving drops it here, on the worker.
+            let derived = d(&state)?;
+            // A lock that came while deriving drops the key here, on the worker.
             k.lend_candidate(ticket, derived)
         })
         .await
@@ -248,12 +290,9 @@ pub async fn vault_unlock_passphrase(
                     cache
                         .with_snapshot(vault, |fresh| {
                             let fresh = fresh.ok_or_else(locked)?;
-                            if passphrase_terms(&fresh.state) != passphrase_terms(&snap.state) {
+                            if !same_terms(&fresh.state, &snap.state) {
                                 return Ok(Install::Again(Box::new(fresh)));
                             }
-                            // The OS is asked again as the key goes in (after
-                            // the index is built): the screen may have locked
-                            // meanwhile, its notice not yet here.
                             let changes = keyring.adopt_candidate_quiet(
                                 derived?,
                                 &fresh.state,
@@ -280,6 +319,106 @@ pub async fn vault_unlock_passphrase(
         }
     }
     Err(locked())
+}
+
+/// Unlock with the vault's passphrase. Argon2id runs on a blocking thread
+/// with the vault's stored params; the passphrase is wiped when dropped.
+/// See [`install`] for the order of checks.
+///
+/// The passphrase arrives as JSON over IPC. The webview's copy (a JS
+/// string) can't be wiped, nor can the request body Tauri owns, so taking
+/// it as raw bytes instead would remove no unwiped copy; only a native
+/// input field would.
+#[tauri::command]
+pub async fn vault_unlock_passphrase(
+    vaults: State<'_, Vaults>,
+    vault: VaultRef,
+    passphrase: SecretString,
+) -> Result<(), CommandError> {
+    let admitted = admit(&vaults, vault)?;
+    let _one = DERIVING.acquire().await.map_err(|_| locked())?;
+    // Queued behind another unlock: give up if this one was superseded.
+    if !vaults.keyring.is_current(admitted.ticket) {
+        return Err(locked());
+    }
+    let snap = snapshot_for(&vaults, admitted.generation, &admitted.owner, vault)?;
+    let passphrase = Arc::new(passphrase);
+    let derive: Deriver =
+        Arc::new(move |state: &VaultState| keyring::derive_with_passphrase(state, passphrase.expose().as_bytes()));
+    install(&vaults, vault, &admitted, snap, derive, same_passphrase_terms).await
+}
+
+/// What a passkey unlock with `credential` depends on: the verifier and
+/// that passkey's wrap (salt and wrapped key).
+fn passkey_terms<'a>(state: &'a VaultState, credential: &str) -> (&'a str, Option<(&'a str, &'a str)>) {
+    (
+        &state.verifier,
+        state
+            .wrappers
+            .iter()
+            .find(|w| w.credential_id == credential)
+            .map(|w| (w.prf_salt.as_str(), w.mk_wrapped_by_passkey.as_str())),
+    )
+}
+
+/// The passkey ceremony's failure as an error code (mobile's codes).
+fn passkey_error(e: AuthError) -> CommandError {
+    code(match e {
+        AuthError::Cancelled => "E_PASSKEY_CANCELLED",
+        AuthError::NoCredential => "E_PASSKEY_NO_CREDENTIAL",
+        AuthError::PrfUnsupported => "E_PRF_UNSUPPORTED",
+        AuthError::Unsupported => "E_PASSKEY_UNSUPPORTED",
+        AuthError::Invalidated | AuthError::Lockout | AuthError::Failed => "E_PASSKEY_FAILED",
+    })
+}
+
+/// Unlock with a passkey linked to the vault (plan Q6): one native
+/// assertion over every linked passkey with the vault's PRF salt (web
+/// rule), the PRF output unwraps the key. AuthenticationServices on macOS,
+/// webauthn.dll on Windows; the prompt is over `window`. One prompt at a
+/// time (`E_BUSY`). A lock while the prompt is up supersedes the unlock:
+/// the answer is dropped.
+#[tauri::command]
+pub async fn vault_unlock_passkey<R: Runtime>(
+    window: WebviewWindow<R>,
+    vaults: State<'_, Vaults>,
+    vault: VaultRef,
+) -> Result<(), CommandError> {
+    let admitted = admit(&vaults, vault)?;
+    let _one = ceremony()?;
+    let snap = snapshot_for(&vaults, admitted.generation, &admitted.owner, vault)?;
+    let (salt_b64, ids_b64) = keyring::passkey_request(&snap.state)?;
+    let salt = Zeroizing::new(from_b64(&salt_b64).map_err(|_| UnlockError::BadState)?);
+    let ids: Vec<Vec<u8>> = ids_b64.iter().filter_map(|id| from_b64(id).ok()).collect();
+    if ids.is_empty() {
+        return Err(UnlockError::BadState.into());
+    }
+    let rp_id = vaults.session.api().env().host().to_string();
+    let assertion =
+        tauri::async_runtime::spawn_blocking(move || crate::native_auth::passkey_assert(&window, &rp_id, &salt, &ids))
+            .await
+            .map_err(|_| code("E_PASSKEY_FAILED"))?
+            .map_err(passkey_error)?;
+    if !vaults.keyring.is_current(admitted.ticket) {
+        return Err(locked());
+    }
+    let credential = to_b64(&assertion.credential_id);
+    let prf = Arc::new(assertion.prf);
+    let used = credential.clone();
+    let derive: Deriver = Arc::new(move |state: &VaultState| {
+        // Fresh terms (a re-derive): the passkey must still be linked with
+        // the salt the authenticator answered for.
+        let (_, wrap) = passkey_terms(state, &used);
+        match wrap {
+            Some((salt, _)) if salt == salt_b64 => keyring::derive_with_prf(state, &used, &prf),
+            Some(_) => Err(UnlockError::Superseded),
+            None => Err(UnlockError::PasskeyNotLinked),
+        }
+    });
+    install(&vaults, vault, &admitted, snap, derive, move |a, b| {
+        passkey_terms(a, &credential) == passkey_terms(b, &credential)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -343,8 +482,9 @@ pub struct VaultItems {
 }
 
 /// The unlocked vault's decrypted list, newest first. `E_LOCKED` when
-/// locked.
-#[tauri::command]
+/// locked. Off the main thread: it waits for the session and cache locks,
+/// which a sync holds while it commits.
+#[tauri::command(async)]
 pub fn vault_items(vaults: State<'_, Vaults>, vault: VaultRef) -> Result<VaultItems, CommandError> {
     decrypted_read(&vaults, |keyring| {
         keyring.with_index(vault, |idx| VaultItems {
@@ -359,13 +499,22 @@ pub fn vault_items(vaults: State<'_, Vaults>, vault: VaultRef) -> Result<VaultIt
 /// Read the keyring's decrypted lists under the signed-in session and the
 /// cache connection: never between a commit and the keyring refresh that
 /// goes with it, never across a sign-out. Keyring events (idle locks) go out
-/// after both are released. `None` when signed out.
+/// after both are released. `None` when signed out, and while the OS says
+/// the screen is locked (its notice may not have locked the keyring yet):
+/// asked again once the locks are held, right before the answer is built.
 pub(crate) fn decrypted_read<T>(vaults: &Vaults, f: impl FnOnce(&Keyring) -> T) -> Option<T> {
     let (generation, _) = vaults.session.credential()?;
     keyring::deferring(|| {
         vaults
             .session
-            .with_access(generation, || vaults.syncer.cache().hold(|| f(&vaults.keyring)).ok())
+            .with_access(generation, || {
+                vaults
+                    .syncer
+                    .cache()
+                    .hold(|| crate::lock_triggers::ready().then(|| f(&vaults.keyring)))
+                    .ok()
+                    .flatten()
+            })
             .flatten()
     })
 }
@@ -378,8 +527,8 @@ pub struct SearchHit {
 }
 
 /// Search every unlocked vault (name, username, URL host). Locked vaults
-/// are skipped.
-#[tauri::command]
+/// are skipped. Off the main thread, like [`vault_items`].
+#[tauri::command(async)]
 pub fn vault_search(vaults: State<'_, Vaults>, query: String, limit: Option<usize>) -> Vec<SearchHit> {
     decrypted_read(&vaults, |keyring| keyring.search(&query, limit.unwrap_or(50).min(500)))
         .unwrap_or_default()
@@ -389,4 +538,48 @@ pub fn vault_search(vaults: State<'_, Vaults>, query: String, limit: Option<usiz
             item: item.into(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(wrappers: serde_json::Value) -> VaultState {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "V", "position": 0, "topEnabled": false, "topSecretsTotal": 0,
+            "autoLockMinutes": 10, "topWindowSeconds": 180, "topWindowExpiresAt": null,
+            "mkWrappedByPassphrase": "W", "verifier": "V1",
+            "kdf": {"salt": "S", "params": {"algo": "argon2id13", "ops": 3, "mem": 8192, "alg": 2}},
+            "wrappers": wrappers,
+        }))
+        .unwrap()
+    }
+
+    fn wrapper(cred: &str, salt: &str, wrapped: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": 1, "credentialId": cred, "name": name, "prfSalt": salt,
+            "mkWrappedByPasskey": wrapped, "tkWrappedByPasskey": null, "hasTopKey": false,
+        })
+    }
+
+    #[test]
+    fn a_passkey_unlock_depends_on_its_own_wrap_and_the_verifier_only() {
+        let base = state(serde_json::json!([
+            wrapper("a", "s", "m", "Mac"),
+            wrapper("b", "s", "n", "Key")
+        ]));
+        let same = |other: &VaultState| passkey_terms(&base, "a") == passkey_terms(other, "a");
+        // Renamed, another passkey changed or gone, the passphrase changed: still the same terms.
+        assert!(same(&state(serde_json::json!([wrapper("a", "s", "m", "Renamed")]))));
+        let mut passphrase = base.clone();
+        passphrase.mk_wrapped_by_passphrase = "W2".into();
+        assert!(same(&passphrase));
+        // Its own wrap rewrapped or re-salted, or unlinked, or a new verifier: changed.
+        assert!(!same(&state(serde_json::json!([wrapper("a", "s", "m2", "Mac")]))));
+        assert!(!same(&state(serde_json::json!([wrapper("a", "s2", "m", "Mac")]))));
+        assert!(!same(&state(serde_json::json!([wrapper("b", "s", "n", "Key")]))));
+        let mut verifier = base.clone();
+        verifier.verifier = "V2".into();
+        assert!(!same(&verifier));
+    }
 }

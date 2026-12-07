@@ -200,7 +200,7 @@ impl Denied {
 }
 
 /// Create (or truncate) `path` for writing, owner-only on Unix.
-fn owner_only(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn owner_only(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -215,7 +215,7 @@ fn owner_only(path: &Path) -> std::io::Result<std::fs::File> {
 /// entry survives power loss. Unix: fsync on the directory, its error
 /// returned. Windows: a directory handle (backup semantics) flushed, best
 /// effort (not every volume flushes one), reported as success.
-fn sync_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
     };
@@ -892,6 +892,22 @@ impl Cache {
         Ok(out)
     }
 
+    /// Every vault the cache holds, denied ones included: a denial hides a
+    /// vault for now, only a list write that drops it removes it. For
+    /// device records that must outlive a passing denial (quick unlock).
+    pub fn held(&self) -> Result<std::collections::HashSet<VaultRef>> {
+        let conn = self.lock()?;
+        let mut out = std::collections::HashSet::new();
+        for kind in [VaultKind::Private, VaultKind::Team] {
+            let (vaults, _) = tables(kind);
+            let mut stmt = conn.prepare(&format!("SELECT id FROM {vaults}"))?;
+            for id in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+                out.insert(VaultRef { kind, id: id? as u64 });
+            }
+        }
+        Ok(out)
+    }
+
     /// Private vaults as last seen online, in the owner's order.
     pub fn vaults(&self) -> Result<Vec<ApiVault>> {
         let mut list: Vec<ApiVault> = self.read_resources(VaultKind::Private)?;
@@ -1182,7 +1198,15 @@ impl Cache {
             self.quarantine();
         }
         self.purge(&conn, true);
-        self.publish(conn, Touched::All, &narrowed, &removed);
+        // A conflicted vault now reads as gone (denied), but it wasn't
+        // removed: its key goes as `KeyChanged`, like any other change of
+        // unlock terms, not `Removed`.
+        let keyed: Vec<VaultRef> = narrowed
+            .iter()
+            .chain(conflicted.iter().filter(|r| !narrowed.contains(r)))
+            .copied()
+            .collect();
+        self.publish(conn, Touched::All, &keyed, &removed);
         Ok(ListWrite {
             removed,
             written,
@@ -1979,6 +2003,67 @@ pub(crate) mod tests {
         c.write_lists("o", Some(std::slice::from_ref(&rekeyed)), TeamList::Keep, &none)
             .unwrap();
         assert_eq!(c.snapshot(r).unwrap().unwrap().state.verifier, "rekeyed");
+    }
+
+    #[test]
+    fn held_vaults_include_denied_ones_until_a_list_drops_them() {
+        let c = Cache::open_in_memory().unwrap();
+        c.bind_owner("o").unwrap();
+        let none = HashSet::new();
+        c.write_lists("o", Some(&[vault(1, 0), vault(2, 1)]), TeamList::Keep, &none)
+            .unwrap();
+        c.deny_vault(VaultRef::private(2));
+        assert_eq!(c.vaults().unwrap().len(), 1, "denied: not listed");
+        assert_eq!(c.held().unwrap(), [VaultRef::private(1), VaultRef::private(2)].into());
+        c.write_lists("o", Some(&[vault(1, 0)]), TeamList::Keep, &none).unwrap();
+        assert_eq!(c.held().unwrap(), [VaultRef::private(1)].into());
+    }
+
+    #[test]
+    fn a_conflict_locks_its_vault_as_a_key_change_not_a_removal() {
+        use crate::keyring::tests::fixture;
+        use crate::keyring::KeyringChange;
+        use crate::locked::LockedKey;
+
+        let c = Cache::open_in_memory().unwrap();
+        let k = std::sync::Arc::new(Keyring::new());
+        c.attach_keyring(k.clone());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        k.set_on_change(move |change| log.lock().unwrap().push(change));
+        c.bind_owner("o").unwrap();
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        let mut v = vault(1, 0);
+        v.state = state;
+        let none = HashSet::new();
+        c.write_lists("o", Some(std::slice::from_ref(&v)), TeamList::Keep, &none)
+            .unwrap();
+        let snap = c.snapshot(r).unwrap().unwrap();
+        k.adopt(
+            k.begin(r),
+            &snap.state,
+            LockedKey::new(Key32::from_bytes(*mk.expose())),
+            &snap.rows,
+            snap.revision,
+        )
+        .unwrap();
+        // New unlock terms in a list that a newer sync (the skip) contradicts.
+        let mut rekeyed = v.clone();
+        rekeyed.state.verifier = "rekeyed".into();
+        let skip: HashSet<VaultRef> = [r].into();
+        let write = c
+            .write_lists("o", Some(std::slice::from_ref(&rekeyed)), TeamList::Keep, &skip)
+            .unwrap();
+        assert_eq!(write.conflicted, vec![r]);
+        assert!(!k.is_unlocked(r));
+        assert_eq!(
+            seen.lock().unwrap().last(),
+            Some(&KeyringChange::Locked {
+                vault: r,
+                reason: crate::LockReason::KeyChanged
+            })
+        );
     }
 
     #[test]
