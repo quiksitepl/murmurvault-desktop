@@ -22,6 +22,7 @@
 //! cache changes can't leave an older list in place.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -152,19 +153,68 @@ struct WorkKeys {
     team: Option<Opener<'static>>,
 }
 
-type WorkSlot = Arc<Mutex<Option<WorkKeys>>>;
+/// One lent set of [`WorkKeys`].
+struct Work {
+    /// Set by a lock before it waits for `keys`: the work stops at the next
+    /// row instead of taking the mutex again ahead of the lock.
+    revoking: AtomicBool,
+    keys: Mutex<Option<WorkKeys>>,
+}
+
+type WorkSlot = Arc<Work>;
 
 fn held(s: &WorkSlot) -> std::sync::MutexGuard<'_, Option<WorkKeys>> {
-    s.lock().unwrap_or_else(PoisonError::into_inner)
+    s.keys.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The keys lent in `s`, unless a lock is taking them.
+fn borrowed(s: &WorkSlot) -> Option<std::sync::MutexGuard<'_, Option<WorkKeys>>> {
+    if s.revoking.load(Ordering::Acquire) {
+        return None;
+    }
+    let keys = held(s);
+    (keys.is_some() && !s.revoking.load(Ordering::Acquire)).then_some(keys)
 }
 
 impl WorkKeys {
     fn new(key: LockedKey, r: VaultRef, state: &VaultState) -> Result<Self, CryptoError> {
-        let team = match &state.team {
-            Some(t) => Some(Opener::team_owned(key.key(), r, t)?),
-            None => None,
-        };
-        Ok(Self { key, team })
+        let mut keys = Self { key, team: None };
+        keys.prepare(r, state)?;
+        Ok(keys)
+    }
+
+    /// Derive a team's keys from the member key (nothing for a private
+    /// vault). The derivation's copies on the stack are wiped before this
+    /// returns.
+    fn prepare(&mut self, r: VaultRef, state: &VaultState) -> Result<(), CryptoError> {
+        let team = team_keys(&self.key, r, state);
+        crate::locked::wipe_stack();
+        self.team = team?;
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn team_keys(key: &LockedKey, r: VaultRef, state: &VaultState) -> Result<Option<Opener<'static>>, CryptoError> {
+    state
+        .team
+        .as_ref()
+        .map(|t| Opener::team_owned(key.key(), r, t))
+        .transpose()
+}
+
+/// A derived key waiting to be adopted ([`Keyring::lend_candidate`]). It is
+/// registered with the keyring from the moment its ticket is checked, so a
+/// lock at any point after (on its way to the adopting task, while its list
+/// is built) zeroes it; dropping the candidate zeroes it too.
+pub struct Candidate {
+    ticket: Ticket,
+    slot: WorkSlot,
+}
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        *held(&self.slot) = None;
     }
 }
 
@@ -208,8 +258,14 @@ impl Inner {
 
     /// Lend `keys` to work on `r` outside the lock.
     fn lend(&mut self, r: VaultRef, keys: WorkKeys) -> WorkSlot {
-        let slot = Arc::new(Mutex::new(Some(keys)));
-        self.work.entry(r).or_default().push(slot.clone());
+        let slot = Arc::new(Work {
+            revoking: AtomicBool::new(false),
+            keys: Mutex::new(Some(keys)),
+        });
+        let list = self.work.entry(r).or_default();
+        // Slots whose work is gone (a dropped candidate, already emptied).
+        list.retain(|s| Arc::strong_count(s) > 1);
+        list.push(slot.clone());
         slot
     }
 
@@ -228,7 +284,12 @@ impl Inner {
     fn revoke_work(&mut self, which: impl Fn(VaultRef) -> bool) {
         let refs: Vec<VaultRef> = self.work.keys().copied().filter(|r| which(*r)).collect();
         for r in refs {
-            for slot in self.work.remove(&r).unwrap_or_default() {
+            let slots = self.work.remove(&r).unwrap_or_default();
+            // Flag them all first: each work stops at its next row.
+            for slot in &slots {
+                slot.revoking.store(true, Ordering::Release);
+            }
+            for slot in slots {
                 // Waits for at most one row's decrypt.
                 *held(&slot) = None;
             }
@@ -420,28 +481,54 @@ impl Keyring {
         revision: u64,
         allowed: impl FnOnce() -> bool,
     ) -> Result<Changes, UnlockError> {
+        let candidate = self.lend_candidate(ticket, key)?;
+        self.adopt_candidate_quiet(candidate, state, rows, revision, allowed)
+    }
+
+    /// Register a freshly derived `key` for the unlock that took `ticket`,
+    /// in the same step that checks the ticket: from here on any lock of the
+    /// vault zeroes it ([`Candidate`]). Call it where the key was derived.
+    pub fn lend_candidate(&self, ticket: Ticket, key: LockedKey) -> Result<Candidate, UnlockError> {
+        let mut inner = self.lock_inner();
+        if inner.epoch(ticket.vault) != ticket.epoch {
+            return Err(UnlockError::Superseded);
+        }
+        let slot = inner.lend(ticket.vault, WorkKeys { key, team: None });
+        Ok(Candidate { ticket, slot })
+    }
+
+    /// [`Self::adopt_quiet_if`] for a key already lent as `candidate`: it is
+    /// checked, given its team keys and used for the list where it is lent,
+    /// so a lock at any point zeroes it.
+    pub fn adopt_candidate_quiet(
+        &self,
+        candidate: Candidate,
+        state: &VaultState,
+        rows: &[ApiSecret],
+        revision: u64,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<Changes, UnlockError> {
+        let (ticket, work) = (candidate.ticket, &candidate.slot);
         let r = ticket.vault;
         if state.id != r.id || state_kind(state) != r.kind {
             return Err(UnlockError::BadState);
         }
         usable(state)?;
-        if !opens_verifier(key.key(), &state.verifier) {
-            return Err(UnlockError::VerifierMismatch);
-        }
-        // Membership keys that don't open leave nothing readable: no unlock.
-        let keys = WorkKeys::new(key, r, state).map_err(|_| UnlockError::Crypto)?;
-        // The candidate is lent, not held, while its list is built: a lock
-        // meanwhile zeroes it at once instead of waiting for every row.
-        let work = {
-            let mut inner = self.lock_inner();
-            if inner.epoch(r) != ticket.epoch {
+        {
+            let Some(mut keys) = borrowed(work) else {
                 return Err(UnlockError::Superseded);
+            };
+            let keys = keys.as_mut().ok_or(UnlockError::Superseded)?;
+            if !opens_verifier(keys.key.key(), &state.verifier) {
+                return Err(UnlockError::VerifierMismatch);
             }
-            inner.lend(r, keys)
-        };
-        let built = rebuild_index(&work, rows);
+            // Membership keys that don't open leave nothing readable: no
+            // unlock.
+            keys.prepare(r, state).map_err(|_| UnlockError::Crypto)?;
+        }
+        let built = rebuild_index(work, rows);
         let (adopted, mut changes) = self.live_quiet(|inner| {
-            let keys = inner.take_back(r, &work);
+            let keys = inner.take_back(r, work);
             let (Some(index), Some(WorkKeys { key, team })) = (built, keys) else {
                 return Err(UnlockError::Superseded);
             };
@@ -769,7 +856,7 @@ impl Keyring {
 fn rebuild_index(work: &WorkSlot, rows: &[ApiSecret]) -> Option<VaultIndex> {
     let mut index = VaultIndex::default();
     for row in rows {
-        let keys = held(work);
+        let keys = borrowed(work)?;
         let item = open_row(keys.as_ref()?, row);
         // Keys and plaintext the decrypt left on this thread's stack go
         // before the keys are let go (a lock may drop them elsewhere).
@@ -1217,6 +1304,60 @@ pub(crate) mod tests {
         assert!(held(&work).is_none(), "the lock zeroed the lent keys");
         assert!(rebuild_index(&work, &rows).is_none(), "and the work stops");
         assert!(k.lock_inner().work.is_empty());
+    }
+
+    #[test]
+    fn a_lock_zeroes_a_candidate_on_its_way_to_adoption() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        let candidate = k.lend_candidate(k.begin(r), LockedKey::new(mk)).unwrap();
+        k.lock(r, LockReason::Sleep);
+        assert!(held(&candidate.slot).is_none(), "zeroed before adoption");
+        assert_eq!(
+            k.adopt_candidate_quiet(candidate, &state, &[], 1, || true).unwrap_err(),
+            UnlockError::Superseded
+        );
+        assert!(!k.is_unlocked(r));
+    }
+
+    #[test]
+    fn a_stale_ticket_never_lends_its_key() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (_, mk, _) = fixture(r);
+        let ticket = k.begin(r);
+        k.lock(r, LockReason::Sleep);
+        assert!(k.lend_candidate(ticket, LockedKey::new(mk)).is_err());
+        assert!(k.lock_inner().work.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_candidate_is_zeroed_and_pruned() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (_, mk, _) = fixture(r);
+        let candidate = k.lend_candidate(k.begin(r), LockedKey::new(copy(&mk))).unwrap();
+        let slot = candidate.slot.clone();
+        drop(candidate);
+        assert!(held(&slot).is_none());
+        drop(slot);
+        let _next = k.lend_candidate(k.begin(r), LockedKey::new(mk)).unwrap();
+        assert_eq!(k.lock_inner().work[&r].len(), 1, "the dropped one's slot went");
+    }
+
+    #[test]
+    fn a_revoking_slot_stops_the_work_before_its_next_row() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        let work = k
+            .lock_inner()
+            .lend(r, WorkKeys::new(LockedKey::new(mk), r, &state).unwrap());
+        let rows = [crate::cache::tests::soft(1, "2026-01-01")];
+        work.revoking.store(true, Ordering::Release);
+        assert!(held(&work).is_some(), "a lock is still waiting for the keys");
+        assert!(rebuild_index(&work, &rows).is_none(), "the work gives way");
     }
 
     #[test]

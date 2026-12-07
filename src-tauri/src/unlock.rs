@@ -223,13 +223,11 @@ pub async fn vault_unlock_passphrase(
     for _ in 0..3 {
         let (state, pw, k) = (snap.state.clone(), passphrase.clone(), keyring.clone());
         let derived = tauri::async_runtime::spawn_blocking(move || {
-            let derived = keyring::derive_with_passphrase(&state, pw.expose().as_bytes());
-            // Locked while deriving: the key page goes here, on the worker,
-            // not whenever the waiting task next runs.
-            if !k.is_current(ticket) {
-                return Err(UnlockError::Superseded);
-            }
-            derived
+            let derived = keyring::derive_with_passphrase(&state, pw.expose().as_bytes())?;
+            // Registered with the keyring as its ticket is checked: a lock
+            // from here on zeroes it, wherever it is; one that came while
+            // deriving drops it here, on the worker.
+            k.lend_candidate(ticket, derived)
         })
         .await
         .map_err(|_| UnlockError::Crypto)?;
@@ -255,10 +253,9 @@ pub async fn vault_unlock_passphrase(
                             // The OS is asked again as the key goes in (after
                             // the index is built): the screen may have locked
                             // meanwhile, its notice not yet here.
-                            let changes = keyring.adopt_quiet_if(
-                                ticket,
-                                &fresh.state,
+                            let changes = keyring.adopt_candidate_quiet(
                                 derived?,
+                                &fresh.state,
                                 &fresh.rows,
                                 fresh.revision,
                                 crate::lock_triggers::ready,
