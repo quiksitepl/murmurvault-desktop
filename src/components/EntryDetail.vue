@@ -71,10 +71,13 @@ const toggle = async (key: string) => {
     revealed.value = rest;
     return;
   }
+  // Only from a soft entry's view, under the unlock it was read with.
+  const unlock = entry.value?.unlock;
+  if (unlock == null) return;
   const mine = ++asks;
   revealing.set(key, mine);
   try {
-    const value = await vaultEntryReveal(props.vault, props.item.id, props.item.revision, key);
+    const value = await vaultEntryReveal(props.vault, props.item.id, props.item.revision, unlock, key);
     if (alive && revealing.get(key) === mine) revealed.value = { ...revealed.value, [key]: value };
   } catch (e) {
     if (alive && revealing.get(key) === mine && !changed(e)) error.value = errorMessage(e);

@@ -75,7 +75,7 @@ describe("EntryDetail", () => {
 
     await w.get("[data-test=reveal-password]").trigger("click");
     await flushPromises();
-    expect(calls("vault_entry_reveal")).toEqual([{ vault, id: 7, revision: "r1", field: "password" }]);
+    expect(calls("vault_entry_reveal")).toEqual([{ vault, id: 7, revision: "r1", unlock: 5, field: "password" }]);
     expect(w.get("[data-test=field-password] [data-test=value]").text()).toBe("hunter2");
 
     await w.get("[data-test=reveal-password]").trigger("click");

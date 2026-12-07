@@ -106,6 +106,11 @@ mod imp {
             Ok(())
         }
 
+        /// Whether what was on the pasteboard before is gone (written over).
+        pub fn took(&self) -> bool {
+            self.change_count.is_some()
+        }
+
         pub fn finish(mut self) -> Result<(Mark, Value), String> {
             let change_count = self.change_count.take().ok_or("E_NOT_FILLED")?;
             Ok((
@@ -345,7 +350,36 @@ mod imp {
     pub struct Staged {
         hwnd: Option<HWND>,
         open: bool,
+        /// `EmptyClipboard` succeeded: what was there before is gone, and a
+        /// drop empties again whatever was written since.
+        emptied: bool,
+        formats: Formats,
         nonce: Option<[u8; 16]>,
+    }
+
+    /// The registered formats a copy writes, registered before the
+    /// clipboard is touched: a registration that fails leaves it as it was.
+    struct Formats {
+        exclude: u32,
+        history: u32,
+        cloud: u32,
+        marker: u32,
+    }
+
+    impl Formats {
+        fn register() -> Result<Self, String> {
+            let formats = Self {
+                exclude: register("ExcludeClipboardContentFromMonitorProcessing"),
+                history: register("CanIncludeInClipboardHistory"),
+                cloud: register("CanUploadToCloudClipboard"),
+                marker: register(COPY_MARKER),
+            };
+            let all = [formats.exclude, formats.history, formats.cloud, formats.marker];
+            if all.contains(&0) {
+                return Err("E_REGISTER_FORMAT".into());
+            }
+            Ok(formats)
+        }
     }
 
     /// `still_wanted` is asked with the clipboard open, right before it is
@@ -356,6 +390,7 @@ mod imp {
         still_wanted: impl FnOnce() -> bool,
     ) -> Result<Staged, String> {
         let hwnd = window.map(hwnd_of).transpose()?;
+        let formats = Formats::register()?;
         // SAFETY: plain Win32 clipboard call; closed by `finish` or `drop`.
         unsafe { OpenClipboard(hwnd) }.map_err(|e| format!("E_OPEN_CLIPBOARD {e}"))?;
         if !still_wanted() {
@@ -363,13 +398,17 @@ mod imp {
             let _ = unsafe { CloseClipboard() };
             return Err(super::E_SUPERSEDED.into());
         }
-        let staged = Staged {
+        let mut staged = Staged {
             hwnd,
             open: true,
+            emptied: false,
+            formats,
             nonce: None,
         };
-        // SAFETY: clipboard is open (a failure closes it on drop).
+        // SAFETY: clipboard is open (a failure closes it on drop, without
+        // emptying it again).
         unsafe { EmptyClipboard() }.map_err(|e| format!("E_EMPTY {e}"))?;
+        staged.emptied = true;
         Ok(staged)
     }
 
@@ -397,10 +436,11 @@ mod imp {
                 // already see the exclusions. Any data marks the content as
                 // excluded from clipboard monitors; DWORD 0 = not in Win+V
                 // history / not synced to the cloud clipboard.
-                set_format(register("ExcludeClipboardContentFromMonitorProcessing"), &[0])?;
-                set_format(register("CanIncludeInClipboardHistory"), &0u32.to_le_bytes())?;
-                set_format(register("CanUploadToCloudClipboard"), &0u32.to_le_bytes())?;
-                set_format(register(COPY_MARKER), &nonce)?;
+                let f = &self.formats;
+                set_format(f.exclude, &[0])?;
+                set_format(f.history, &0u32.to_le_bytes())?;
+                set_format(f.cloud, &0u32.to_le_bytes())?;
+                set_format(f.marker, &nonce)?;
                 // SAFETY: wide is a valid u16 buffer; viewed as bytes for the copy.
                 let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
                 set_format(CF_UNICODETEXT, bytes)
@@ -409,6 +449,11 @@ mod imp {
             outcome?;
             self.nonce = Some(nonce);
             Ok(())
+        }
+
+        /// Whether what was on the clipboard before is gone (emptied).
+        pub fn took(&self) -> bool {
+            self.emptied
         }
 
         /// Close the clipboard: the value is published.
@@ -441,7 +486,9 @@ mod imp {
             if self.open {
                 // SAFETY: still open by this thread.
                 unsafe {
-                    let _ = EmptyClipboard();
+                    if self.emptied {
+                        let _ = EmptyClipboard();
+                    }
                     let _ = CloseClipboard();
                 }
             }
@@ -464,6 +511,10 @@ mod imp {
     }
 
     impl Staged {
+        pub fn took(&self) -> bool {
+            false
+        }
+
         pub fn fill(&mut self, _: SecretString) -> Result<(), String> {
             Err("E_UNSUPPORTED".into())
         }
@@ -642,6 +693,12 @@ pub fn stage<R: Runtime>(
 }
 
 impl SensitiveCopy {
+    /// Unpublished, but what was on the clipboard before is already gone
+    /// (Windows empties it when the copy takes it): the user must be told.
+    pub fn cleared_previous(&self) -> bool {
+        self.staged.as_ref().is_some_and(imp::Staged::took)
+    }
+
     /// Write `text`, publish it, and record it: cleared after
     /// `clear_after_secs` (0: no timer, no record) if the clipboard still
     /// holds it, and, for a value from `vault` (copied under the given

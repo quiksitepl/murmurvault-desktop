@@ -7,6 +7,7 @@
   "Copied. MurmurVault will try to clear it from the clipboard in :count s unless you copy something else.": "Skopiowano. MurmurVault spróbuje usunąć to ze schowka za :count s, chyba że skopiujesz coś innego.",
   "Copy": "Kopiuj",
   "Could not copy to the clipboard. Try again.": "Nie udało się skopiować do schowka. Spróbuj ponownie.",
+  "Nothing was copied: the entry changed or its vault locked meanwhile. The clipboard was cleared.": "Nic nie skopiowano: wpis się zmienił albo sejf się w międzyczasie zablokował. Schowek został wyczyszczony.",
   "Could not decrypt this data with the vault key.": "Nie udało się odszyfrować tych danych kluczem sejfu.",
   "Could not delete the previous account’s data from this computer. Try again.": "Nie udało się usunąć z tego komputera danych poprzedniego konta. Spróbuj ponownie.",
   "Could not open the browser to sign in.": "Nie udało się otworzyć przeglądarki do logowania.",

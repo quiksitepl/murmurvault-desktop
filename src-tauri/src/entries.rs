@@ -136,7 +136,8 @@ pub struct EntryView {
     pub tier: Tier,
     #[serde(rename = "type")]
     pub kind: String,
-    pub name: String,
+    /// Zeroed when the response drops, like the values.
+    pub name: SecretString,
     pub revision: String,
     /// The unlock these fields were read under (soft entries): a copy asked
     /// from this view happens only under that same unlock.
@@ -168,7 +169,7 @@ pub fn vault_entry(
             id,
             tier: Tier::Top,
             kind: item.kind.clone(),
-            name: item.name.expose().to_string(),
+            name: item.name.clone(),
             revision,
             unlock: None,
             fields: Vec::new(),
@@ -193,7 +194,7 @@ pub fn vault_entry(
             id,
             tier: Tier::Soft,
             kind: record.kind.clone(),
-            name: record.name.expose().to_string(),
+            name: record.name.clone(),
             revision: revision.clone(),
             unlock: Some(unlock),
             fields,
@@ -202,16 +203,22 @@ pub fn vault_entry(
 }
 
 /// Explicit reveal of one secret field: its value, for display only.
+/// `unlock` is the entry view's (`EntryView::unlock`): a reveal asked from
+/// a view of an earlier unlock is refused, like a copy.
 #[tauri::command]
 pub fn vault_entry_reveal(
     vaults: State<'_, Vaults>,
     vault: VaultRef,
     id: u64,
     revision: String,
+    unlock: u64,
     field: String,
 ) -> Result<SecretString, CommandError> {
     // Zeroed when the response drops, once the IPC has serialized it.
-    with_record(&vaults, vault, id, &revision, |record, _| {
+    with_record(&vaults, vault, id, &revision, |record, now| {
+        if now != unlock {
+            return Err(CommandError::from(UnlockError::Superseded));
+        }
         let (value, _) = self::field(&record, &field)?;
         Ok(value.cloned().unwrap_or_else(|| SecretString::new(String::new())))
     })
@@ -305,8 +312,15 @@ pub fn vault_entry_copy<R: Runtime>(
         )
         .map_err(|_| error("E_CLIPBOARD"))
     });
+    // Emptying it can wait for the previous owner, so a lock or an edit can
+    // land meanwhile and stop the copy after the clipboard was cleared: say
+    // so rather than only why it stopped.
+    let cleared = published.is_err() && copy.cleared_previous();
     // Locks released: an unpublished copy may now be emptied.
     drop(copy);
+    if cleared {
+        return Err(error("E_CLIPBOARD_CLEARED"));
+    }
     published?;
     Ok(Copied {
         clear_after_secs: CLIPBOARD_CLEAR_SECS,

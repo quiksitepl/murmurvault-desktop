@@ -34,8 +34,9 @@ export type Copied = { clearAfterSecs: number };
 export const vaultEntry = (vault: VaultRef, id: number, revision: string) =>
   invoke<Entry>("vault_entry", { vault, id, revision });
 /** Explicit reveal of one secret field, for display only. */
-export const vaultEntryReveal = (vault: VaultRef, id: number, revision: string, field: string) =>
-  invoke<string>("vault_entry_reveal", { vault, id, revision, field });
+/** `unlock` is the entry view's (`Entry.unlock`): Rust refuses the reveal under any other unlock. */
+export const vaultEntryReveal = (vault: VaultRef, id: number, revision: string, unlock: number, field: string) =>
+  invoke<string>("vault_entry_reveal", { vault, id, revision, unlock, field });
 /** The copy before the latest one in flight, settled or not. */
 let copyQueue: Promise<unknown> = Promise.resolve();
 let copyAsks = 0;
