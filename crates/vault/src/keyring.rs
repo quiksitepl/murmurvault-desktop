@@ -58,6 +58,9 @@ pub enum UnlockError {
     /// The OS session refused keys at the moment of insertion (screen
     /// locked, another session in front, or lock watching not up).
     SessionClosed,
+    /// A quick-unlock wrap that no longer opens (or whose key no longer
+    /// opens the vault): the enrolment is dropped.
+    QuickStale,
 }
 
 impl UnlockError {
@@ -72,6 +75,7 @@ impl UnlockError {
             Self::BadState => "E_VAULT_STATE",
             Self::Crypto => "E_CRYPTO",
             Self::SessionClosed => "E_LOCK_WATCH",
+            Self::QuickStale => "E_QUICK_STALE",
         }
     }
 }
@@ -820,20 +824,33 @@ impl Keyring {
         })
     }
 
+    /// Which unlock the vault's resident key came from ([`Self::unlocked_at`],
+    /// as handed to [`Self::open_soft_with`]); `None` when locked. Lets a
+    /// list shown outside an entry view (the palette) tie a later copy to
+    /// the unlock it was shown under.
+    pub fn unlock_of(&self, r: VaultRef) -> Option<u64> {
+        self.live(|inner| inner.vaults.get(&r).map(|res| res.unlock))
+    }
+
+    /// [`Self::with_key`], only while the resident key is still the one from
+    /// `unlock`: work begun under one unlock (a quick-unlock enrolment
+    /// waiting for Touch ID) never uses the key of a later one.
+    pub fn with_key_at<T>(&self, r: VaultRef, unlock: u64, f: impl FnOnce(&Key32) -> T) -> Option<T> {
+        self.live(|inner| {
+            inner
+                .vaults
+                .get(&r)
+                .filter(|res| res.unlock == unlock)
+                .map(|res| f(res.key.key()))
+        })
+    }
+
     /// Whether the unlock `unlock` (as handed to [`Self::open_soft_with`])
     /// is still the one resident: false once the vault locked, even if it
     /// was unlocked again since. Locks of other vaults (a kind-wide denial,
     /// which also supersedes every unlock in flight) leave it true.
     pub fn unlocked_at(&self, r: VaultRef, unlock: u64) -> bool {
         self.lock_inner().vaults.get(&r).is_some_and(|res| res.unlock == unlock)
-    }
-
-    /// The unlock the vault's resident key belongs to (as handed to
-    /// [`Self::open_soft_with`]); `None` when locked. Lets a list shown
-    /// outside an entry view (the palette) tie a later copy to the unlock
-    /// it was shown under.
-    pub fn unlock_of(&self, r: VaultRef) -> Option<u64> {
-        self.live(|inner| inner.vaults.get(&r).map(|res| res.unlock))
     }
 
     /// Activity in this vault (selection, copy, auto-type) restarts its

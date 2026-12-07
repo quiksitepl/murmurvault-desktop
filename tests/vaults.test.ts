@@ -23,6 +23,7 @@ const row = (over: Partial<VaultSummary>): VaultSummary => ({
   secretsTotal: 3,
   topEnabled: false,
   autoLockMinutes: 10,
+  passkeys: 0,
   syncedAt: null,
   team: null,
   ...over,

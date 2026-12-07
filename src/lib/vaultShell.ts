@@ -3,6 +3,10 @@ import { errorMessage } from "./errors";
 import {
   type Item,
   onKeyringChanged,
+  type QuickStatus,
+  quickUnlockDisable,
+  quickUnlockEnable,
+  quickUnlockStatus,
   type SearchHit,
   sameVault,
   vaultItems,
@@ -10,7 +14,9 @@ import {
   vaultLockAll,
   vaultSearch,
   vaultsUnlocked,
+  vaultUnlockPasskey,
   vaultUnlockPassphrase,
+  vaultUnlockQuick,
 } from "./unlock";
 import { onVaultsChanged, type VaultLists, type VaultRef, type VaultSummary, vaultsList, vaultSync } from "./vaults";
 
@@ -41,6 +47,12 @@ export function useVaultShell() {
   const hits = ref<SearchHit[]>([]);
   const selectedItem = ref<{ vault: VaultRef; id: number } | null>(null);
   const unlocking = ref(false);
+  /** Quick unlock on this computer (Touch ID / Windows Hello); null until asked. */
+  const quick = ref<QuickStatus | null>(null);
+  /** A quick-unlock change (turn on / off) is running. */
+  const quickBusy = ref(false);
+  /** Vaults whose "next time?" offer was answered "Not now" (this session only). */
+  const offerDismissed = ref<VaultRef[]>([]);
   /** Vaults with a sync out, one entry each: selecting another vault never skips its own sync. */
   const syncingVaults = ref<VaultRef[]>([]);
   const error = ref<string | null>(null);
@@ -202,20 +214,77 @@ export function useVaultShell() {
     void sync();
   };
 
-  /** The passphrase goes straight to Rust; the caller clears its field. */
-  const unlock = async (passphrase: string) => {
+  /** One unlock at a time for the selected vault; any outcome reloads the view. */
+  const runUnlock = async (how: (r: VaultRef) => Promise<void>) => {
     const r = selected.value;
     if (!r || unlocking.value) return;
     unlocking.value = true;
     error.value = null;
     try {
-      await vaultUnlockPassphrase(r, passphrase);
+      await how({ kind: r.kind, id: r.id });
     } catch (e) {
       show(e);
     } finally {
       if (alive) unlocking.value = false;
     }
     await reload();
+  };
+
+  /** The passphrase goes straight to Rust; the caller clears its field. */
+  const unlock = (passphrase: string) => runUnlock((r) => vaultUnlockPassphrase(r, passphrase));
+  /** The OS passkey prompt; the PRF output never leaves Rust. */
+  const unlockPasskey = () => runUnlock(vaultUnlockPasskey);
+  /**
+   * Touch ID / Windows Hello. A stale or invalidated enrolment is dropped in
+   * Rust: the status is asked again either way.
+   */
+  const unlockQuick = async (prompt: string) => {
+    await runUnlock((r) => vaultUnlockQuick(r, prompt));
+    await loadQuick();
+  };
+
+  const loadQuick = async () => {
+    try {
+      const status = await quickUnlockStatus();
+      if (alive) quick.value = status;
+    } catch {
+      if (alive) quick.value = null;
+    }
+  };
+  /** Quick unlock can be used on this computer now. */
+  const quickAvailable = computed(() => !!quick.value?.available && quick.value.method !== null);
+  const quickOn = (r: VaultRef) => !!quick.value?.enrolled.some((v) => sameVault(v, r));
+  /** Offer quick unlock for the open vault: usable, not on, not declined. */
+  const quickOffered = computed(
+    () =>
+      !!selected.value &&
+      quickAvailable.value &&
+      isUnlocked(selected.value) &&
+      !quickOn(selected.value) &&
+      !offerDismissed.value.some((v) => sameVault(v, selected.value!)),
+  );
+
+  const changeQuick = async (change: (r: VaultRef) => Promise<void>) => {
+    const r = selected.value;
+    if (!r || quickBusy.value) return;
+    quickBusy.value = true;
+    error.value = null;
+    try {
+      await change({ kind: r.kind, id: r.id });
+    } catch (e) {
+      show(e);
+    } finally {
+      if (alive) quickBusy.value = false;
+    }
+    await loadQuick();
+  };
+  /** Turn quick unlock on for the open vault (the OS prompts). */
+  const enableQuick = (prompt: string) => changeQuick((r) => quickUnlockEnable(r, prompt));
+  /** Turn it off for the selected vault (no prompt). */
+  const disableQuick = () => changeQuick(quickUnlockDisable);
+  const dismissOffer = () => {
+    const r = selected.value;
+    if (r) offerDismissed.value = [...offerDismissed.value, { kind: r.kind, id: r.id }];
   };
 
   const lock = async () => {
@@ -275,7 +344,7 @@ export function useVaultShell() {
       }),
     );
     // The first list selects a vault, which syncs it.
-    await reload();
+    await Promise.all([reload(), loadQuick()]);
   });
   onBeforeUnmount(() => {
     alive = false;
@@ -297,11 +366,21 @@ export function useVaultShell() {
     unlocking,
     syncing,
     error,
+    quick,
+    quickBusy,
+    quickAvailable,
+    quickOn,
+    quickOffered,
     isUnlocked,
     unlockCount,
     vaultName,
     select,
     unlock,
+    unlockPasskey,
+    unlockQuick,
+    enableQuick,
+    disableQuick,
+    dismissOffer,
     lock,
     lockAll,
     sync,

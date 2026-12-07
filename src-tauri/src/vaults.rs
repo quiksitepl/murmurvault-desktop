@@ -230,6 +230,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     cache.attach_keyring(keyring.clone());
     let handle = app.clone();
     syncer.set_on_change(move |change: Change| {
+        crate::quick_unlock::on_vaults_change(&handle, &change);
         let _ = handle.emit(VAULTS_EVENT, change);
     });
     app.manage(Vaults {
@@ -284,21 +285,26 @@ pub fn refresh_in_background<R: Runtime>(app: &AppHandle<R>) {
 
 /// Window focus: refresh the lists and sync unlocked vaults, at most once
 /// a minute.
+/// Runs on a worker, never the main thread (focus events arrive there): the
+/// session lock it checks is held by a sync while it commits.
 pub fn on_focus<R: Runtime>(app: &AppHandle<R>) {
-    let Some(vaults) = app.try_state::<Vaults>() else {
-        return;
-    };
-    if !vaults.session.is_signed_in() {
-        return;
-    }
-    let now = unix_now();
-    let last = vaults.last_focus_refresh.load(Ordering::Relaxed);
-    if now - last < FOCUS_REFRESH_SECS {
-        return;
-    }
-    vaults.last_focus_refresh.store(now, Ordering::Relaxed);
-    refresh_in_background(app);
-    crate::unlock::sync_unlocked(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(vaults) = app.try_state::<Vaults>() else {
+            return;
+        };
+        if !vaults.session.is_signed_in() {
+            return;
+        }
+        let now = unix_now();
+        let last = vaults.last_focus_refresh.load(Ordering::Relaxed);
+        if now - last < FOCUS_REFRESH_SECS {
+            return;
+        }
+        vaults.last_focus_refresh.store(now, Ordering::Relaxed);
+        refresh_in_background(&app);
+        crate::unlock::sync_unlocked(&app);
+    });
 }
 
 fn unix_now() -> i64 {
@@ -331,6 +337,8 @@ pub struct VaultSummary {
     pub secrets_total: u64,
     pub top_enabled: bool,
     pub auto_lock_minutes: u32,
+    /// Passkeys linked to the vault (how many; which ones stays in Rust).
+    pub passkeys: usize,
     /// Unix seconds of the last delta sync applied on this device.
     pub synced_at: Option<i64>,
     pub team: Option<TeamSummary>,
@@ -353,6 +361,7 @@ fn private_summary(v: &ApiVault, synced_at: Option<i64>) -> VaultSummary {
         secrets_total: v.secrets_total,
         top_enabled: v.state.top_enabled,
         auto_lock_minutes: v.state.auto_lock_minutes,
+        passkeys: v.state.wrappers.len(),
         synced_at,
         team: None,
     }
@@ -368,6 +377,7 @@ fn team_summary(v: &ApiTeamVault, synced_at: Option<i64>) -> VaultSummary {
         secrets_total: v.secrets_total,
         top_enabled: v.state.top_enabled,
         auto_lock_minutes: v.state.auto_lock_minutes,
+        passkeys: v.state.wrappers.len(),
         synced_at,
         team: Some(TeamSummary {
             owner_name: v.owner_name.clone(),
@@ -419,8 +429,9 @@ fn read_lists(vaults: &Vaults, owner: &str) -> Result<VaultLists, CommandError> 
     })
 }
 
-/// The lists as cached (instant, offline-safe).
-#[tauri::command]
+/// The lists as cached (instant, offline-safe). Off the main thread: it
+/// waits for the session lock, which a sync holds while it commits.
+#[tauri::command(async)]
 pub fn vaults_list(vaults: State<'_, Vaults>) -> Result<VaultLists, CommandError> {
     lists(&vaults)
 }

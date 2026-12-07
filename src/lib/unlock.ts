@@ -42,6 +42,39 @@ export type SearchHit = { vault: VaultRef; item: Item };
  */
 export const vaultUnlockPassphrase = (vault: VaultRef, passphrase: string) =>
   invoke<void>("vault_unlock_passphrase", { vault, passphrase });
+/**
+ * Unlock with a passkey linked to the vault: the OS shows its passkey
+ * prompt over the window. Rejects with `E_PASSKEY_CANCELLED`,
+ * `E_PRF_UNSUPPORTED`, `E_PASSKEY_NOT_LINKED`, `E_BUSY` (another prompt is
+ * open)…
+ */
+export const vaultUnlockPasskey = (vault: VaultRef) => invoke<void>("vault_unlock_passkey", { vault });
+
+/** The quick-unlock method this OS has. */
+export type QuickMethod = "touchId" | "windowsHello";
+export type QuickStatus = {
+  method: QuickMethod | null;
+  /** Usable now (biometry set up, signed build). */
+  available: boolean;
+  /** Vaults with quick unlock on this computer. */
+  enrolled: VaultRef[];
+};
+
+/** What quick unlock can do here, and for which vaults it is on. */
+export const quickUnlockStatus = () => invoke<QuickStatus>("quick_unlock_status");
+/**
+ * Unlock with Touch ID / Windows Hello. `prompt` is the OS prompt's text
+ * (macOS). Rejects with `E_QUICK_CANCELLED`, `E_QUICK_INVALIDATED` and
+ * `E_QUICK_STALE` (both turn it off for the vault)…
+ */
+export const vaultUnlockQuick = (vault: VaultRef, prompt: string) =>
+  invoke<void>("vault_unlock_quick", { vault, prompt });
+/** Turn quick unlock on for an unlocked vault (the OS prompts). */
+export const quickUnlockEnable = (vault: VaultRef, prompt: string) =>
+  invoke<void>("vault_quick_unlock_enable", { vault, prompt });
+/** Turn quick unlock off for a vault on this computer (no prompt). */
+export const quickUnlockDisable = (vault: VaultRef) => invoke<void>("vault_quick_unlock_disable", { vault });
+
 export const vaultLock = (vault: VaultRef) => invoke<void>("vault_lock", { vault });
 export const vaultLockAll = () => invoke<void>("vault_lock_all");
 /** Activity in an open vault; call throttled. */

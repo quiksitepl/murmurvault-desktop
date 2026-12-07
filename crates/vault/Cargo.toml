@@ -25,6 +25,8 @@ zeroize = "1.8"
 # Registrable domain (eTLD+1) of a login URL for auto-type matching (plan
 # Q12). The list is compiled in; nothing is fetched.
 psl = "=2.1.260"
+# Quick-unlock wraps (random nonces).
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 
 # Resident keys on locked pages (plan Q18: mlock / VirtualLock).
 [target.'cfg(unix)'.dependencies]
@@ -34,5 +36,4 @@ libc = "0.2.191"
 windows = { version = "0.62.2", features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
-rand_core = { version = "0.6.4", features = ["getrandom"] }
 tokio = { version = "1.54.1", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util"] }
