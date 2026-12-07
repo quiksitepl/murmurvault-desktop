@@ -49,17 +49,28 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     let wipe = store.clone();
     let handle = app.clone();
     account.session.add_wiper("quick-unlock", move || {
-        let (names, removed) = wipe.wipe();
-        // The OS keys after the file, and even when the file couldn't go
-        // (the wiper is retried; the keys it named would be lost). Off this
-        // thread (the wiper holds the session lock; Hello waits on WinRT),
-        // best effort.
-        let app = handle.clone();
-        std::thread::Builder::new()
+        // The enrolments go now; their OS keys stay listed as doomed until
+        // deleted (a failure or a crash is retried at the next start).
+        let (names, written) = wipe.wipe();
+        // Off this thread: the wiper holds the session lock; Hello waits on
+        // WinRT. On macOS also every other key with our label.
+        let (app, store) = (handle.clone(), wipe.clone());
+        let started = std::thread::Builder::new()
             .name("quick-unlock-wipe".into())
-            .spawn(move || native_auth::quick_delete(&app, &names, true))
-            .map_err(|_| ())?;
-        removed.map_err(|_| ())
+            .spawn(move || {
+                let deleted: Vec<String> = names
+                    .into_iter()
+                    .filter(|n| native_auth::quick_delete(&app, std::slice::from_ref(n), false))
+                    .collect();
+                let _ = store.deleted(&deleted);
+                native_auth::quick_delete(&app, &[], true);
+            });
+        if started.is_err() {
+            // The names are still in the file (when it was written): the
+            // next start deletes them.
+            return Err(());
+        }
+        written.map_err(|_| ())
     });
     // Keys a crash or a failed delete left behind.
     forget_names(app, &store, store.doomed());

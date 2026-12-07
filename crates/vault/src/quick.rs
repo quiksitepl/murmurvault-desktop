@@ -220,8 +220,8 @@ impl QuickStore {
         let (gone, kept): (Vec<_>, Vec<_>) = book.entries.into_iter().partition(|x| x.vault == e.vault);
         displaced.extend(gone.into_iter().filter(|x| x.key_name != e.key_name));
         book.entries = kept;
-        book.doomed.retain(|n| *n != e.key_name);
         book.doom(displaced.iter().map(|x| x.key_name.clone()));
+        book.doomed.retain(|n| *n != e.key_name);
         book.entries.push(e);
         self.write(&book)?;
         Ok(displaced)
@@ -286,17 +286,23 @@ impl QuickStore {
         self.remove_where(owner, |e| e.vault == r)
     }
 
-    /// Account wipe: every enrolment, of any session, and the file. Returns
-    /// every OS key name it knew (enrolments and doomed keys) whether or not
-    /// the file could be removed, and how removing it went.
+    /// Account wipe: every enrolment, of any session, goes. Their OS key
+    /// names (and the doomed ones) stay in the file as doomed until
+    /// [`Self::deleted`] confirms them, so a failed or interrupted delete
+    /// is retried at the next start; with none, the file goes. Returns the
+    /// names and how the write went.
     pub fn wipe(&self) -> (Vec<String>, std::io::Result<()>) {
         let _g = self.guard();
         let book = self.read();
         let mut names: Vec<String> = book.entries.into_iter().map(|e| e.key_name).collect();
         names.extend(book.doomed);
-        let removed = remove(&self.path);
+        let left = Book {
+            doomed: names.clone(),
+            ..Book::default()
+        };
+        let written = self.write(&left);
         let _ = remove(&with_suffix(&self.path, ".tmp"));
-        (names, removed)
+        (names, written)
     }
 }
 
@@ -417,8 +423,10 @@ mod tests {
         let (wiped, removed) = store.wipe();
         removed.unwrap();
         assert_eq!(wiped.len(), 1);
+        assert!(store.list("o2").is_empty(), "no enrolment survives a wipe");
+        assert_eq!(store.doomed(), wiped, "its key waits to be deleted");
+        store.deleted(&wiped).unwrap();
         assert!(!dir.join("quick.json").exists());
-        assert!(store.list("o2").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -444,6 +452,7 @@ mod tests {
         let (wiped, removed) = store.wipe();
         removed.unwrap();
         assert_eq!(wiped, vec![name]);
+        store.deleted(&wiped).unwrap();
         assert!(!dir.join("quick.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
