@@ -37,6 +37,16 @@ export const vaultEntry = (vault: VaultRef, id: number, revision: string) =>
 /** `unlock` is the entry view's (`Entry.unlock`): Rust refuses the reveal under any other unlock. */
 export const vaultEntryReveal = (vault: VaultRef, id: number, revision: string, unlock: number, field: string) =>
   invoke<string>("vault_entry_reveal", { vault, id, revision, unlock, field });
+/**
+ * In-app V: MurmurVault steps aside and Rust types the entry into the window that was in front
+ * before it (a login's `{USERNAME}{TAB}{PASSWORD}{ENTER}`, another type's value). Resolves once
+ * the run started; a failure shows in the palette.
+ */
+export const vaultEntryAutotype = (vault: VaultRef, id: number, revision: string, unlock: number) =>
+  invoke<void>("vault_entry_autotype", { vault, id, revision, unlock });
+/** In-app U: Rust reads the URL and opens it in the browser (http(s) only, `E_URL` otherwise). */
+export const vaultEntryOpenUrl = (vault: VaultRef, id: number, revision: string, unlock: number) =>
+  invoke<void>("vault_entry_open_url", { vault, id, revision, unlock });
 /** The copy before the latest one in flight, settled or not. */
 let copyQueue: Promise<unknown> = Promise.resolve();
 let copyAsks = 0;

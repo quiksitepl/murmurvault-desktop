@@ -1,16 +1,19 @@
-//! Global hotkeys: the plan's defaults (⌃⌘A / Ctrl+Win+A auto-type, ⌃⌘K /
-//! Ctrl+Win+K palette). Registration failures are recorded and shown, never
+//! Global hotkeys: auto-type (default ⌃⌘A / Ctrl+Win+A) and the palette
+//! (default ⌃⌘K / Ctrl+Win+K), rebindable in the shortcut settings
+//! (`crate::shortcuts`). Registration failures are recorded and shown, never
 //! silent (plan Q9).
 
 #[cfg(feature = "probe")]
 use murmurvault_input::autotype::{self, Options, Step};
-use murmurvault_input::chord::{self, Chord, Os};
+use murmurvault_input::chord::{Chord, Os};
 use serde::Serialize;
 #[cfg(feature = "probe")]
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+use crate::shortcuts::{Action, Shortcuts};
+#[cfg(feature = "probe")]
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,17 +31,22 @@ struct HotkeyEvent {
     label: String,
 }
 
-fn defaults() -> [(&'static str, Chord); 2] {
-    [
-        ("autotype", chord::default_autotype()),
-        ("palette", chord::default_palette()),
-    ]
+/// The global action `shortcut` is bound to (shortcut settings).
+fn action_for<R: Runtime>(app: &AppHandle<R>, shortcut: &Shortcut) -> Option<(Action, Chord)> {
+    let shortcuts = app.try_state::<Shortcuts>()?;
+    shortcuts.global_action(|c| c.accelerator().parse::<Shortcut>().ok().as_ref() == Some(shortcut))
 }
 
-fn action_for(shortcut: &Shortcut) -> Option<(&'static str, Chord)> {
-    defaults()
-        .into_iter()
-        .find(|(_, c)| c.accelerator().parse::<Shortcut>().ok().as_ref() == Some(shortcut))
+/// Register `chord` with the OS; the plugin's error text when it refuses.
+pub fn register<R: Runtime>(app: &AppHandle<R>, chord: &Chord) -> Result<(), String> {
+    let shortcut = chord.accelerator().parse::<Shortcut>().map_err(|e| e.to_string())?;
+    app.global_shortcut().register(shortcut).map_err(|e| e.to_string())
+}
+
+pub fn unregister<R: Runtime>(app: &AppHandle<R>, chord: &Chord) {
+    if let Ok(shortcut) = chord.accelerator().parse::<Shortcut>() {
+        let _ = app.global_shortcut().unregister(shortcut);
+    }
 }
 
 pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
@@ -47,13 +55,13 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
             if event.state() != ShortcutState::Pressed {
                 return;
             }
-            let Some((action, chord)) = action_for(shortcut) else {
+            let Some((action, chord)) = action_for(app, shortcut) else {
                 return;
             };
             let os = Os::current().unwrap_or(Os::Windows);
             let announce = || {
                 let event = HotkeyEvent {
-                    action,
+                    action: action.name(),
                     label: chord.label(os),
                 };
                 crate::probe_log::append("hotkey", &serde_json::to_value(&event).unwrap_or_default());
@@ -62,10 +70,10 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
             match action {
                 // Auto-type captures the focused field before the log write
                 // and the event (both can block), so it announces itself.
-                "autotype" => crate::auto_type::on_hotkey(app, announce),
+                Action::Autotype => crate::auto_type::on_hotkey(app, announce),
                 // The palette reads which app is in front before it takes
                 // focus, so the read comes first.
-                "palette" => {
+                Action::Palette => {
                     crate::palette::toggle(app);
                     announce();
                 }
@@ -152,32 +160,6 @@ fn run_probe_text<R: Runtime>(
     match autotype::type_sequence(&target, &[Step::Text(text.expose())], Options::default(), &|| true) {
         Ok(report) => json!({ "ok": true, "report": report }),
         Err(e) => json!({ "ok": false, "error": e }),
-    }
-}
-
-pub fn register_defaults<R: Runtime>(app: &AppHandle<R>) {
-    let os = Os::current().unwrap_or(Os::Windows);
-    let mut statuses = Vec::new();
-    for (action, chord) in defaults() {
-        let accelerator = chord.accelerator();
-        let validation = chord::validate(os, &chord);
-        let outcome = match validation {
-            Err(e) => Err(format!("rejected by validator: {e}")),
-            Ok(()) => accelerator
-                .parse::<Shortcut>()
-                .map_err(|e| e.to_string())
-                .and_then(|s| app.global_shortcut().register(s).map_err(|e| e.to_string())),
-        };
-        statuses.push(HotkeyStatus {
-            action,
-            label: chord.label(os),
-            accelerator,
-            registered: outcome.is_ok(),
-            error: outcome.err(),
-        });
-    }
-    if let Ok(mut slot) = app.state::<AppState>().hotkeys.lock() {
-        *slot = statuses;
     }
 }
 

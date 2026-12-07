@@ -5,6 +5,7 @@ import { locale, t } from "../lib/i18n";
 import { typeOf } from "../lib/secretTypes";
 import { openWeb, type SessionStatus, signOut } from "../lib/session";
 import { createToucher } from "../lib/shell";
+import { useInAppShortcuts } from "../lib/shortcuts";
 import { sameVault } from "../lib/unlock";
 import { useVaultShell } from "../lib/vaultShell";
 import type { VaultRef } from "../lib/vaults";
@@ -71,6 +72,25 @@ const formatDate = (iso: string | null) => {
 
 const isShown = (vault: VaultRef, id: number) =>
   shownItem.value !== null && shownItem.value.item.id === id && sameVault(shownItem.value.vault, vault);
+
+// In-app shortcuts (plan Q9): find and lock here, the rest on the shown entry.
+const detail = ref<InstanceType<typeof EntryDetail> | null>(null);
+const search = ref<HTMLElement | null>(null);
+useInAppShortcuts((action) => {
+  if (action === "find") {
+    const input = search.value?.querySelector("input");
+    if (!input) return false;
+    input.focus();
+    input.select();
+    return true;
+  }
+  if (action === "lock") {
+    if (!isOpen.value) return false;
+    void shell.lock();
+    return true;
+  }
+  return detail.value?.run(action) ?? false;
+});
 
 // Any input in the window while a vault is open keeps it unlocked.
 const onActivity = () => touch(isOpen.value ? selected.value : null);
@@ -192,7 +212,7 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
 
       <!-- Unlocked: search + list -->
       <template v-else-if="isOpen">
-        <div class="relative px-3 pb-2">
+        <div ref="search" class="relative px-3 pb-2">
           <Icon name="search" class="pointer-events-none absolute top-2.5 left-6 text-muted-foreground" />
           <TextInput
             :model-value="query"
@@ -242,6 +262,7 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
     <section class="min-w-0 overflow-y-auto p-6" data-test="detail">
       <EntryDetail
         v-if="shownItem"
+        ref="detail"
         :key="`${shownItem.vault.kind}:${shownItem.vault.id}:${shownItem.item.id}:${shownItem.item.revision}:${shell.unlockCount(shownItem.vault)}`"
         :vault="shownItem.vault"
         :item="shownItem.item"

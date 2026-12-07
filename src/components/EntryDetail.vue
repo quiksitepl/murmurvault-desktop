@@ -1,8 +1,16 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from "vue";
-import { type Entry, vaultEntry, vaultEntryCopy, vaultEntryReveal } from "../lib/entries";
+import {
+  type Entry,
+  vaultEntry,
+  vaultEntryAutotype,
+  vaultEntryCopy,
+  vaultEntryOpenUrl,
+  vaultEntryReveal,
+} from "../lib/entries";
 import { errorMessage } from "../lib/errors";
 import { isCommandError } from "../lib/session";
+import type { Action } from "../lib/shortcuts";
 import { t } from "../lib/i18n";
 import { typeOf } from "../lib/secretTypes";
 import type { Item } from "../lib/unlock";
@@ -123,6 +131,59 @@ const copy = async (key: string) => {
     error.value = changed(e) ? t("This entry changed. Try again.") : errorMessage(e);
   }
 };
+
+/** A field this entry has with a value. */
+const has = (key: string) => entry.value?.fields.some((f) => f.key === key && !f.empty) ?? false;
+
+/** Calls on this entry under the unlock it was read with; errors show here. */
+const act = async (fn: (unlock: number) => Promise<unknown>) => {
+  const unlock = entry.value?.unlock;
+  if (unlock == null) return;
+  error.value = null;
+  try {
+    await fn(unlock);
+  } catch (e) {
+    if (alive) error.value = changed(e) ? t("This entry changed. Try again.") : errorMessage(e);
+  }
+};
+
+/**
+ * An in-app shortcut (plan Q9) on this entry: whether it applied. Top entries only say why not;
+ * a field the entry lacks leaves the key alone.
+ */
+const run = (action: Action): boolean => {
+  const actions = ["copyUsername", "copyPassword", "typeSelected", "openUrl", "copyUrl"];
+  if (!actions.includes(action) || !entry.value) return false;
+  if (props.item.tier === "top") {
+    error.value = t("Top secrets are revealed on the web for now.");
+    return true;
+  }
+  const secret = entry.value.fields.find((f) => f.secret)?.key;
+  switch (action) {
+    case "copyUsername":
+      if (!has("username")) return false;
+      void copy("username");
+      return true;
+    case "copyPassword":
+      if (!secret || !has(secret)) return false;
+      void copy(secret);
+      return true;
+    case "copyUrl":
+      if (!has("url")) return false;
+      void copy("url");
+      return true;
+    case "openUrl":
+      if (!has("url")) return false;
+      void act((unlock) => vaultEntryOpenUrl(props.vault, props.item.id, props.item.revision, unlock));
+      return true;
+    case "typeSelected":
+      void act((unlock) => vaultEntryAutotype(props.vault, props.item.id, props.item.revision, unlock));
+      return true;
+  }
+  return false;
+};
+
+defineExpose({ run });
 
 onBeforeUnmount(() => {
   alive = false;

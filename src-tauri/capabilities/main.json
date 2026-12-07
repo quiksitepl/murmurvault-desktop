@@ -34,6 +34,11 @@
     "allow-tray-labels",
     "allow-vault-entry",
     "allow-vault-entry-reveal",
-    "allow-vault-entry-copy"
+    "allow-vault-entry-copy",
+    "allow-vault-entry-autotype",
+    "allow-vault-entry-open-url",
+    "allow-shortcuts-get",
+    "allow-shortcuts-set",
+    "allow-shortcuts-reset"
   ]
 }

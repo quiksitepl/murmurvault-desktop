@@ -14,6 +14,33 @@ pub fn open_url(url: &Url) -> Result<(), ()> {
     open_validated(url.as_str())
 }
 
+/// Open an entry's website (in-app U): `http` or `https`, with a host and
+/// no credentials in it. `http` is allowed here because people store
+/// routers and NAS boxes that have no TLS.
+pub fn open_site(url: &Url) -> Result<(), ()> {
+    let plain = url.username().is_empty() && url.password().is_none() && url.host_str().is_some();
+    if !plain || !matches!(url.scheme(), "https" | "http") {
+        return Err(());
+    }
+    open_validated(url.as_str())
+}
+
+/// An entry's URL field as people type it (`github.com/login` included):
+/// a scheme-less value is taken as `https`.
+pub fn site_url(value: &str) -> Option<Url> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let url = if value.contains("://") {
+        Url::parse(value).ok()?
+    } else {
+        Url::parse(&format!("https://{value}")).ok()?
+    };
+    let plain = url.username().is_empty() && url.password().is_none() && url.host_str().is_some();
+    (plain && matches!(url.scheme(), "https" | "http")).then_some(url)
+}
+
 #[cfg(target_os = "macos")]
 fn open_validated(url: &str) -> Result<(), ()> {
     use objc2_app_kit::NSWorkspace;
@@ -143,5 +170,24 @@ mod tests {
     #[test]
     fn device_name_is_never_empty() {
         assert!(!device_name().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod site_tests {
+    use super::site_url;
+
+    #[test]
+    fn entry_urls_open_only_as_plain_http_or_https() {
+        let s = |v: &str| site_url(v).map(|u| u.to_string());
+        assert_eq!(s("github.com/login").as_deref(), Some("https://github.com/login"));
+        assert_eq!(s(" https://example.com ").as_deref(), Some("https://example.com/"));
+        assert_eq!(s("http://192.168.1.1").as_deref(), Some("http://192.168.1.1/"));
+        assert_eq!(s(""), None);
+        assert_eq!(s("javascript:alert(1)"), None);
+        assert_eq!(s("file:///etc/passwd"), None);
+        assert_eq!(s("ftp://example.com"), None);
+        assert_eq!(s("https://user:pw@example.com"), None);
+        assert_eq!(s("smb://nas/share"), None);
     }
 }

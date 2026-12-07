@@ -224,30 +224,51 @@ pub fn vault_entry_reveal(
     })
 }
 
-/// A login's username and password for auto-type (plan Q12), read under
-/// the session, cache and keyring locks like a copy: the row must still be
-/// at `revision`, soft, and under `unlock` (the unlock it was matched
-/// under). Empty fields come back empty. The values never leave Rust and
-/// are wiped when dropped.
-pub(crate) fn login_credentials(
+/// What auto-type types for an entry (plan Q12).
+pub(crate) enum Typed {
+    /// A login: username and password (either may be empty).
+    Login(SecretString, SecretString),
+    /// Any other type: its main (first secret) value, one line.
+    Value(SecretString),
+}
+
+/// An entry's values for auto-type, read under the session, cache and
+/// keyring locks like a copy: the row must still be at `revision`, soft,
+/// and under `unlock` (the unlock it was matched or shown under). A login
+/// gives its username and password (empty fields come back empty); another
+/// type its main value, which must be one non-empty line (several lines,
+/// like recovery codes or a note, are copied, not typed). The values never
+/// leave Rust and are wiped when dropped.
+pub(crate) fn typed_values(
     vaults: &Vaults,
     vault: VaultRef,
     id: u64,
     revision: &str,
     unlock: u64,
-) -> Result<(SecretString, SecretString), CommandError> {
+) -> Result<Typed, CommandError> {
     with_record(vaults, vault, id, revision, |record, now| {
         if now != unlock {
             return Err(CommandError::from(UnlockError::Superseded));
-        }
-        if record.kind != "login" {
-            return Err(error("E_VALIDATION"));
         }
         let value = |name| -> Result<SecretString, CommandError> {
             let (value, _) = field(&record, name)?;
             Ok(value.cloned().unwrap_or_else(|| SecretString::new(String::new())))
         };
-        Ok((value("username")?, value("password")?))
+        if record.kind == "login" {
+            return Ok(Typed::Login(value("username")?, value("password")?));
+        }
+        let (main, _) = fields_of(&record.kind)
+            .iter()
+            .find(|(_, secret)| *secret)
+            .ok_or_else(|| error("E_VALIDATION"))?;
+        let main = value(main)?;
+        if main.expose().is_empty() {
+            return Err(error("E_NOTHING_TO_TYPE"));
+        }
+        if main.expose().contains(['\n', '\r']) {
+            return Err(error("E_MULTILINE"));
+        }
+        Ok(Typed::Value(main))
     })
 }
 
@@ -303,6 +324,52 @@ pub fn vault_entry_copy<R: Runtime>(
             .map(|(key, _)| *key)
             .ok_or_else(|| error("E_VALIDATION"))
     })
+}
+
+/// In-app V (plan Q9): type the entry into the window that was in front
+/// before MurmurVault (`auto_type::from_main`). Values are read and typed in
+/// Rust under `unlock`, as for the chord.
+#[tauri::command]
+pub fn vault_entry_autotype<R: Runtime>(
+    app: AppHandle<R>,
+    vault: VaultRef,
+    id: u64,
+    revision: String,
+    unlock: u64,
+) -> Result<(), CommandError> {
+    crate::auto_type::from_main(
+        &app,
+        crate::auto_type::Candidate {
+            vault,
+            unlock,
+            id,
+            revision,
+            // A top row is refused when read (`E_TOP_SECRET`), whatever this says.
+            tier: Tier::Soft,
+        },
+    )
+}
+
+/// In-app U (plan Q9): open a login's URL in the default browser. Read in
+/// Rust under `unlock` like a copy; only `http(s)` URLs without credentials
+/// open (`E_URL`), an empty field is `E_NOTHING_TO_COPY`.
+#[tauri::command(async)]
+pub fn vault_entry_open_url(
+    vaults: State<'_, Vaults>,
+    vault: VaultRef,
+    id: u64,
+    revision: String,
+    unlock: u64,
+) -> Result<(), CommandError> {
+    let url = with_record(&vaults, vault, id, &revision, |record, now| {
+        if now != unlock {
+            return Err(CommandError::from(UnlockError::Superseded));
+        }
+        let (value, _) = field(&record, "url")?;
+        let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
+        crate::native::site_url(value.expose()).ok_or_else(|| error("E_URL"))
+    })?;
+    crate::native::open_site(&url).map_err(|()| error("E_URL"))
 }
 
 /// The copy behind [`vault_entry_copy`] (see there for the three steps),

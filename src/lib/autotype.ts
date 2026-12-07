@@ -25,6 +25,7 @@ const MESSAGES: Record<string, () => string> = {
   NO_MATCH: () => t("No login matches this window. Search for one, then press Enter to type it."),
   E_NO_TARGET: () => t("There is no app to type into. Open the palette over the app you want to fill."),
   E_NOTHING_TO_TYPE: () => t("This login has no password, so nothing was typed."),
+  E_MULTILINE: () => t("This value has several lines, so it can't be typed. Copy it instead."),
 };
 
 const REASONS: Record<string, () => string> = {

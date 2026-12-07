@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { t } from "../lib/i18n";
 import type { Me } from "../lib/session";
 import { sameVault } from "../lib/unlock";
 import type { VaultLists, VaultRef, VaultSummary } from "../lib/vaults";
 import Button from "../ui/Button.vue";
 import Icon from "../ui/Icon.vue";
+import ShortcutsDialog from "./ShortcutsDialog.vue";
 
 const props = defineProps<{
   lists: VaultLists | null;
@@ -22,6 +23,8 @@ const emit = defineEmits<{
   createVault: [];
   probe: [];
 }>();
+
+const showShortcuts = ref(false);
 
 const isUnlocked = (v: VaultRef) => props.unlocked.some((u) => sameVault(u, v));
 const isSelected = (v: VaultRef) => props.selected !== null && sameVault(props.selected, v);
@@ -92,6 +95,16 @@ const subtitle = (v: VaultSummary) => (v.team ? (v.team.status === "pending" ? t
         <Icon name="lock" />
         {{ t("Lock all vaults") }}
       </Button>
+      <Button
+        variant="ghost"
+        size="sm"
+        class="w-full justify-start"
+        data-test="open-shortcuts"
+        @click="showShortcuts = true"
+      >
+        <Icon name="keyboard" />
+        {{ t("Keyboard shortcuts") }}
+      </Button>
       <Button variant="ghost" size="sm" class="w-full justify-start" @click="emit('manageOnWeb')">
         <Icon name="external" />
         {{ t("On the web") }}
@@ -117,5 +130,6 @@ const subtitle = (v: VaultSummary) => (v.team ? (v.team.status === "pending" ? t
         </Button>
       </div>
     </div>
+    <ShortcutsDialog v-if="showShortcuts" @close="showShortcuts = false" />
   </aside>
 </template>

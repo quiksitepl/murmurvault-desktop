@@ -18,6 +18,7 @@ mod probe_log;
 mod quit;
 mod selftest;
 mod shell;
+mod shortcuts;
 mod unlock;
 mod updates;
 mod vaults;
@@ -128,11 +129,16 @@ pub fn run() {
         entries::vault_entry,
         entries::vault_entry_reveal,
         entries::vault_entry_copy,
+        entries::vault_entry_autotype,
+        entries::vault_entry_open_url,
         palette::palette_state,
         palette::palette_search,
         palette::palette_autotype,
         palette::palette_copy,
         palette::palette_hide,
+        shortcuts::shortcuts_get,
+        shortcuts::shortcuts_set,
+        shortcuts::shortcuts_reset,
         palette::palette_open_main,
     ]);
     #[cfg(not(feature = "probe"))]
@@ -164,11 +170,16 @@ pub fn run() {
         entries::vault_entry,
         entries::vault_entry_reveal,
         entries::vault_entry_copy,
+        entries::vault_entry_autotype,
+        entries::vault_entry_open_url,
         palette::palette_state,
         palette::palette_search,
         palette::palette_autotype,
         palette::palette_copy,
         palette::palette_hide,
+        shortcuts::shortcuts_get,
+        shortcuts::shortcuts_set,
+        shortcuts::shortcuts_reset,
         palette::palette_open_main,
     ]);
 
@@ -213,7 +224,8 @@ pub fn run() {
             lock_triggers::start(app.handle());
             shell::init(app.handle()).map_err(|e| format!("tray init failed: {e}"))?;
             palette::init(app.handle());
-            hotkeys::register_defaults(app.handle());
+            shortcuts::init(app.handle());
+            shortcuts::register_all(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());
             probe_log::append("crypto_selftest", &commands::crypto_selftest());
