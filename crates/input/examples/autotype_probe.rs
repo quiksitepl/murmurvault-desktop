@@ -51,7 +51,7 @@ fn main() {
             if enter {
                 steps.push(Step::Enter);
             }
-            match autotype::type_sequence(&target, &steps, Options::default()) {
+            match autotype::type_sequence(&target, &steps, Options::default(), &|| true) {
                 Ok(r) => println!("ok: {r:?}"),
                 Err(e) => {
                     println!("error: {e:?}");

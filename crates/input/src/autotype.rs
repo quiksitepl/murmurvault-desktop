@@ -11,13 +11,23 @@
 //!   modifiers, then post at once. The key events are built before the
 //!   checks, so nothing slow sits between the last check and the post. Any
 //!   change or failed lookup aborts and reports how many pairs had been
-//!   posted;
+//!   posted; the caller's `still_wanted` (the vault is still unlocked) is
+//!   checked there too (`Cancelled`);
+//! * a `Tab` step is the one key allowed to move focus: after it the same
+//!   app and window must stay in front, and the new focused element becomes
+//!   the target once it reads the same twice (an element that did not move
+//!   is accepted after `tab_settle`; none settles within `tab_timeout`:
+//!   `FocusChanged`);
 //! * a key pair is atomic: key-up follows key-down immediately with no check
 //!   in between, so a check can never leave a key logically held down;
 //! * refuse when the OS would silently drop or redirect synthetic input
 //!   (macOS Secure Input, Windows UIPI), or when the integrity level cannot
 //!   be read;
 //! * never touch the clipboard.
+//!
+//! A run that starts while focus is still on its way back (Enter in the
+//! palette, which hands focus back to the captured app) first waits up to
+//! `focus_wait` for the captured target to be in front again.
 //!
 //! Residual races (docs/m0-report.md, decisions for M1): the check and the
 //! post are two calls. On macOS events go to the captured pid only
@@ -32,6 +42,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
 #[path = "autotype/macos.rs"]
@@ -78,8 +89,21 @@ pub struct Options {
     pub modifier_release_timeout: Duration,
     /// Pause after each key event pair; some apps drop faster input.
     pub key_delay: Duration,
-    /// Poll interval while waiting for modifiers.
+    /// Poll interval while waiting for modifiers, focus to come back, or
+    /// focus to settle after a Tab.
     pub poll_interval: Duration,
+    /// How long the captured target may take to be in front again before
+    /// typing starts (zero: it must already be). For runs started from the
+    /// palette, which hands focus back first.
+    pub focus_wait: Duration,
+    /// After a Tab, how long to give the target app to move its focus
+    /// before an unmoved (but stable) focus is accepted as the next field.
+    /// Apps that draw every field in one window handle (Windows: Chromium,
+    /// XAML) never show the move.
+    pub tab_settle: Duration,
+    /// After a Tab, the longest wait for a stable focus; past it the run
+    /// stops with `FOCUS_CHANGED`.
+    pub tab_timeout: Duration,
 }
 
 /// Windows: Win11 Notepad (and other XAML/TSF text hosts) can resolve a
@@ -100,6 +124,9 @@ impl Default for Options {
             modifier_release_timeout: Duration::from_secs(3),
             key_delay: DEFAULT_KEY_DELAY,
             poll_interval: Duration::from_millis(15),
+            focus_wait: Duration::ZERO,
+            tab_settle: Duration::from_millis(150),
+            tab_timeout: Duration::from_secs(1),
         }
     }
 }
@@ -120,6 +147,8 @@ pub enum AbortReason {
     SecureInput,
     /// macOS Accessibility trust went away.
     PermissionLost,
+    /// The caller no longer wants the keys typed (the vault locked).
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -195,8 +224,8 @@ pub(crate) fn compare<W: PartialEq, E: PartialEq>(
 
 /// What the engine needs from an OS.
 pub(crate) trait Platform {
-    type Window: PartialEq;
-    type Element: PartialEq;
+    type Window: PartialEq + Clone;
+    type Element: PartialEq + Clone;
     /// One key press + release, ready to post.
     type Keys;
     /// Current focus; `None` when any part of it cannot be read.
@@ -215,18 +244,76 @@ pub(crate) trait Platform {
 
 /// The guard run right before every key pair. The focus query goes first
 /// because it is the slow one (a synchronous accessibility round trip to the
-/// target app); the hazard and modifier checks are cheap local reads, so they
-/// run last and Secure Input or a modifier that changed during the focus
-/// query is still caught right before the post.
-fn guard<P: Platform>(p: &P, target: &Focus<P::Window, P::Element>, check_modifiers: bool) -> Result<(), AbortReason> {
+/// target app); the hazard, caller and modifier checks are cheap local
+/// reads, so they run last and Secure Input, a lock or a modifier that
+/// changed during the focus query is still caught right before the post.
+fn guard<P: Platform>(
+    p: &P,
+    target: &Focus<P::Window, P::Element>,
+    check_modifiers: bool,
+    still_wanted: &dyn Fn() -> bool,
+) -> Result<(), AbortReason> {
     compare(target, p.focus().as_ref())?;
     if let Some(h) = p.hazard() {
         return Err(h);
+    }
+    if !still_wanted() {
+        return Err(AbortReason::Cancelled);
     }
     if check_modifiers && p.modifiers_held() {
         return Err(AbortReason::ModifiersPressed);
     }
     Ok(())
+}
+
+/// Waits up to `options.focus_wait` for the captured target to be in front
+/// again (the palette handing focus back). Never longer: a target that does
+/// not come back stops the run with the reason of the last compare.
+fn wait_for_target<P: Platform>(
+    p: &P,
+    target: &Focus<P::Window, P::Element>,
+    options: Options,
+) -> Result<(), AbortReason> {
+    let start = Instant::now();
+    loop {
+        match compare(target, p.focus().as_ref()) {
+            Ok(()) => return Ok(()),
+            Err(reason) if start.elapsed() >= options.focus_wait => return Err(reason),
+            Err(_) => std::thread::sleep(options.poll_interval),
+        }
+    }
+}
+
+/// After a posted Tab: the one transition a step may cause on purpose
+/// (docs/m0-report.md, "intentional focus transitions"). The focus must stay
+/// in the same app and window, and the element it lands on must read the
+/// same twice in a row; that element is the target from then on. An element
+/// that moved is taken as soon as it is stable; one that did not move is
+/// taken once `tab_settle` has passed (apps that keep every field in one
+/// window handle). Unstable past `tab_timeout`: `FOCUS_CHANGED`.
+fn settle_after_tab<P: Platform>(
+    p: &P,
+    before: &Focus<P::Window, P::Element>,
+    options: Options,
+) -> Result<Focus<P::Window, P::Element>, AbortReason> {
+    let start = Instant::now();
+    let mut last: Option<Focus<P::Window, P::Element>> = None;
+    loop {
+        std::thread::sleep(options.poll_interval);
+        let now = p.focus().ok_or(AbortReason::FocusLookupFailed)?;
+        if now.pid != before.pid || now.window != before.window {
+            return Err(AbortReason::ForegroundChanged);
+        }
+        let stable = last.as_ref() == Some(&now);
+        let moved = now.element != before.element;
+        if stable && (moved || start.elapsed() >= options.tab_settle) {
+            return Ok(now);
+        }
+        if start.elapsed() >= options.tab_timeout {
+            return Err(AbortReason::FocusChanged);
+        }
+        last = Some(now);
+    }
 }
 
 /// What capture saw before asking the app to build its accessibility tree
@@ -287,11 +374,16 @@ pub(crate) fn run<P: Platform>(
     target: &Focus<P::Window, P::Element>,
     events: impl Iterator<Item = Event>,
     options: Options,
+    still_wanted: &dyn Fn() -> bool,
 ) -> Result<usize, AutoTypeError> {
     let aborted = |reason, events_posted| AutoTypeError::Aborted { reason, events_posted };
+    let mut target = target.clone();
+    if !options.focus_wait.is_zero() {
+        wait_for_target(p, &target, options).map_err(|r| aborted(r, 0))?;
+    }
     let start = Instant::now();
     loop {
-        guard(p, target, false).map_err(|r| aborted(r, 0))?;
+        guard(p, &target, false, still_wanted).map_err(|r| aborted(r, 0))?;
         if !p.modifiers_held() {
             break;
         }
@@ -305,12 +397,15 @@ pub(crate) fn run<P: Platform>(
         let keys = p
             .prepare(event)
             .map_err(|()| AutoTypeError::Injection { events_posted: posted })?;
-        guard(p, target, true).map_err(|r| aborted(r, posted))?;
-        p.post(target, keys)
+        guard(p, &target, true, still_wanted).map_err(|r| aborted(r, posted))?;
+        p.post(&target, keys)
             .map_err(|()| AutoTypeError::Injection { events_posted: posted })?;
         posted += 1;
         if !options.key_delay.is_zero() {
             std::thread::sleep(options.key_delay);
+        }
+        if event == Event::Tab {
+            target = settle_after_tab(p, &target, options).map_err(|r| aborted(r, posted))?;
         }
     }
     Ok(posted)
@@ -328,6 +423,16 @@ pub struct TargetInfo {
 pub struct Target {
     inner: imp::Captured,
     pub info: TargetInfo,
+    /// The target window's title when it was captured, for matching entries
+    /// (plan Q12). Never logged or sent anywhere by this crate; wiped on drop.
+    title: Option<Zeroizing<String>>,
+}
+
+impl Target {
+    /// The window title read at capture (`None`: unreadable or empty).
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref().map(String::as_str)
+    }
 }
 
 /// Environment checks for the debug screen.
@@ -373,13 +478,22 @@ pub fn diagnose() -> Vec<(&'static str, String)> {
 pub fn capture_target() -> Result<Target, AutoTypeError> {
     let inner = imp::capture()?;
     let info = TargetInfo { pid: inner.focus.pid };
-    Ok(Target { inner, info })
+    let title = imp::window_title(&inner.focus.window)
+        .map(Zeroizing::new)
+        .filter(|t| !t.trim().is_empty());
+    Ok(Target { inner, info, title })
 }
 
-/// Types `steps` into `target`.
-pub fn type_sequence(target: &Target, steps: &[Step<'_>], options: Options) -> Result<Report, AutoTypeError> {
+/// Types `steps` into `target`. `still_wanted` is asked before every key
+/// pair, with the other checks; false stops the run (`CANCELLED`).
+pub fn type_sequence(
+    target: &Target,
+    steps: &[Step<'_>],
+    options: Options,
+    still_wanted: &dyn Fn() -> bool,
+) -> Result<Report, AutoTypeError> {
     let start = Instant::now();
-    let posted = run(&imp::Os, &target.inner.focus, events(steps), options)?;
+    let posted = run(&imp::Os, &target.inner.focus, events(steps), options, still_wanted)?;
     Ok(Report {
         events_posted: posted,
         target: target.info.clone(),
@@ -508,6 +622,9 @@ mod tests {
             modifier_release_timeout: Duration::from_millis(50),
             key_delay: Duration::ZERO,
             poll_interval: Duration::from_millis(1),
+            focus_wait: Duration::ZERO,
+            tab_settle: Duration::from_millis(5),
+            tab_timeout: Duration::from_millis(50),
         }
     }
 
@@ -520,11 +637,11 @@ mod tests {
     #[test]
     fn types_every_event_and_checks_focus_before_each() {
         let p = Fake::new();
-        // The fake focus stays put across the Tab. A real Tab moves focus and
-        // the engine would abort with FOCUS_CHANGED: intentional transitions
-        // are an M1 item (docs/m0-report.md).
+        // The fake focus stays put across the Tab (an app that keeps every
+        // field in one window handle): after `tab_settle` the unmoved,
+        // stable focus is taken as the next field.
         let steps = [Step::Text("ząb€"), Step::Tab, Step::Enter];
-        assert_eq!(run(&p, &TARGET, events(&steps), fast()), Ok(6));
+        assert_eq!(run(&p, &TARGET, events(&steps), fast(), &|| true), Ok(6));
         assert_eq!(
             *p.posted.borrow(),
             vec![
@@ -536,8 +653,135 @@ mod tests {
                 Event::Enter
             ]
         );
-        // One read in the modifier wait, then one per event.
-        assert_eq!(p.focus_reads.get(), 1 + 6);
+        // One read in the modifier wait, one per event, and the reads
+        // while the focus settles after the Tab.
+        assert!(p.focus_reads.get() > 1 + 6);
+    }
+
+    /// Reads that return `TARGET` `n` times, then `then` forever.
+    fn target_then(n: usize, then: Option<F>) -> Vec<Option<F>> {
+        let mut v = vec![Some(TARGET); n];
+        v.push(then);
+        v
+    }
+
+    #[test]
+    fn a_tab_that_moves_focus_makes_the_new_field_the_target() {
+        let p = Fake::new();
+        // Reads: modifier wait, a, b, the Tab's guard (4 × TARGET); from
+        // then on the next field.
+        *p.focus.borrow_mut() = target_then(4, Some(f(10, 1, 200)));
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("cd"), Step::Enter];
+        assert_eq!(run(&p, &TARGET, events(&steps), fast(), &|| true), Ok(6));
+        assert_eq!(
+            *p.posted.borrow(),
+            vec![
+                Event::Char('a'),
+                Event::Char('b'),
+                Event::Tab,
+                Event::Char('c'),
+                Event::Char('d'),
+                Event::Enter
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tab_into_another_window_stops_the_run() {
+        let p = Fake::new();
+        *p.focus.borrow_mut() = target_then(4, Some(f(10, 2, 200)));
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("secret")];
+        assert_eq!(
+            run(&p, &TARGET, events(&steps), fast(), &|| true),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::ForegroundChanged,
+                events_posted: 3
+            })
+        );
+        assert!(!p.posted.borrow().contains(&Event::Char('s')));
+    }
+
+    #[test]
+    fn focus_that_never_settles_after_a_tab_stops_the_run() {
+        let p = Fake::new();
+        let mut reads = target_then(4, Some(f(10, 1, 200)));
+        for i in 0..2000 {
+            reads.push(Some(f(10, 1, 300 + i % 2)));
+        }
+        *p.focus.borrow_mut() = reads;
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("secret")];
+        assert_eq!(
+            run(&p, &TARGET, events(&steps), fast(), &|| true),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::FocusChanged,
+                events_posted: 3
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_lookup_after_a_tab_stops_the_run() {
+        let p = Fake::new();
+        *p.focus.borrow_mut() = target_then(4, None);
+        assert_eq!(
+            run(
+                &p,
+                &TARGET,
+                events(&[Step::Text("ab"), Step::Tab, Step::Text("c")]),
+                fast(),
+                &|| true
+            ),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::FocusLookupFailed,
+                events_posted: 3
+            })
+        );
+    }
+
+    #[test]
+    fn the_caller_can_stop_a_run_before_any_key() {
+        let p = Fake::new();
+        let asked = Cell::new(0);
+        // Wanted for the modifier wait and "a", not for "b".
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 2
+        };
+        assert_eq!(
+            run(&p, &TARGET, events(&[Step::Text("ab")]), fast(), &wanted),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::Cancelled,
+                events_posted: 1
+            })
+        );
+        assert_eq!(*p.posted.borrow(), vec![Event::Char('a')]);
+    }
+
+    #[test]
+    fn typing_waits_for_the_target_to_come_back() {
+        let p = Fake::new();
+        // The palette is still in front for a few reads.
+        *p.focus.borrow_mut() = vec![Some(f(99, 9, 9)), Some(f(99, 9, 9)), Some(TARGET)];
+        let options = Options {
+            focus_wait: Duration::from_millis(500),
+            ..fast()
+        };
+        assert_eq!(run(&p, &TARGET, events(&[Step::Text("a")]), options, &|| true), Ok(1));
+        // It never comes back: nothing typed.
+        let p = Fake::new();
+        *p.focus.borrow_mut() = vec![Some(f(99, 9, 9))];
+        let options = Options {
+            focus_wait: Duration::from_millis(20),
+            ..fast()
+        };
+        assert_eq!(
+            run(&p, &TARGET, events(&[Step::Text("a")]), options, &|| true),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::ForegroundChanged,
+                events_posted: 0
+            })
+        );
+        assert!(p.posted.borrow().is_empty());
     }
 
     #[test]
@@ -545,7 +789,7 @@ mod tests {
         let p = Fake::new();
         // wait, z, ą, then the field changes.
         *p.focus.borrow_mut() = vec![Some(TARGET), Some(TARGET), Some(TARGET), Some(f(10, 1, 999))];
-        let r = run(&p, &TARGET, events(&[Step::Text("ząb")]), fast());
+        let r = run(&p, &TARGET, events(&[Step::Text("ząb")]), fast(), &|| true);
         assert_eq!(
             r,
             Err(AutoTypeError::Aborted {
@@ -560,7 +804,7 @@ mod tests {
     fn failed_lookup_aborts() {
         let p = Fake::new();
         *p.focus.borrow_mut() = vec![Some(TARGET), None];
-        let r = run(&p, &TARGET, events(&[Step::Text("ab")]), fast());
+        let r = run(&p, &TARGET, events(&[Step::Text("ab")]), fast(), &|| true);
         assert_eq!(
             r,
             Err(AutoTypeError::Aborted {
@@ -575,7 +819,7 @@ mod tests {
         let p = Fake::new();
         *p.modifiers.borrow_mut() = vec![true, true, false];
         *p.focus.borrow_mut() = vec![Some(TARGET), Some(f(20, 5, 5))];
-        let r = run(&p, &TARGET, events(&[Step::Text("a")]), fast());
+        let r = run(&p, &TARGET, events(&[Step::Text("a")]), fast(), &|| true);
         assert_eq!(
             r,
             Err(AutoTypeError::Aborted {
@@ -591,7 +835,7 @@ mod tests {
         let p = Fake::new();
         *p.modifiers.borrow_mut() = vec![true];
         assert_eq!(
-            run(&p, &TARGET, events(&[Step::Text("a")]), fast()),
+            run(&p, &TARGET, events(&[Step::Text("a")]), fast(), &|| true),
             Err(AutoTypeError::ModifiersHeld)
         );
     }
@@ -601,7 +845,7 @@ mod tests {
         let p = Fake::new();
         // wait: released; a: released; b: pressed.
         *p.modifiers.borrow_mut() = vec![false, false, true];
-        let r = run(&p, &TARGET, events(&[Step::Text("ab")]), fast());
+        let r = run(&p, &TARGET, events(&[Step::Text("ab")]), fast(), &|| true);
         assert_eq!(
             r,
             Err(AutoTypeError::Aborted {
@@ -616,7 +860,7 @@ mod tests {
         let p = Fake::new();
         // wait: none; a: none; b: secure input on.
         *p.hazard.borrow_mut() = vec![None, None, Some(AbortReason::SecureInput)];
-        let r = run(&p, &TARGET, events(&[Step::Text("ab")]), fast());
+        let r = run(&p, &TARGET, events(&[Step::Text("ab")]), fast(), &|| true);
         assert_eq!(
             r,
             Err(AutoTypeError::Aborted {
@@ -631,7 +875,7 @@ mod tests {
         let mut p = Fake::new();
         p.fail_post_at = Some(2);
         assert_eq!(
-            run(&p, &TARGET, events(&[Step::Text("abc")]), fast()),
+            run(&p, &TARGET, events(&[Step::Text("abc")]), fast(), &|| true),
             Err(AutoTypeError::Injection { events_posted: 2 })
         );
     }
@@ -639,7 +883,7 @@ mod tests {
     #[test]
     fn keys_are_built_before_the_guard_and_hazards_run_after_the_focus_read() {
         let p = Fake::new();
-        assert_eq!(run(&p, &TARGET, events(&[Step::Text("a")]), fast()), Ok(1));
+        assert_eq!(run(&p, &TARGET, events(&[Step::Text("a")]), fast(), &|| true), Ok(1));
         assert_eq!(
             *p.calls.borrow(),
             vec![
@@ -663,7 +907,7 @@ mod tests {
         // The focus read for "a" succeeds; Secure Input is on by the time the
         // hazard check (which follows it) runs.
         *p.hazard.borrow_mut() = vec![None, Some(AbortReason::SecureInput)];
-        let r = run(&p, &TARGET, events(&[Step::Text("a")]), fast());
+        let r = run(&p, &TARGET, events(&[Step::Text("a")]), fast(), &|| true);
         assert_eq!(
             r,
             Err(AutoTypeError::Aborted {

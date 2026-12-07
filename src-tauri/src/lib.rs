@@ -4,6 +4,7 @@
 //! webview never holds keys; in this spike it only shows probe results.
 
 mod account;
+mod auto_type;
 mod clipboard;
 mod commands;
 mod entries;
@@ -129,6 +130,7 @@ pub fn run() {
         entries::vault_entry_copy,
         palette::palette_state,
         palette::palette_search,
+        palette::palette_autotype,
         palette::palette_copy,
         palette::palette_hide,
         palette::palette_open_main,
@@ -164,6 +166,7 @@ pub fn run() {
         entries::vault_entry_copy,
         palette::palette_state,
         palette::palette_search,
+        palette::palette_autotype,
         palette::palette_copy,
         palette::palette_hide,
         palette::palette_open_main,

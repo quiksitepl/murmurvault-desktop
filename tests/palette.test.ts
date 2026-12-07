@@ -265,6 +265,72 @@ describe("PaletteApp", () => {
     w.unmount();
   });
 
+  it("types the selected login on Enter, never anything else", async () => {
+    const w = await mountOpen();
+    const root = w.get("[data-test=palette]");
+    // API (an API key) is first: Enter does nothing there.
+    expect(w.find("[data-test=hint-type]").exists()).toBe(false);
+    await root.trigger("keydown", { key: "Enter" });
+    expect(calls("palette_autotype")).toEqual([]);
+    await root.trigger("keydown", { key: "ArrowDown" });
+    expect(w.find("[data-test=hint-type]").exists()).toBe(true);
+    // Mid-composition (an IME), or with a modifier: not a submit.
+    await root.trigger("keydown", { key: "Enter", isComposing: true });
+    await root.trigger("keydown", { key: "Enter", shiftKey: true });
+    expect(calls("palette_autotype")).toEqual([]);
+    await root.trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(calls("palette_autotype")).toEqual([{ vault: { kind: "private", id: 1 }, id: 1, revision: "r1", unlock: 4 }]);
+    w.unmount();
+  });
+
+  it("refuses to type a top login and shows why typing could not start", async () => {
+    results = { standing: "ready", hits: [hit(5, "Bank", "login", "top"), hit(6, "Mail")] };
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "palette_autotype") throw { code: "E_NO_TARGET", status: 0, message: null };
+      return cmd === "palette_search" ? results : null;
+    });
+    const w = await mountOpen();
+    const root = w.get("[data-test=palette]");
+    await root.trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(calls("palette_autotype")).toEqual([]);
+    expect(w.get("[data-test=palette-error]").text()).toMatch(/top/i);
+    await root.trigger("keydown", { key: "ArrowDown" });
+    await root.trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(calls("palette_autotype")).toHaveLength(1);
+    expect(w.find("[data-test=palette-error]").exists()).toBe(true);
+    w.unmount();
+  });
+
+  it("shows auto-type's picker and notices", async () => {
+    setLocale("en");
+    const w = mount(PaletteApp, { attachTo: document.body });
+    await flushPromises();
+    emit("palette-opened", { generation: 1, query: null, picker: true, notice: null });
+    await flushPromises();
+    expect(w.find("[data-test=palette-picker]").exists()).toBe(true);
+    emit("palette-closed", { generation: 2 });
+    await flushPromises();
+    expect(w.find("[data-test=palette-picker]").exists()).toBe(false);
+
+    // A partial type always says so.
+    const notice = { code: "ABORTED", reason: "FOCUS_CHANGED", eventsPosted: 12 };
+    emit("palette-opened", { generation: 3, query: null, picker: false, notice });
+    await flushPromises();
+    const text = w.get("[data-test=palette-notice]").text();
+    expect(text.length).toBeGreaterThan(0);
+    expect(w.find("[data-test=palette-allow-accessibility]").exists()).toBe(false);
+
+    // Missing permission: a way to System Settings.
+    emit("palette-opened", { generation: 4, query: null, picker: false, notice: { code: "NOT_PERMITTED", reason: null, eventsPosted: null } });
+    await flushPromises();
+    await w.get("[data-test=palette-allow-accessibility]").trigger("click");
+    expect(calls("request_accessibility")).toHaveLength(1);
+    w.unmount();
+  });
+
   it("closes on Escape", async () => {
     const w = await mountOpen();
     await w.get("[data-test=palette]").trigger("keydown", { key: "Escape" });

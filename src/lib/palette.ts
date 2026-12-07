@@ -15,10 +15,16 @@ export type CopyWhat = "secret" | "username";
 export type Copied = { clearAfterSecs: number };
 
 /**
- * What an opening shows. `generation` orders openings and closes: anything older than what the
- * page has already seen is stale.
+ * Why auto-type could not go on: an auto-type code (`NOT_PERMITTED`, `SECURE_INPUT`, `ABORTED`…)
+ * or a command's `E_*` code; for `ABORTED`, why; how many key events had already been sent.
  */
-export type PaletteView = { generation: number; query: string | null };
+export type Notice = { code: string; reason: string | null; eventsPosted: number | null };
+/**
+ * What an opening shows. `generation` orders openings and closes: anything older than what the
+ * page has already seen is stale. `picker`: auto-type offers only the logins matching the window
+ * (Enter types the chosen one into the captured field). `notice`: why auto-type stopped.
+ */
+export type PaletteView = { generation: number; query: string | null; picker: boolean; notice: Notice | null };
 /** Whether the palette is open, and what it shows (for a page that loaded after `palette-opened`). */
 export const paletteState = () => invoke<PaletteView & { open: boolean }>("palette_state");
 /** Search every unlocked vault; an empty query lists everything (up to a limit). */
@@ -29,6 +35,15 @@ export const paletteSearch = (query: string) => invoke<PaletteResults>("palette_
  */
 export const paletteCopy = (vault: VaultRef, id: number, revision: string, unlock: number, what: CopyWhat) =>
   invoke<Copied>("palette_copy", { vault, id, revision, unlock, what });
+/**
+ * Enter: close the palette and type the login's `{USERNAME}{TAB}{PASSWORD}{ENTER}` (in Rust)
+ * into auto-type's captured field (picker), or into the field focus goes back to (search). A
+ * failure opens the palette again with a notice.
+ */
+export const paletteAutotype = (vault: VaultRef, id: number, revision: string, unlock: number) =>
+  invoke<void>("palette_autotype", { vault, id, revision, unlock });
+/** Ask macOS for the Accessibility permission (its prompt leads to System Settings). */
+export const requestAccessibility = () => invoke<boolean>("request_accessibility");
 /** Close the palette and hand focus back to the previous app. */
 export const paletteHide = () => invoke<void>("palette_hide");
 /** Close the palette and show the main window. */

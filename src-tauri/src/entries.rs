@@ -224,6 +224,33 @@ pub fn vault_entry_reveal(
     })
 }
 
+/// A login's username and password for auto-type (plan Q12), read under
+/// the session, cache and keyring locks like a copy: the row must still be
+/// at `revision`, soft, and under `unlock` (the unlock it was matched
+/// under). Empty fields come back empty. The values never leave Rust and
+/// are wiped when dropped.
+pub(crate) fn login_credentials(
+    vaults: &Vaults,
+    vault: VaultRef,
+    id: u64,
+    revision: &str,
+    unlock: u64,
+) -> Result<(SecretString, SecretString), CommandError> {
+    with_record(vaults, vault, id, revision, |record, now| {
+        if now != unlock {
+            return Err(CommandError::from(UnlockError::Superseded));
+        }
+        if record.kind != "login" {
+            return Err(error("E_VALIDATION"));
+        }
+        let value = |name| -> Result<SecretString, CommandError> {
+            let (value, _) = field(&record, name)?;
+            Ok(value.cloned().unwrap_or_else(|| SecretString::new(String::new())))
+        };
+        Ok((value("username")?, value("password")?))
+    })
+}
+
 /// A copy stopped after it had already cleared the clipboard.
 pub const CLIPBOARD_CLEARED_EVENT: &str = "clipboard-cleared";
 

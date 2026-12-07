@@ -18,6 +18,10 @@ pub struct Captured {
     pub focus: Focus<(), ()>,
 }
 
+pub fn window_title(_: &()) -> Option<String> {
+    None
+}
+
 pub fn capture() -> Result<Captured, AutoTypeError> {
     Err(AutoTypeError::Unsupported)
 }

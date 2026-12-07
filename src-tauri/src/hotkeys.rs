@@ -60,14 +60,9 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
                 let _ = app.emit("hotkey", event);
             };
             match action {
-                // Typing exists only in probe builds; M2 adds the real engine
-                // (match entry, unlock prompt, then type).
-                #[cfg(feature = "probe")]
-                "autotype" => {
-                    if let Err(code) = capture_then_announce(|| schedule_autotype(app.clone(), None), announce) {
-                        emit_result(app, json!({ "ok": false, "error": { "code": code } }));
-                    }
-                }
+                // Auto-type captures the focused field before the log write
+                // and the event (both can block), so it announces itself.
+                "autotype" => crate::auto_type::on_hotkey(app, announce),
                 // The palette reads which app is in front before it takes
                 // focus, so the read comes first.
                 "palette" => {
@@ -86,17 +81,8 @@ fn emit_result<R: Runtime>(app: &AppHandle<R>, payload: serde_json::Value) {
     let _ = app.emit("autotype-result", payload);
 }
 
-/// Hotkey press order for auto-type: capture the target first, and only then
-/// write the probe log and emit the IPC event. Both can block (file I/O, the
-/// webview), long enough for the person to switch windows.
-#[cfg(feature = "probe")]
-fn capture_then_announce<T>(capture: impl FnOnce() -> T, announce: impl FnOnce()) -> T {
-    let captured = capture();
-    announce();
-    captured
-}
-
-/// Starts one auto-type run of the probe test string.
+/// Starts one auto-type run of the probe test string (the debug screen and
+/// the env-var probes; the chord runs the real engine, `crate::auto_type`).
 #[cfg(feature = "probe")]
 pub fn schedule_autotype<R: Runtime>(app: AppHandle<R>, delay: Option<std::time::Duration>) -> Result<(), String> {
     let flight = app.state::<AppState>().autotype_flight.clone();
@@ -163,7 +149,7 @@ fn run_probe_text<R: Runtime>(
     let Ok(text) = app.state::<AppState>().autotype_text.lock().map(|t| t.clone()) else {
         return json!({ "ok": false, "error": { "code": "STATE" } });
     };
-    match autotype::type_sequence(&target, &[Step::Text(text.expose())], Options::default()) {
+    match autotype::type_sequence(&target, &[Step::Text(text.expose())], Options::default(), &|| true) {
         Ok(report) => json!({ "ok": true, "report": report }),
         Err(e) => json!({ "ok": false, "error": e }),
     }
@@ -206,38 +192,6 @@ mod tests {
 
     fn push(log: &Log, s: &'static str) {
         log.lock().unwrap().push(s);
-    }
-
-    #[test]
-    fn hotkey_captures_before_logging_and_emitting() {
-        let log: Log = Arc::default();
-        let flight = autotype::SingleFlight::default();
-        let (done_tx, done) = mpsc::channel();
-        let (l1, l2, l3) = (log.clone(), log.clone(), log.clone());
-        let result = capture_then_announce(
-            || {
-                schedule(
-                    &flight,
-                    None,
-                    move || {
-                        push(&l1, "capture");
-                        7
-                    },
-                    move |t| {
-                        assert_eq!(t, 7);
-                        push(&l2, "run");
-                        done_tx.send(()).unwrap();
-                    },
-                )
-            },
-            || push(&l3, "announce"),
-        );
-        assert_eq!(result, Ok(()));
-        done.recv_timeout(Duration::from_secs(5)).unwrap();
-        let log = log.lock().unwrap();
-        let at = |s| log.iter().position(|x| *x == s).unwrap();
-        assert_eq!(log[0], "capture");
-        assert!(at("capture") < at("announce"));
     }
 
     #[test]

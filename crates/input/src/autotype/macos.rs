@@ -60,8 +60,10 @@ unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
-/// Owned CF object (Create/Copy rule), released on drop. Equality is
-/// `CFEqual`, which for AXUIElements compares the remote element identity.
+/// Owned CF object (Create/Copy rule), released on drop; a clone retains
+/// it. Equality is `CFEqual`, which for AXUIElements compares the remote
+/// element identity.
+#[derive(Clone)]
 pub struct AxRef(CFType);
 
 impl AxRef {
@@ -327,6 +329,13 @@ pub fn diagnose() -> Vec<(&'static str, String)> {
 
 pub struct Captured {
     pub focus: Focus<AxRef, AxRef>,
+}
+
+/// The window's `AXTitle`, if it has a readable one.
+pub fn window_title(window: &AxRef) -> Option<String> {
+    copy_attribute(window.as_ptr(), "AXTitle")
+        .and_then(|t| t.0.downcast::<CFString>())
+        .map(|t| t.to_string())
 }
 
 pub fn capture() -> Result<Captured, AutoTypeError> {
