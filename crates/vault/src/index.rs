@@ -350,10 +350,13 @@ fn contains_whole(hay: &str, needle: &str, whole: Whole) -> bool {
         let (b1, b2) = (before.next(), before.next());
         let (a1, a2) = (after.next(), after.next());
         let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-        let joiner = |c: Option<char>| matches!(c, Some('.' | '-'));
+        // Dots (the ideographic ones too: IDNA reads them as dots), hyphens
+        // and underscores join labels.
+        let joiner = |c: Option<char>| matches!(c, Some('.' | '-' | '_' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}'));
+        let hyphen = |c: Option<char>| matches!(c, Some('-' | '_'));
         match whole {
             Whole::Word => !alnum(b1) && !alnum(a1) && !(joiner(b1) && alnum(b2)) && !(joiner(a1) && alnum(a2)),
-            Whole::Domain => !alnum(b1) && b1 != Some('-') && !alnum(a1) && !(joiner(a1) && alnum(a2)),
+            Whole::Domain => !alnum(b1) && !hyphen(b1) && !alnum(a1) && !(joiner(a1) && alnum(a2)),
         }
     })
 }
@@ -380,7 +383,10 @@ impl Item {
             .and_then(|h| registrable_domain(h.expose()))
             .is_some_and(|d| {
                 let domain = zeroize::Zeroizing::new(fold(d.expose()));
-                domain.chars().count() >= MIN_TITLE_MATCH_CHARS && contains_whole(folded_title, &domain, Whole::Domain)
+                // An address or a bare host has no subdomains: whole word.
+                let named = domain.contains('.') && domain.parse::<std::net::IpAddr>().is_err();
+                let whole = if named { Whole::Domain } else { Whole::Word };
+                domain.chars().count() >= MIN_TITLE_MATCH_CHARS && contains_whole(folded_title, &domain, whole)
             })
     }
 
@@ -469,6 +475,10 @@ mod tests {
         assert!(login("Work", Some("mail.google.com"), "login").matches_title(&title("mail.google.com - Inbox")));
         assert!(login("GitHub", None, "login").matches_title(&title("Sign in to GitHub.")));
         assert!(!login("GitHub", None, "login").matches_title(&title("github.company.example")));
+        assert!(!gh.matches_title(&title("github.com_login.evil.example")));
+        assert!(!gh.matches_title(&title("github.com\u{3002}evil.example")));
+        assert!(!login("Box", Some("10.0.0.1"), "login").matches_title(&title("1.10.0.0.1")));
+        assert!(!login("Box", Some("10.0.0.1"), "login").matches_title(&title("v2.10.0.0.1")));
         assert!(!login("Git", None, "login").matches_title(&title("Digital Ocean")));
         assert!(!login("Mail", None, "login").matches_title(&title("Gmail")));
         assert!(login("Mail", None, "login").matches_title(&title("Mail — Inbox")));

@@ -15,9 +15,9 @@
 //!   checked there too (`Cancelled`);
 //! * a `Tab` step is the one key allowed to move focus: after it the same
 //!   app and window must stay in front, and the new focused element becomes
-//!   the target once it reads the same twice (an element that did not move
-//!   is accepted after `tab_settle`; none settles within `tab_timeout`:
-//!   `FocusChanged`);
+//!   the target once it reads the same twice and takes text (see
+//!   [`settle_after_tab`] for an element that did not move and for the
+//!   reasons a Tab stops the run);
 //! * a key pair is atomic: key-up follows key-down immediately with no check
 //!   in between, so a check can never leave a key logically held down;
 //! * refuse when the OS would silently drop or redirect synthetic input
@@ -97,12 +97,12 @@ pub struct Options {
     /// palette, which hands focus back first.
     pub focus_wait: Duration,
     /// After a Tab, how long to give the target app to move its focus
-    /// before an unmoved (but stable) focus is accepted as the next field.
-    /// Apps that draw every field in one window handle (Windows: Chromium,
-    /// XAML) never show the move.
+    /// before an unmoved (but stable) focus is accepted as the next field,
+    /// where a move can't be seen (see [`settle_after_tab`]).
     pub tab_settle: Duration,
-    /// After a Tab, the longest wait for a stable focus; past it the run
-    /// stops with `FOCUS_CHANGED`.
+    /// After a Tab, the longest wait for the focus to settle; past it the
+    /// run stops (`FOCUS_CHANGED`, `NOT_TEXT_FIELD`, `TAB_IGNORED` or
+    /// `FOCUS_LOOKUP_FAILED`).
     pub tab_timeout: Duration,
 }
 
@@ -310,40 +310,53 @@ fn wait_for_target<P: Platform>(
 /// After a posted Tab: the one transition a step may cause on purpose
 /// (docs/m0-report.md, "intentional focus transitions"). The focus must stay
 /// in the same app and window, and the element it lands on must read the
-/// same twice in a row; that element is the target from then on. An element
-/// that moved is taken as soon as it is stable; one that did not move is
-/// taken once `tab_settle` has passed (apps that keep every field in one
-/// window handle). Unstable past `tab_timeout`: `FOCUS_CHANGED`.
+/// same twice in a row; that element is the target from then on.
+///
+/// * Moved: taken once stable on something that takes text; a non-text
+///   element on the way (a browser passing through its page) or a moment
+///   with no focus at all is waited past.
+/// * Not moved: taken once `tab_settle` has passed, unless the Tab left a
+///   real text field where every field is its own element (macOS): then
+///   the Tab was ignored and the password would follow the username.
+///   Apps that draw all fields in one window handle (Windows) or expose one
+///   element for a whole view (remote desktops, some Java/Qt apps) never
+///   show the move.
+///
+/// Past `tab_timeout`: `TAB_IGNORED` (unmoved text field as above),
+/// `NOT_TEXT_FIELD` (stable on a non-text element), `FOCUS_LOOKUP_FAILED`
+/// (no focus) or `FOCUS_CHANGED`.
 fn settle_after_tab<P: Platform>(
     p: &P,
     before: &Focus<P::Window, P::Element>,
     options: Options,
 ) -> Result<Focus<P::Window, P::Element>, AbortReason> {
     let start = Instant::now();
+    let must_move = p.fields_are_elements() && p.takes_text(&before.element);
     let mut last: Option<Focus<P::Window, P::Element>> = None;
     loop {
         std::thread::sleep(options.poll_interval);
-        let now = p.focus().ok_or(AbortReason::FocusLookupFailed)?;
+        let timed_out = start.elapsed() >= options.tab_timeout;
+        let Some(now) = p.focus() else {
+            if timed_out {
+                return Err(AbortReason::FocusLookupFailed);
+            }
+            last = None;
+            continue;
+        };
         if now.pid != before.pid || now.window != before.window {
             return Err(AbortReason::ForegroundChanged);
         }
         let stable = last.as_ref() == Some(&now);
         let moved = now.element != before.element;
-        // Moved onto something that takes no text: maybe a step on the way
-        // (a browser passing through its page), so keep reading.
         let landed = moved && p.takes_text(&now.element);
-        let unmoved_ok = !moved && !p.fields_are_elements() && start.elapsed() >= options.tab_settle;
+        let unmoved_ok = !moved && !must_move && start.elapsed() >= options.tab_settle;
         if stable && (landed || unmoved_ok) {
             return Ok(now);
         }
-        if start.elapsed() >= options.tab_timeout {
-            return Err(if !moved {
-                if p.fields_are_elements() {
-                    AbortReason::TabIgnored
-                } else {
-                    AbortReason::FocusChanged
-                }
-            } else if stable {
+        if timed_out {
+            return Err(if !moved && must_move {
+                AbortReason::TabIgnored
+            } else if moved && stable {
                 AbortReason::NotTextField
             } else {
                 AbortReason::FocusChanged
@@ -825,6 +838,27 @@ mod tests {
             })
         );
         assert!(!p.posted.borrow().contains(&Event::Char('s')));
+    }
+
+    #[test]
+    fn an_unmoved_tab_is_accepted_where_the_field_is_not_its_own_element() {
+        // macOS, but the app shows one element for its whole view (a remote
+        // desktop): the move can't be seen.
+        let p = Fake::new();
+        p.fields_are_elements.set(true);
+        p.not_text.borrow_mut().push(100);
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("cd")];
+        assert_eq!(run(&p, &TARGET, events(&steps), fast(), &|| true), Ok(5));
+    }
+
+    #[test]
+    fn a_moment_without_focus_after_a_tab_is_waited_past() {
+        let p = Fake::new();
+        let mut reads = target_then(4, None);
+        reads.extend([None, Some(f(10, 1, 200))]);
+        *p.focus.borrow_mut() = reads;
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("cd")];
+        assert_eq!(run(&p, &TARGET, events(&steps), fast(), &|| true), Ok(5));
     }
 
     #[test]
