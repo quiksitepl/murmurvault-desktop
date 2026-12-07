@@ -2,6 +2,7 @@
 import { onBeforeUnmount, ref } from "vue";
 import { type Entry, vaultEntry, vaultEntryCopy, vaultEntryReveal } from "../lib/entries";
 import { errorMessage } from "../lib/errors";
+import { isCommandError } from "../lib/session";
 import { t } from "../lib/i18n";
 import { typeOf } from "../lib/secretTypes";
 import type { Item } from "../lib/unlock";
@@ -117,6 +118,8 @@ const copy = async (key: string) => {
   } catch (e) {
     if (!alive || mine !== copies) return;
     notice.value = null;
+    // Said app-wide (the clipboard-cleared event), even once this view is gone.
+    if (isCommandError(e) && e.code === "E_CLIPBOARD_CLEARED") return;
     error.value = changed(e) ? t("This entry changed. Try again.") : errorMessage(e);
   }
 };

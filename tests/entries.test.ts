@@ -181,6 +181,19 @@ describe("EntryDetail", () => {
     expect(calls("vault_entry_copy").map((a) => a.field)).toEqual(["password"]);
   });
 
+  it("leaves a copy that cleared the clipboard to the app-wide warning", async () => {
+    backend();
+    const w = mountDetail();
+    await flushPromises();
+    invoke.mockImplementationOnce(async () => {
+      throw { code: "E_CLIPBOARD_CLEARED", status: 0, message: null };
+    });
+    await w.get("[data-test=copy-password]").trigger("click");
+    await flushPromises();
+    expect(w.find("[data-test=notice]").exists()).toBe(false);
+    expect(w.find("[role=alert]").exists()).toBe(false);
+  });
+
   it("drops the previous confirmation as soon as another copy starts", async () => {
     backend();
     const w = mountDetail();

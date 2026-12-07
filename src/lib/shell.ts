@@ -35,3 +35,10 @@ export const createToucher = (now: () => number = Date.now) => {
  */
 export const onClipboardClearFailed = (cb: () => void): Promise<UnlistenFn> =>
   listen("clipboard-clear-failed", () => cb());
+
+/**
+ * A copy stopped after it had already cleared the clipboard (what was
+ * there before is gone). Said app-wide: the view that asked may be gone.
+ */
+export const onCopyClearedClipboard = (cb: () => void): Promise<UnlistenFn> =>
+  listen("clipboard-cleared", () => cb());

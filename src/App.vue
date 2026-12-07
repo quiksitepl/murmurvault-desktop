@@ -13,7 +13,7 @@ import {
   type SessionStatus,
   setLocale as sendLocale,
 } from "./lib/session";
-import { onClipboardClearFailed, pushTrayLabels } from "./lib/shell";
+import { onClipboardClearFailed, onCopyClearedClipboard, pushTrayLabels } from "./lib/shell";
 
 const status = ref<SessionStatus | null>(null);
 /** Changes with every new session: the vault view never outlives its session. */
@@ -22,6 +22,8 @@ const probe = ref(false);
 const showProbe = ref(false);
 /** Quit was held: a copied secret is still on the clipboard. */
 const clearFailed = ref(false);
+/** A copy stopped after clearing the clipboard: the earlier contents are gone. */
+const copyCleared = ref(false);
 const unlisteners: Array<() => void> = [];
 
 const apply = (next: SessionStatus) => {
@@ -50,6 +52,7 @@ watch(
 onMounted(async () => {
   unlisteners.push(await onSessionChanged(apply));
   unlisteners.push(await onClipboardClearFailed(() => (clearFailed.value = true)));
+  unlisteners.push(await onCopyClearedClipboard(() => (copyCleared.value = true)));
   apply(await sessionStatus());
   probe.value = (await probeStatus().catch(() => null))?.probe_build === true;
 });
@@ -71,6 +74,19 @@ onBeforeUnmount(() => unlisteners.forEach((off) => off()));
       }}
     </p>
     <Button variant="outline" size="sm" data-test="clear-failed-dismiss" @click="clearFailed = false">
+      {{ t("OK") }}
+    </Button>
+  </div>
+  <div
+    v-if="copyCleared"
+    class="flex items-start gap-3 border-b border-border bg-background px-4 py-3 text-destructive"
+    role="alert"
+    data-test="copy-cleared"
+  >
+    <p class="flex-1">
+      {{ t("Nothing was copied, and the clipboard was cleared: the entry changed, its vault locked, or the clipboard refused the copy.") }}
+    </p>
+    <Button variant="outline" size="sm" data-test="copy-cleared-dismiss" @click="copyCleared = false">
       {{ t("OK") }}
     </Button>
   </div>

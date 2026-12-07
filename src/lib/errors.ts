@@ -36,7 +36,7 @@ const MESSAGES: Record<string, () => string> = {
   E_NOTHING_TO_COPY: () => t("That field is empty, nothing was copied."),
   E_CLIPBOARD: () => t("Could not copy to the clipboard. Try again."),
   E_CLIPBOARD_CLEARED: () =>
-    t("Nothing was copied: the entry changed or its vault locked meanwhile. The clipboard was cleared."),
+    t("Nothing was copied, and the clipboard was cleared: the entry changed, its vault locked, or the clipboard refused the copy."),
   E_TOP_SECRET: () => t("Top secrets are revealed on the web for now."),
   E_CACHE: () => t("Could not read this computer’s copy of the vault. Sync it and try again."),
   E_VAULT_STATE: () => t("This vault needs attention on the web before it can be opened here."),

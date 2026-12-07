@@ -82,6 +82,9 @@ mod imp {
     /// finished, the write is cleared again.
     pub struct Staged {
         change_count: Option<isize>,
+        /// The pasteboard was taken (`prepareForNewContents`): what was
+        /// there before is gone, whether or not our write then succeeded.
+        cleared: bool,
     }
 
     pub fn stage<R: Runtime>(
@@ -91,7 +94,10 @@ mod imp {
         if !still_wanted() {
             return Err(super::E_SUPERSEDED.into());
         }
-        Ok(Staged { change_count: None })
+        Ok(Staged {
+            change_count: None,
+            cleared: false,
+        })
     }
 
     impl Staged {
@@ -100,15 +106,17 @@ mod imp {
             // Off the main thread there's no pool draining AppKit's
             // autoreleased objects: one per call, so a long-lived thread
             // never accumulates them.
-            let change_count = objc2::rc::autoreleasepool(|_| pasteboard_write(text.expose()))?;
+            let written = objc2::rc::autoreleasepool(|_| pasteboard_write(text.expose()));
             drop(text);
-            self.change_count = Some(change_count);
+            // Only an item that couldn't be built leaves the pasteboard as it was.
+            self.cleared = !matches!(&written, Err(e) if e == "E_PASTEBOARD_ITEM");
+            self.change_count = Some(written?);
             Ok(())
         }
 
-        /// Whether what was on the pasteboard before is gone (written over).
+        /// Whether what was on the pasteboard before is gone.
         pub fn took(&self) -> bool {
-            self.change_count.is_some()
+            self.cleared
         }
 
         pub fn finish(mut self) -> Result<(Mark, Value), String> {

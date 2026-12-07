@@ -7,7 +7,7 @@
   "Copied. MurmurVault will try to clear it from the clipboard in :count s unless you copy something else.": "Kopiert. MurmurVault versucht, es in :count s aus der Zwischenablage zu entfernen, sofern du nichts anderes kopierst.",
   "Copy": "Kopieren",
   "Could not copy to the clipboard. Try again.": "Kopieren in die Zwischenablage fehlgeschlagen. Versuch es erneut.",
-  "Nothing was copied: the entry changed or its vault locked meanwhile. The clipboard was cleared.": "Nichts kopiert: Der Eintrag hat sich geändert oder der Tresor wurde inzwischen gesperrt. Die Zwischenablage wurde geleert.",
+  "Nothing was copied, and the clipboard was cleared: the entry changed, its vault locked, or the clipboard refused the copy.": "Nichts kopiert, und die Zwischenablage wurde geleert: Der Eintrag hat sich geändert, der Tresor wurde gesperrt oder die Zwischenablage hat die Kopie abgelehnt.",
   "Could not decrypt this data with the vault key.": "Diese Daten konnten mit dem Tresorschlüssel nicht entschlüsselt werden.",
   "Could not delete the previous account’s data from this computer. Try again.": "Die Daten des vorherigen Kontos konnten nicht von diesem Computer gelöscht werden. Versuch es erneut.",
   "Could not open the browser to sign in.": "Der Browser für die Anmeldung konnte nicht geöffnet werden.",

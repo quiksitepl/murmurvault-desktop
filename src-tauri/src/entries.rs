@@ -21,7 +21,7 @@ use murmurvault_core::record::{SecretString, SoftRecord};
 use murmurvault_vault::index::Tier;
 use murmurvault_vault::UnlockError;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::account::CommandError;
 use crate::vaults::Vaults;
@@ -224,6 +224,9 @@ pub fn vault_entry_reveal(
     })
 }
 
+/// A copy stopped after it had already cleared the clipboard.
+pub const CLIPBOARD_CLEARED_EVENT: &str = "clipboard-cleared";
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Copied {
@@ -319,6 +322,9 @@ pub fn vault_entry_copy<R: Runtime>(
     // Locks released: an unpublished copy may now be emptied.
     drop(copy);
     if cleared {
+        // The view that asked may be gone by now (a lock unmounts it): the
+        // app says it, not only the answer.
+        let _ = app.emit(CLIPBOARD_CLEARED_EVENT, ());
         return Err(error("E_CLIPBOARD_CLEARED"));
     }
     published?;
