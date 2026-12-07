@@ -9,8 +9,11 @@
 //! challenge) and the wrapped vault key. None of it opens anything without
 //! the OS key, which never leaves the Secure Enclave or the TPM. The file
 //! belongs to one signed-in session (the token fingerprint, `owner`): a
-//! sign-out wipes it together with the OS keys, and a file left by another
-//! session reads as empty.
+//! sign-out drops every enrolment and deletes the OS keys, and a file left
+//! by another session reads as empty. Until each key's deletion is
+//! confirmed its name stays in the file as `doomed`
+//! (`{token fingerprint}.{vault}.{nonce}`: a truncated hash of a revoked
+//! token and a vault id, no secret), for a retry at the next start.
 //!
 //! An enrolment is dropped when it can't open its vault any more: the OS
 //! key is gone (new fingerprints enrolled, Hello PIN reset), the wrap
@@ -300,7 +303,9 @@ impl QuickStore {
             doomed: names.clone(),
             ..Book::default()
         };
-        let written = self.write(&left);
+        // A book that can't be rewritten (disk full) is removed instead: the
+        // enrolments must go, even if their names then can't be retried.
+        let written = self.write(&left).or_else(|_| remove(&self.path));
         let _ = remove(&with_suffix(&self.path, ".tmp"));
         (names, written)
     }

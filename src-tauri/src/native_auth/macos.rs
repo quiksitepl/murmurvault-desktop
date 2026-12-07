@@ -587,7 +587,9 @@ pub fn delete_key(group: &str, tag: &str) -> bool {
     let query = CFDictionary::from_CFType_pairs(&private_key_query(group, tag));
     // SAFETY: valid query.
     let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
-    // Without the keychain entitlement (unsigned build) no key can exist.
+    // Without the keychain entitlement (unsigned build) this build can't
+    // have made or reach a key: done. A signed build's key it can't see is
+    // left to that build's label sweep at sign-out.
     status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND || status == ERR_SEC_MISSING_ENTITLEMENT
 }
 
