@@ -84,7 +84,13 @@ mod imp {
         change_count: Option<isize>,
     }
 
-    pub fn stage<R: Runtime>(_window: Option<&WebviewWindow<R>>) -> Result<Staged, String> {
+    pub fn stage<R: Runtime>(
+        _window: Option<&WebviewWindow<R>>,
+        still_wanted: impl FnOnce() -> bool,
+    ) -> Result<Staged, String> {
+        if !still_wanted() {
+            return Err(super::E_SUPERSEDED.into());
+        }
         Ok(Staged { change_count: None })
     }
 
@@ -342,10 +348,21 @@ mod imp {
         nonce: Option<[u8; 16]>,
     }
 
-    pub fn stage<R: Runtime>(window: Option<&WebviewWindow<R>>) -> Result<Staged, String> {
+    /// `still_wanted` is asked with the clipboard open, right before it is
+    /// emptied: a copy that stopped being wanted while we waited for it
+    /// (the vault locked) closes it again untouched.
+    pub fn stage<R: Runtime>(
+        window: Option<&WebviewWindow<R>>,
+        still_wanted: impl FnOnce() -> bool,
+    ) -> Result<Staged, String> {
         let hwnd = window.map(hwnd_of).transpose()?;
         // SAFETY: plain Win32 clipboard call; closed by `finish` or `drop`.
         unsafe { OpenClipboard(hwnd) }.map_err(|e| format!("E_OPEN_CLIPBOARD {e}"))?;
+        if !still_wanted() {
+            // SAFETY: opened above; nothing written, nothing emptied.
+            let _ = unsafe { CloseClipboard() };
+            return Err(super::E_SUPERSEDED.into());
+        }
         let staged = Staged {
             hwnd,
             open: true,
@@ -442,7 +459,7 @@ mod imp {
 
     pub struct Staged;
 
-    pub fn stage<R: Runtime>(_: Option<&WebviewWindow<R>>) -> Result<Staged, String> {
+    pub fn stage<R: Runtime>(_: Option<&WebviewWindow<R>>, _: impl FnOnce() -> bool) -> Result<Staged, String> {
         Err("E_UNSUPPORTED".into())
     }
 
@@ -552,8 +569,11 @@ pub struct SensitiveCopy {
     _clearing: MutexGuard<'static, ()>,
 }
 
-/// Quit started: no new copy is admitted.
+/// Quit started: no new copy is admitted (until the attempt fails).
 static QUITTING: AtomicBool = AtomicBool::new(false);
+/// A restart is under way (updater): no new copy is admitted, for good.
+/// Separate from [`QUITTING`], which a failed quit attempt reopens.
+static RESTARTING: AtomicBool = AtomicBool::new(false);
 /// The ids of copies admitted and not yet over. Locked only while `PENDING`
 /// is held (and changed with `CHANGED` signalled), so quit, waiting there,
 /// sees every change.
@@ -569,7 +589,7 @@ struct InFlight(u64);
 impl InFlight {
     fn enter() -> Result<Self, String> {
         let _slot = pending();
-        if QUITTING.load(Ordering::SeqCst) {
+        if QUITTING.load(Ordering::SeqCst) || RESTARTING.load(Ordering::SeqCst) {
             return Err("E_QUITTING".into());
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -593,16 +613,26 @@ pub fn can_hold(text: &str) -> bool {
     !cfg!(windows) || !text.contains('\0')
 }
 
+/// [`stage`] found the copy no longer wanted once it got its turn.
+pub const E_SUPERSEDED: &str = "E_SUPERSEDED";
+
 /// Take the clipboard for a sensitive copy, with no app lock held (this is
 /// the part that may wait). Never done without a worker to clear it, nor
-/// once quit has started.
-pub fn stage<R: Runtime>(window: Option<&WebviewWindow<R>>) -> Result<SensitiveCopy, String> {
+/// once quit has started. `still_wanted` is asked after the waits (a clear
+/// in progress, the clipboard itself) and before anything on the clipboard
+/// changes: false ends the copy with [`E_SUPERSEDED`], the clipboard as it
+/// was. It may take the keyring lock (that comes after `CLEARING`) but no
+/// lock held while the clipboard is waited on.
+pub fn stage<R: Runtime>(
+    window: Option<&WebviewWindow<R>>,
+    still_wanted: impl FnOnce() -> bool,
+) -> Result<SensitiveCopy, String> {
     if !worker_running() {
         return Err("E_SPAWN".into());
     }
     let in_flight = InFlight::enter()?;
     let clearing = clearing();
-    let staged = imp::stage(window)?;
+    let staged = imp::stage(window, still_wanted)?;
     Ok(SensitiveCopy {
         staged: Some(staged),
         in_flight,
@@ -656,7 +686,7 @@ pub fn copy_from<R: Runtime>(
     clear_after_secs: u64,
     vault: Option<(VaultRef, u64)>,
 ) -> Result<Value, String> {
-    let mut copy = stage(window)?;
+    let mut copy = stage(window, || true)?;
     let published = copy.publish(text, clear_after_secs, vault);
     drop(copy);
     published
@@ -779,13 +809,23 @@ pub fn reopen_after_quit() {
     QUITTING.store(false, Ordering::SeqCst);
 }
 
+/// A restart (updater) is about to happen: no copy is admitted from now on,
+/// whatever a quit attempt ending meanwhile does. Call before
+/// [`clear_for_quit`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn close_for_restart() {
+    let _slot = pending();
+    RESTARTING.store(true, Ordering::SeqCst);
+}
+
 /// How long quit waits for the clear before the user is told.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Quit: clear whatever sensitive write is still pending, waiting at most
 /// [`QUIT_WAIT`]. No new copy is admitted from now on, and a copy in
 /// progress is waited for (its write is recorded, or emptied again, before
-/// it ends). The worker does the clearing (made due now, its retries start
+/// it ends): the caller closed admission first ([`close_for_quit`] or
+/// [`close_for_restart`]). The worker does the clearing (made due now, its retries start
 /// over); this only waits for the record to go, so a clipboard call that
 /// blocks (another app's delayed rendering can take 30 s) never holds the
 /// warning back. Called off the main thread while the event loop still
@@ -796,7 +836,6 @@ const QUIT_WAIT: Duration = Duration::from_secs(10);
 pub fn clear_for_quit() -> Result<(), u64> {
     let deadline = Instant::now() + QUIT_WAIT;
     let mut slot = pending();
-    QUITTING.store(true, Ordering::SeqCst);
     let mut hurried = None;
     loop {
         match slot.as_mut() {
@@ -969,5 +1008,18 @@ mod tests {
         assert_eq!(outstanding_in(&pending()), None);
         reopen_after_quit();
         drop(InFlight::enter().unwrap());
+    }
+
+    #[test]
+    fn a_restart_stays_closed_when_a_quit_attempt_ends() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        *pending() = None;
+        close_for_restart();
+        // A tray quit that timed out meanwhile reopens its own admission.
+        close_for_quit();
+        reopen_after_quit();
+        let refused = InFlight::enter().is_err();
+        RESTARTING.store(false, Ordering::SeqCst);
+        assert!(refused, "no copy is admitted once a restart is under way");
     }
 }

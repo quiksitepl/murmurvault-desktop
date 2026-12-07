@@ -173,31 +173,34 @@ pub fn vault_entry(
             fields: Vec::new(),
         });
     }
-    let (record, unlock) = with_record(&vaults, vault, id, &revision, |record, unlock| Ok((record, unlock)))?;
-    let fields = fields_of(&record.kind)
-        .iter()
-        .map(|&(key, secret)| {
-            let value = record.fields.get(key).filter(|v| !v.expose().is_empty());
-            FieldView {
-                key,
-                secret,
-                empty: value.is_none(),
-                value: if secret {
-                    None
-                } else {
-                    value.map(|v| v.expose().to_string())
-                },
-            }
+    // The view is built under the vault locks: the record (masked values
+    // included) is dropped, and zeroized, before a lock can finish.
+    with_record(&vaults, vault, id, &revision, |record, unlock| {
+        let fields = fields_of(&record.kind)
+            .iter()
+            .map(|&(key, secret)| {
+                let value = record.fields.get(key).filter(|v| !v.expose().is_empty());
+                FieldView {
+                    key,
+                    secret,
+                    empty: value.is_none(),
+                    value: if secret {
+                        None
+                    } else {
+                        value.map(|v| v.expose().to_string())
+                    },
+                }
+            })
+            .collect();
+        Ok(EntryView {
+            id,
+            tier: Tier::Soft,
+            kind: record.kind.clone(),
+            name: record.name.expose().to_string(),
+            revision: revision.clone(),
+            unlock: Some(unlock),
+            fields,
         })
-        .collect();
-    Ok(EntryView {
-        id,
-        tier: Tier::Soft,
-        kind: record.kind.clone(),
-        name: record.name.expose().to_string(),
-        revision,
-        unlock: Some(unlock),
-        fields,
     })
 }
 
@@ -236,11 +239,14 @@ pub struct Copied {
 ///    can hold). A copy that can't happen leaves the clipboard alone.
 /// 2. With no lock held, the clipboard is taken. That may wait for the
 ///    previous owner (`WM_DESTROYCLIPBOARD` on Windows) and for a clear in
-///    progress.
+///    progress. Right before it is emptied, `unlock` must still be the
+///    resident one: a copy superseded during the wait leaves the clipboard
+///    as it was.
 /// 3. Under the locks again, the row is read fresh and must still be under
-///    `unlock`: a lock (and any re-unlock) during the wait ends the copy. The value is written, published and recorded, tied to that
-///    unlock, so a lock of it either comes first (nothing published) or
-///    finds the record and clears the write (`clipboard::clear_from`).
+///    `unlock`: a lock (and any re-unlock) during the wait ends the copy.
+///    The value is written, published and recorded, tied to that unlock,
+///    so a lock of it either comes first (nothing published) or finds the
+///    record and clears the write (`clipboard::clear_from`).
 ///
 /// A copy that stops after step 2 empties what it took once the locks are
 /// released.
@@ -267,7 +273,14 @@ pub fn vault_entry_copy<R: Runtime>(
         }
         Ok(())
     })?;
-    let mut copy = crate::clipboard::stage(window.as_ref()).map_err(|_| error("E_CLIPBOARD"))?;
+    let mut copy =
+        crate::clipboard::stage(window.as_ref(), || vaults.keyring.unlocked_at(vault, unlock)).map_err(|e| {
+            if e == crate::clipboard::E_SUPERSEDED {
+                CommandError::from(UnlockError::Superseded)
+            } else {
+                error("E_CLIPBOARD")
+            }
+        })?;
     let published = with_record(&vaults, vault, id, &revision, |record, now| {
         if now != unlock {
             // Locked (and maybe unlocked again) while the clipboard was taken.

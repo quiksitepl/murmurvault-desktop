@@ -136,6 +136,9 @@ struct Resident {
     /// (macOS's monotonic clock stops then).
     last_mono: Instant,
     last_wall: SystemTime,
+    /// Which unlock this key came from: unique per adopt, so it changes
+    /// only when this vault's key does (never when another vault locks).
+    unlock: u64,
 }
 
 impl Resident {
@@ -152,6 +155,8 @@ struct Inner {
     epochs: HashMap<VaultRef, u64>,
     /// Bumped by `lock_all`: a ticket from before it is stale for every vault.
     era: u64,
+    /// Last id given to a resident unlock ([`Resident::unlock`]).
+    unlocks: u64,
 }
 
 impl Inner {
@@ -369,6 +374,8 @@ impl Keyring {
             if !allowed() {
                 return Err(UnlockError::SessionClosed);
             }
+            inner.unlocks += 1;
+            let unlock = inner.unlocks;
             inner.vaults.insert(
                 r,
                 Resident {
@@ -379,6 +386,7 @@ impl Keyring {
                     idle: idle_for(state.auto_lock_minutes),
                     last_mono: Instant::now(),
                     last_wall: SystemTime::now(),
+                    unlock,
                 },
             );
             Ok(())
@@ -573,10 +581,10 @@ impl Keyring {
         f: impl FnOnce(murmurvault_core::record::SoftRecord, u64) -> T,
     ) -> Option<Result<T, CryptoError>> {
         self.live(|inner| {
-            let unlock = inner.epoch(r);
-            let key = inner.vaults.get(&r)?.key.key();
+            let res = inner.vaults.get(&r)?;
+            let unlock = res.unlock;
             Some(
-                Opener::new(key, r, state)
+                Opener::new(res.key.key(), r, state)
                     .and_then(|o| o.open_soft(row))
                     .map(|rec| f(rec, unlock)),
             )
@@ -585,10 +593,10 @@ impl Keyring {
 
     /// Whether the unlock `unlock` (as handed to [`Self::open_soft_with`])
     /// is still the one resident: false once the vault locked, even if it
-    /// was unlocked again since.
+    /// was unlocked again since. Locks of other vaults (a kind-wide denial,
+    /// which also supersedes every unlock in flight) leave it true.
     pub fn unlocked_at(&self, r: VaultRef, unlock: u64) -> bool {
-        let inner = self.lock_inner();
-        inner.vaults.contains_key(&r) && inner.epoch(r) == unlock
+        self.lock_inner().vaults.get(&r).is_some_and(|res| res.unlock == unlock)
     }
 
     /// Activity in this vault (selection, copy, auto-type) restarts its
@@ -1172,6 +1180,15 @@ pub(crate) mod tests {
             .open_soft_with(r, &state, &rows[0], |_, unlock| unlock)
             .unwrap()
             .unwrap();
+        assert!(k.unlocked_at(r, again));
+        // A denial of another kind supersedes unlocks in flight everywhere
+        // but leaves this vault's resident unlock (and its copies) alone.
+        let other = if r.kind == VaultKind::Team {
+            VaultKind::Private
+        } else {
+            VaultKind::Team
+        };
+        k.supersede_kind_quiet(other, LockReason::Removed);
         assert!(k.unlocked_at(r, again));
     }
 }
