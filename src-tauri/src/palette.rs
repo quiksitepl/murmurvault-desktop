@@ -9,27 +9,38 @@
 //! where they were. Losing focus (a click elsewhere) closes it without
 //! moving focus again.
 //!
+//! Auto-type (`crate::auto_type`) uses it too: as a picker when a window
+//! title matches several logins (only those are offered, and Enter types
+//! the chosen one into the captured field), with the title as its query
+//! when nothing matches, and to say why a run could not go on (a notice).
+//! Enter on a plain search types the entry into the app the palette was
+//! opened over.
+//!
 //! The palette's webview gets what the main list shows (entry name, type,
 //! tier, vault name), never field values, and forgets it when it closes
 //! (`palette-closed`).
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use murmurvault_client::types::VaultRef;
 use murmurvault_core::record::SoftRecord;
 use murmurvault_input::focus::{self, Frontmost};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Runtime, State};
+use zeroize::Zeroizing;
 
 use crate::account::CommandError;
+use crate::auto_type::{self, Candidate, ChordOver, Notice, PaletteRun, Picker};
 use crate::entries::{self, Copied};
 use crate::unlock::{decrypted_read, ItemView};
 use crate::vaults::Vaults;
 
 /// The palette window's label (`tauri.conf.json`, `capabilities/palette.json`).
 pub const LABEL: &str = "palette";
-/// Sent to the palette when it opens: [`View`] (the opening's generation and
-/// a query to start with, e.g. a window title from auto-type).
+/// Sent to the palette when it opens: [`View`] (the opening's generation; a
+/// query to start with, e.g. a window title from auto-type; whether it is a
+/// picker; a notice).
 pub const OPENED_EVENT: &str = "palette-opened";
 /// Sent to the palette when it closes, `{ generation }`: it drops its query
 /// and results.
@@ -51,12 +62,17 @@ struct Inner {
     generation: u64,
     /// The app in front before the palette opened (not ours).
     previous: Option<Frontmost>,
-    /// The query it opened with, for a webview that missed `palette-opened`.
-    query: Option<String>,
+    /// The query it opened with, for a webview that missed `palette-opened`
+    /// (auto-type's window title: wiped when replaced).
+    query: Option<Zeroizing<String>>,
     /// The palette window has focus, as its `Focused` events say. Kept here
     /// rather than asked of the window: on Windows the focus sits in the
     /// WebView2 child, and the top-level window reports itself unfocused.
     focused: bool,
+    /// Why auto-type stopped, shown instead of results.
+    notice: Option<Notice>,
+    /// Auto-type's capture and matches while it offers several entries.
+    picker: Option<Picker>,
 }
 
 /// How a close ended: where focus may go back to, and whether the palette
@@ -74,7 +90,7 @@ impl Inner {
         self.open = true;
         self.generation += 1;
         self.previous = previous;
-        self.query = query;
+        self.query = query.map(Zeroizing::new);
         self.generation
     }
 
@@ -86,6 +102,9 @@ impl Inner {
         self.open = false;
         self.generation += 1;
         self.query = None;
+        self.notice = None;
+        // The capture goes, and with it auto-type's single-flight slot.
+        self.picker = None;
         // A hidden window is not in front, even if its blur event never comes.
         let in_front = std::mem::take(&mut self.focused);
         Some(Closed {
@@ -98,7 +117,9 @@ impl Inner {
     fn view(&self) -> View {
         View {
             generation: self.generation,
-            query: self.query.clone(),
+            query: self.query.as_deref().cloned(),
+            picker: self.picker.is_some(),
+            notice: self.notice.clone(),
         }
     }
 
@@ -147,12 +168,42 @@ pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
         (inner.open, inner.focused)
     };
     if !open {
-        open_with(app, None);
+        show(app, None, None, None);
     } else if focused {
         close(app, true);
     } else {
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+/// The auto-type chord was pressed (see `auto_type::on_hotkey`): the picker
+/// comes to the front; a search or notice closes, handing focus back.
+pub fn chord_pressed<R: Runtime>(app: &AppHandle<R>) -> ChordOver {
+    let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
+        return ChordOver::Nothing;
+    };
+    let (open, focused, picking, previous) = {
+        let inner = state.slot();
+        (inner.open, inner.focused, inner.picker.is_some(), inner.previous)
+    };
+    if !open {
+        ChordOver::Nothing
+    } else if picking {
+        let _ = window.show();
+        let _ = window.set_focus();
+        ChordOver::Picker
+    } else if !focused {
+        // Left open without focus (no blur came to close it): the chord was
+        // pressed in another app, which is captured right away as usual.
+        close(app, false);
+        ChordOver::Nothing
+    } else if previous.is_none() {
+        // Opened over MurmurVault itself: nothing to type into; it stays.
+        ChordOver::Palette(None)
+    } else {
+        close(app, true);
+        ChordOver::Palette(previous)
     }
 }
 
@@ -163,24 +214,108 @@ pub struct View {
     /// what it has already seen.
     pub generation: u64,
     pub query: Option<String>,
+    /// Auto-type offers only its matches; Enter types into its capture.
+    pub picker: bool,
+    pub notice: Option<Notice>,
 }
 
-/// Open the palette with `query` (or empty). The app in front is read
-/// first, before the palette takes focus.
+/// Open the palette with `query` (or empty).
 pub fn open_with<R: Runtime>(app: &AppHandle<R>, query: Option<String>) {
+    show(app, query, None, None);
+}
+
+/// Open the palette to say why auto-type could not go on.
+pub fn open_notice<R: Runtime>(app: &AppHandle<R>, notice: Notice) {
+    show(app, None, Some(notice), None);
+}
+
+/// Open the palette with `query` and a notice above the results (auto-type
+/// found no match: the window title as the query).
+pub fn open_search<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice: Notice) {
+    show(app, query, Some(notice), None);
+}
+
+/// Open the palette as auto-type's picker, near the cursor.
+pub fn open_picker<R: Runtime>(app: &AppHandle<R>, picker: Picker) {
+    show(app, None, None, Some(picker));
+}
+
+/// Show the palette. The app in front is read first, before the palette
+/// takes focus; when the palette is already open (a notice over a search)
+/// the app it was opened over stays the one focus goes back to.
+fn show<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice: Option<Notice>, picker: Option<Picker>) {
     let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return;
     };
-    let previous = focus::frontmost().filter(|f| !f.is_own());
-    let view = {
+    let frontmost = focus::frontmost().filter(|f| !f.is_own());
+    let picking = picker.is_some();
+    let (view, generation, _replaced) = {
         let mut inner = state.slot();
-        inner.opened(previous, query);
-        inner.view()
+        let was_open = inner.open;
+        let previous = if was_open { inner.previous } else { frontmost };
+        let generation = inner.opened(previous, query);
+        inner.notice = notice;
+        // An open picker stays through a notice (a palette run that found
+        // the slot busy): only closing the palette drops it.
+        let replaced = if picker.is_some() || !was_open {
+            std::mem::replace(&mut inner.picker, picker)
+        } else {
+            None
+        };
+        (inner.view(), generation, replaced)
     };
-    place_under_cursor(app, &window);
+    if picking {
+        place_at_cursor(app, &window);
+    } else {
+        place_under_cursor(app, &window);
+    }
     let _ = window.show();
     let _ = window.set_focus();
     let _ = app.emit_to(LABEL, OPENED_EVENT, view);
+    if picking {
+        close_unless_focused(app, generation);
+    }
+}
+
+/// How long a picker may wait for focus. One that never gets it (the OS
+/// refused `set_focus`) would never see a blur, and would hold auto-type's
+/// capture and slot until clicked: it closes instead.
+const PICKER_FOCUS: Duration = Duration::from_millis(1500);
+
+fn close_unless_focused<R: Runtime>(app: &AppHandle<R>, generation: u64) {
+    let handle = app.clone();
+    let _ = std::thread::Builder::new().name("palette-focus".into()).spawn(move || {
+        std::thread::sleep(PICKER_FOCUS);
+        let Some(state) = handle.try_state::<Palette>() else {
+            return;
+        };
+        let unfocused = {
+            let inner = state.slot();
+            inner.is_open_as(generation) && !inner.focused
+        };
+        if unfocused {
+            close(&handle, false);
+        }
+    });
+}
+
+/// Just below and right of the cursor (auto-type's picker), kept on the
+/// cursor's monitor.
+fn place_at_cursor<R: Runtime>(app: &AppHandle<R>, window: &tauri::WebviewWindow<R>) {
+    let Ok(cursor) = app.cursor_position() else {
+        return;
+    };
+    let Ok(Some(monitor)) = app.monitor_from_point(cursor.x, cursor.y) else {
+        return;
+    };
+    let size = LogicalSize::new(SIZE.0, SIZE.1).to_physical::<f64>(monitor.scale_factor());
+    let (origin, area) = (monitor.position(), monitor.size());
+    let (left, top) = (f64::from(origin.x), f64::from(origin.y));
+    let right = left + (f64::from(area.width) - size.width).max(0.0);
+    let bottom = top + (f64::from(area.height) - size.height).max(0.0);
+    let x = (cursor.x + 8.0).clamp(left, right);
+    let y = (cursor.y + 16.0).clamp(top, bottom);
+    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
 }
 
 /// Centre the window horizontally on the monitor under the cursor, a
@@ -294,14 +429,18 @@ pub struct PaletteResults {
 /// lists everything, up to the limit). Locked vaults are skipped and never
 /// unlocked by a hit.
 #[tauri::command]
-pub fn palette_search(vaults: State<'_, Vaults>, query: String) -> PaletteResults {
+pub fn palette_search(vaults: State<'_, Vaults>, palette: State<'_, Palette>, query: String) -> PaletteResults {
     let query = clip(&query);
+    // The picker offers only auto-type's matches (all of them).
+    let offered: Option<Vec<(VaultRef, u64)>> = palette.slot().picker.as_ref().map(Picker::offered);
+    let limit = if offered.is_some() { usize::MAX } else { LIMIT };
     let found = decrypted_read(&vaults, |keyring| {
         let unlocked = keyring.unlocked();
         let any = !unlocked.is_empty();
         let hits: Vec<_> = keyring
-            .search(&query, LIMIT)
+            .search(&query, limit)
             .into_iter()
+            .filter(|(r, item)| offered.as_ref().is_none_or(|o| o.contains(&(*r, item.id))))
             .filter_map(|(r, item)| Some((r, keyring.unlock_of(r)?, item)))
             .collect();
         (any, hits)
@@ -411,6 +550,53 @@ pub fn palette_copy<R: Runtime>(
     Ok(copied)
 }
 
+/// Enter: type the hit's `{USERNAME}{TAB}{PASSWORD}{ENTER}` (plan Q12).
+/// The palette closes and hands focus back first; a worker then types into
+/// the picker's capture, or captures the field focus came back to in the
+/// app the palette was opened over. `E_NO_TARGET` (palette stays open)
+/// when it was opened over this app. Failures after the palette closed
+/// reopen it with a notice.
+#[tauri::command]
+pub fn palette_autotype<R: Runtime>(
+    app: AppHandle<R>,
+    palette: State<'_, Palette>,
+    vault: VaultRef,
+    id: u64,
+    revision: String,
+    unlock: u64,
+) -> Result<(), CommandError> {
+    let error = |code| CommandError {
+        code,
+        status: 0,
+        message: None,
+    };
+    let run = {
+        let mut inner = palette.slot();
+        if !inner.open {
+            return Err(error(crate::clipboard::E_SUPERSEDED));
+        }
+        match inner.picker.take() {
+            Some(picker) if picker.offers(vault, id) => PaletteRun::Picked(picker),
+            Some(picker) => {
+                inner.picker = Some(picker);
+                return Err(error("E_VALIDATION"));
+            }
+            None => PaletteRun::Over(inner.previous.ok_or(error("E_NO_TARGET"))?),
+        }
+    };
+    close(&app, true);
+    let c = Candidate {
+        vault,
+        unlock,
+        id,
+        revision,
+        // A top row is refused when read (`E_TOP_SECRET`), whatever this says.
+        tier: murmurvault_vault::index::Tier::Soft,
+    };
+    auto_type::from_palette(&app, run, c);
+    Ok(())
+}
+
 /// Escape: close and hand focus back.
 #[tauri::command]
 pub fn palette_hide<R: Runtime>(app: AppHandle<R>) {
@@ -470,7 +656,7 @@ mod tests {
         assert!(!inner.focused, "a closed palette is not in front, blur event or not");
         assert!(closed.generation > first, "the close is newer than the opening");
         assert!(!inner.is_open_as(first), "work of a closed opening stops");
-        assert_eq!(inner.query, None);
+        assert!(inner.query.is_none());
         // Blur after Escape: the second close finds nothing to hand back.
         assert_eq!(inner.closed(), None);
         let second = inner.opened(None, None);

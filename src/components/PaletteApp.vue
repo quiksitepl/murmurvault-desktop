@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { needsPermission, noticeMessage } from "../lib/autotype";
 import { errorMessage } from "../lib/errors";
 import { pickLocale, setLocale, t } from "../lib/i18n";
 import {
   type CopyWhat,
   isMac,
+  type Notice,
   onPaletteClosed,
   onPaletteOpened,
   type PaletteHit,
+  paletteAutotype,
   paletteCopy,
   paletteHide,
   paletteOpenMain,
@@ -15,6 +18,7 @@ import {
   paletteState,
   type PaletteView,
   type Standing,
+  requestAccessibility,
 } from "../lib/palette";
 import { typeOf } from "../lib/secretTypes";
 import { isCommandError, onSessionChanged, sessionStatus } from "../lib/session";
@@ -24,8 +28,13 @@ import Icon from "../ui/Icon.vue";
 
 /**
  * The palette window (plan Q17): search every unlocked vault, copy from a
- * hit. It shows what the main list shows (name, type, vault) and nothing
- * more; values never come here. Everything is dropped when it closes.
+ * hit, Enter to auto-type a login. It shows what the main list shows (name,
+ * type, vault) and nothing more; values never come here. Everything is
+ * dropped when it closes.
+ *
+ * Auto-type opens it too: as a picker of the logins matching a window (only
+ * those are listed), with the window title as the query when none matches,
+ * and with a notice when a run could not go on.
  */
 
 const query = ref("");
@@ -36,6 +45,9 @@ const error = ref<string | null>(null);
 /** Shown (between `palette-opened` and `palette-closed`): only then does it search. */
 const open = ref(false);
 const copying = ref(false);
+/** Auto-type's picker: only the matching logins are listed; Enter types into the captured field. */
+const picker = ref(false);
+const notice = ref<Notice | null>(null);
 const input = ref<HTMLInputElement | null>(null);
 const list = ref<HTMLElement | null>(null);
 const mod = isMac() ? "⌘" : "Ctrl+";
@@ -87,6 +99,8 @@ const reset = () => {
   active.value = 0;
   error.value = null;
   copying.value = false;
+  picker.value = false;
+  notice.value = null;
 };
 
 const opened = (view: PaletteView) => {
@@ -95,6 +109,8 @@ const opened = (view: PaletteView) => {
   seen = view.generation;
   const q = view.query;
   open.value = true;
+  picker.value = view.picker;
+  notice.value = view.notice;
   void useAccountLanguage();
   setQuery(q ?? "");
   void nextTick(() => {
@@ -141,11 +157,50 @@ const copy = async (what: CopyWhat) => {
   }
 };
 
+const canType = (hit: PaletteHit | null) => hit !== null && hit.item.type === "login";
+
+const type = async () => {
+  const hit = selected.value;
+  if (copying.value || !canType(hit) || !hit) return;
+  if (hit.item.tier === "top") {
+    error.value = t("Top secrets are revealed on the web for now.");
+    return;
+  }
+  const mine = copies;
+  copying.value = true;
+  error.value = null;
+  try {
+    // Rust closes the palette and types; a failure opens it again with a notice.
+    await paletteAutotype(hit.vault, hit.item.id, hit.item.revision, hit.unlock);
+  } catch (e) {
+    if (!alive || mine !== copies || (isCommandError(e) && e.code === "E_SUPERSEDED")) return;
+    error.value = errorMessage(e);
+  } finally {
+    if (alive && mine === copies) copying.value = false;
+  }
+};
+
+const allowAccessibility = async () => {
+  // macOS shows its own prompt, which leads to System Settings.
+  await requestAccessibility().catch(() => false);
+};
+
 const onKeydown = (e: KeyboardEvent) => {
   const withMod = isMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   if (e.key === "Escape") {
     e.preventDefault();
     void paletteHide();
+  } else if (
+    e.key === "Enter" &&
+    !e.isComposing &&
+    !withMod &&
+    !e.altKey &&
+    !e.shiftKey &&
+    !(e.target instanceof HTMLButtonElement)
+  ) {
+    // Enter on a focused button (Open System Settings) presses that button.
+    e.preventDefault();
+    void type();
   } else if (e.key === "ArrowDown") {
     e.preventDefault();
     move(1);
@@ -214,6 +269,27 @@ onBeforeUnmount(() => {
       />
     </div>
 
+    <div
+      v-if="notice"
+      class="space-y-2 border-b border-border bg-muted px-4 py-3"
+      role="alert"
+      data-test="palette-notice"
+    >
+      <p>{{ noticeMessage(notice) }}</p>
+      <button
+        v-if="needsPermission(notice)"
+        type="button"
+        class="rounded-md border border-border px-3 py-1.5 hover:bg-accent"
+        data-test="palette-allow-accessibility"
+        @click="allowAccessibility"
+      >
+        {{ t("Open System Settings") }}
+      </button>
+    </div>
+    <p v-else-if="picker" class="border-b border-border px-4 py-2 text-muted-foreground" data-test="palette-picker">
+      {{ t("Several logins match this window. Choose one to type.") }}
+    </p>
+
     <div v-if="standing === 'signedOut' || standing === 'locked'" class="m-auto max-w-80 space-y-3 p-6 text-center">
       <p class="text-muted-foreground" data-test="palette-standing">
         {{
@@ -273,6 +349,9 @@ onBeforeUnmount(() => {
     <p v-if="error" class="px-4 pb-2 text-destructive" role="alert" data-test="palette-error">{{ error }}</p>
 
     <footer class="flex gap-4 border-t border-border px-4 py-2 text-xs text-muted-foreground">
+      <span v-if="canType(selected) && selected?.item.tier === 'soft'" data-test="hint-type">
+        <kbd class="font-mono">↵</kbd> {{ t("Auto-type") }}
+      </span>
       <span v-if="canCopy(selected, 'secret')" data-test="hint-copy">
         <kbd class="font-mono">{{ mod }}C</kbd>
         {{ selected?.item.type === "login" ? t("Copy password") : t("Copy") }}

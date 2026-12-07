@@ -60,8 +60,10 @@ unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
-/// Owned CF object (Create/Copy rule), released on drop. Equality is
-/// `CFEqual`, which for AXUIElements compares the remote element identity.
+/// Owned CF object (Create/Copy rule), released on drop; a clone retains
+/// it. Equality is `CFEqual`, which for AXUIElements compares the remote
+/// element identity.
+#[derive(Clone)]
 pub struct AxRef(CFType);
 
 impl AxRef {
@@ -242,6 +244,11 @@ pub fn request_permission() -> bool {
 /// Electron report as focused before their accessibility tree is built.
 const PLACEHOLDER_ROLES: [&str; 3] = ["AXWindow", "AXWebArea", "AXApplication"];
 
+/// Roles that take typed text: where a Tab may move the rest of the
+/// sequence (password and search fields are `AXTextField`s with the
+/// `AXSecureTextField` / `AXSearchField` subroles).
+const TEXT_ROLES: [&str; 3] = ["AXTextField", "AXTextArea", "AXComboBox"];
+
 /// True when the focused element is the window itself or a placeholder role,
 /// so it cannot identify the field the hotkey was pressed in. An unreadable
 /// role also counts: capture must not guess.
@@ -329,6 +336,13 @@ pub struct Captured {
     pub focus: Focus<AxRef, AxRef>,
 }
 
+/// The window's `AXTitle`, if it has a readable one.
+pub fn window_title(window: &AxRef) -> Option<String> {
+    copy_attribute(window.as_ptr(), "AXTitle")
+        .and_then(|t| t.0.downcast::<CFString>())
+        .map(|t| t.to_string())
+}
+
 pub fn capture() -> Result<Captured, AutoTypeError> {
     if !trusted() {
         return Err(AutoTypeError::NotPermitted);
@@ -380,6 +394,21 @@ impl Platform for Os {
         } else {
             None
         }
+    }
+
+    fn secure_input_holder(&self) -> Option<i32> {
+        secure_input_pid()
+    }
+
+    fn fields_are_elements(&self) -> bool {
+        true
+    }
+
+    fn takes_text(&self, element: &AxRef) -> bool {
+        let role = copy_attribute(element.as_ptr(), "AXRole")
+            .and_then(|r| r.0.downcast::<CFString>())
+            .map(|r| r.to_string());
+        role.is_some_and(|r| TEXT_ROLES.contains(&r.as_str()))
     }
 
     fn prepare(&self, event: Event) -> Result<KeyPair, ()> {

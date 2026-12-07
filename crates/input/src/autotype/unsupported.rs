@@ -18,6 +18,10 @@ pub struct Captured {
     pub focus: Focus<(), ()>,
 }
 
+pub fn window_title(_: &()) -> Option<String> {
+    None
+}
+
 pub fn capture() -> Result<Captured, AutoTypeError> {
     Err(AutoTypeError::Unsupported)
 }
@@ -36,6 +40,20 @@ impl Platform for Os {
     }
     fn hazard(&self) -> Option<AbortReason> {
         None
+    }
+
+    fn secure_input_holder(&self) -> Option<i32> {
+        None
+    }
+
+    fn fields_are_elements(&self) -> bool {
+        false
+    }
+
+    fn takes_text(&self, _: &Self::Element) -> bool {
+        // Fields drawn inside one window (Chromium, XAML) have no handle of
+        // their own to ask; the focus checks still apply.
+        true
     }
     fn prepare(&self, _: Event) -> Result<(), ()> {
         Err(())

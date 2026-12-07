@@ -1,0 +1,475 @@
+//! The auto-type engine (plan Q12): the global chord types a matching
+//! login's `{USERNAME}{TAB}{PASSWORD}{ENTER}` into the field it was pressed
+//! in, and Enter in the palette types the chosen entry into the app the
+//! palette was opened over.
+//!
+//! The chord:
+//! 1. takes the single-flight slot (`BUSY` otherwise) and captures the
+//!    focused app, window, field and window title on the hotkey thread,
+//!    before anything else (logging, the palette) can move focus;
+//! 2. on a worker, matches the title against every unlocked vault's index
+//!    (a login's name or its URL's registrable domain; locked vaults are
+//!    skipped, never unlocked);
+//! 3. one match: types it. Two or more: the palette opens as a picker of
+//!    those entries near the cursor, holding the capture and the slot until
+//!    it closes. None: the palette opens with the title as its query.
+//!    Nothing unlocked or signed out: the palette says so.
+//!
+//! Values are read under the locks for the unlock the entry was matched
+//! under (`entries::login_credentials`), typed with the M0 safety model
+//! (`murmurvault_input::autotype`: focus checked before every key, Secure
+//! Input, UIPI, modifiers released, a Tab may move focus once) and wiped
+//! when the run ends. A lock of that vault (idle, screen lock, sign-out)
+//! stops the run before its next key. Every failure is shown in the
+//! palette, with how many keys had already been sent: never a silent
+//! partial type. The values never reach a webview (plan Q10).
+
+use std::time::Duration;
+
+use murmurvault_client::types::VaultRef;
+use murmurvault_input::autotype::{self, AutoTypeError, FlightGuard, Options, SingleFlight, Step, Target};
+use murmurvault_input::focus::Frontmost;
+use murmurvault_vault::index::{self, Tier};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, Runtime};
+
+use crate::account::CommandError;
+use crate::vaults::Vaults;
+use crate::AppState;
+
+/// How long a run started from the palette waits for the app it hands
+/// focus back to.
+const FOCUS_BACK: Duration = Duration::from_millis(1500);
+/// A palette run whose capture just built the app's accessibility tree
+/// (macOS, Chromium/Electron) captures once more after this.
+const TREE_RETRY: Duration = Duration::from_millis(400);
+
+/// One entry auto-type may type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub vault: VaultRef,
+    /// The unlock it was matched under: typed only under that unlock.
+    pub unlock: u64,
+    pub id: u64,
+    pub revision: String,
+    pub tier: Tier,
+}
+
+/// What the palette shows when auto-type can't go on: an error code
+/// (`AutoTypeError`'s, or a command's), the abort reason and how many keys
+/// had already been sent. Never the Secure Input pid: it names the wrong
+/// app at times (docs/m0-report.md), so the UI never names one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notice {
+    pub code: String,
+    pub reason: Option<String>,
+    pub events_posted: Option<u64>,
+}
+
+impl Notice {
+    pub fn code(code: &str) -> Self {
+        Self {
+            code: code.into(),
+            reason: None,
+            events_posted: None,
+        }
+    }
+}
+
+impl From<&AutoTypeError> for Notice {
+    fn from(e: &AutoTypeError) -> Self {
+        let v = serde_json::to_value(e).unwrap_or_default();
+        Self {
+            code: v["code"].as_str().unwrap_or("UNKNOWN").into(),
+            reason: v.get("reason").and_then(|r| r.as_str()).map(Into::into),
+            events_posted: v.get("events_posted").and_then(serde_json::Value::as_u64),
+        }
+    }
+}
+
+impl From<CommandError> for Notice {
+    fn from(e: CommandError) -> Self {
+        Self::code(e.code)
+    }
+}
+
+/// What the chord does once the title is matched.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Signed out or nothing unlocked: the palette says so.
+    Palette,
+    /// No match: the palette, the title as its query.
+    Search,
+    Type(Candidate),
+    Pick(Vec<Candidate>),
+}
+
+pub fn decide(any_unlocked: bool, mut candidates: Vec<Candidate>) -> Decision {
+    match candidates.len() {
+        _ if !any_unlocked => Decision::Palette,
+        0 => Decision::Search,
+        1 => Decision::Type(candidates.remove(0)),
+        _ => Decision::Pick(candidates),
+    }
+}
+
+/// Logins of every unlocked vault matching `title`, with whether anything
+/// is unlocked. `None` when signed out.
+fn candidates(vaults: &Vaults, title: Option<&str>) -> Option<(bool, Vec<Candidate>)> {
+    let folded = murmurvault_core::record::SecretString::new(index::fold(title.unwrap_or_default()));
+    crate::unlock::decrypted_read(vaults, |keyring| {
+        let refs = keyring.unlocked();
+        let mut found = Vec::new();
+        for r in &refs {
+            let Some(unlock) = keyring.unlock_of(*r) else {
+                continue;
+            };
+            keyring.with_index(*r, |idx| {
+                found.extend(
+                    idx.items
+                        .iter()
+                        .filter(|i| i.matches_title(folded.expose()))
+                        .map(|i| Candidate {
+                            vault: *r,
+                            unlock,
+                            id: i.id,
+                            revision: i.revision.clone(),
+                            tier: i.tier,
+                        }),
+                );
+            });
+        }
+        (!refs.is_empty(), found)
+    })
+}
+
+/// The chord fired. Runs on the hotkey (main) thread: the slot and the
+/// capture come first, `announce` (log, event) after.
+///
+/// Over the palette the chord would capture the palette itself, so instead:
+/// over the picker it brings the picker to the front; over a search or a
+/// notice ("press the shortcut again") it closes the palette, waits for
+/// focus to be back in the app it was opened over and captures there.
+/// While a run is typing a second press does nothing: opening the palette
+/// would take focus and stop the run halfway.
+pub fn on_hotkey<R: Runtime>(app: &AppHandle<R>, announce: impl FnOnce()) {
+    let flight = app.state::<AppState>().autotype_flight.clone();
+    let worker = match crate::palette::chord_pressed(app) {
+        ChordOver::Picker => return announce(),
+        ChordOver::Palette(None) => {
+            announce();
+            return crate::palette::open_notice(app, Notice::code("OWN_WINDOW"));
+        }
+        ChordOver::Palette(Some(previous)) => {
+            let Some(slot) = flight.try_begin() else {
+                return announce();
+            };
+            announce();
+            let handle = app.clone();
+            std::thread::Builder::new()
+                .name("autotype".into())
+                .spawn(move || chord(&handle, slot, capture_back(previous)))
+        }
+        ChordOver::Nothing => {
+            let Some((slot, captured)) = begin(&flight, autotype::capture_target, announce) else {
+                return;
+            };
+            let handle = app.clone();
+            std::thread::Builder::new()
+                .name("autotype".into())
+                .spawn(move || chord(&handle, slot, captured))
+        }
+    };
+    if worker.is_err() {
+        crate::palette::open_notice(app, Notice::code("SPAWN_FAILED"));
+    }
+}
+
+/// What the chord found the palette doing.
+pub enum ChordOver {
+    /// Closed: capture the focused field as usual.
+    Nothing,
+    /// Auto-type's picker: brought to the front, nothing else.
+    Picker,
+    /// A search or a notice, now closed: the app it was opened over (none:
+    /// opened over MurmurVault itself, nothing to capture).
+    Palette(Option<Frontmost>),
+}
+
+/// The chord's order, kept free of Tauri and OS calls for tests: the slot,
+/// then the capture, and only then `announce` (the log write and the event
+/// can block long enough for the person to switch windows). Busy: nothing
+/// is captured.
+fn begin<T>(flight: &SingleFlight, capture: impl FnOnce() -> T, announce: impl FnOnce()) -> Option<(FlightGuard, T)> {
+    let Some(slot) = flight.try_begin() else {
+        announce();
+        return None;
+    };
+    let captured = capture();
+    announce();
+    Some((slot, captured))
+}
+
+fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Target, AutoTypeError>) {
+    let target = match captured {
+        Ok(t) => t,
+        Err(e) => return crate::palette::open_notice(app, Notice::from(&e)),
+    };
+    if is_own(target.info.pid) {
+        return crate::palette::open_notice(app, Notice::code("OWN_WINDOW"));
+    }
+    let Some(vaults) = app.try_state::<Vaults>() else {
+        return crate::palette::open_notice(app, Notice::code("E_LOCKED"));
+    };
+    let found = candidates(&vaults, target.title());
+    let (any, found) = found.unwrap_or((false, Vec::new()));
+    match decide(any, found) {
+        Decision::Palette => crate::palette::open_with(app, None),
+        // The title stays in Rust and the palette's own webview.
+        Decision::Search => {
+            crate::palette::open_search(app, target.title().map(str::to_string), Notice::code("NO_MATCH"))
+        }
+        Decision::Type(c) => {
+            if let Err(n) = type_candidate(&vaults, &target, &c, Options::default()) {
+                crate::palette::open_notice(app, n);
+            }
+        }
+        Decision::Pick(cs) => crate::palette::open_picker(app, Picker::new(target, slot, cs)),
+    }
+}
+
+fn is_own(pid: i32) -> bool {
+    i64::from(pid) == i64::from(std::process::id())
+}
+
+/// The capture and the single-flight slot, held while the palette offers
+/// several matches; dropped (slot freed) when it closes.
+pub struct Picker {
+    target: Target,
+    _slot: FlightGuard,
+    candidates: Vec<Candidate>,
+}
+
+impl Picker {
+    pub fn new(target: Target, slot: FlightGuard, candidates: Vec<Candidate>) -> Self {
+        Self {
+            target,
+            _slot: slot,
+            candidates,
+        }
+    }
+
+    /// The entries offered, as (vault, id).
+    pub fn offered(&self) -> Vec<(VaultRef, u64)> {
+        self.candidates.iter().map(|c| (c.vault, c.id)).collect()
+    }
+
+    pub fn offers(&self, vault: VaultRef, id: u64) -> bool {
+        self.candidates.iter().any(|c| c.vault == vault && c.id == id)
+    }
+
+    fn candidate(&self, vault: VaultRef, id: u64) -> Option<&Candidate> {
+        self.candidates.iter().find(|c| c.vault == vault && c.id == id)
+    }
+}
+
+/// Type `{USERNAME}{TAB}{PASSWORD}{ENTER}` of `c` into `target`. Top logins
+/// need a full reveal first (M3): refused here.
+fn type_candidate(
+    vaults: &Vaults,
+    target: &Target,
+    c: &Candidate,
+    options: Options,
+) -> Result<autotype::Report, Notice> {
+    if c.tier == Tier::Top {
+        return Err(Notice::code("E_TOP_SECRET"));
+    }
+    let (username, password) = crate::entries::login_credentials(vaults, c.vault, c.id, &c.revision, c.unlock)?;
+    let steps = sequence(username.expose(), password.expose())?;
+    let still_unlocked = || vaults.keyring.unlocked_at(c.vault, c.unlock);
+    let report = autotype::type_sequence(target, &steps, options, &still_unlocked).map_err(|e| Notice::from(&e))?;
+    vaults.keyring.touch(c.vault);
+    Ok(report)
+}
+
+/// `{USERNAME}{TAB}{PASSWORD}{ENTER}`. No password: nothing is typed (Enter
+/// would submit the form without one). No username: the password goes into
+/// the field the chord was pressed in (a password-only step of a sign-in;
+/// in a browser's own password field Secure Input is already on, so the run
+/// stops before the first key and copy is the way there).
+fn sequence<'a>(username: &'a str, password: &'a str) -> Result<Vec<Step<'a>>, Notice> {
+    if password.is_empty() {
+        return Err(Notice::code("E_NOTHING_TO_TYPE"));
+    }
+    let mut steps = Vec::with_capacity(4);
+    if !username.is_empty() {
+        steps.extend([Step::Text(username), Step::Tab]);
+    }
+    steps.extend([Step::Text(password), Step::Enter]);
+    Ok(steps)
+}
+
+/// What Enter in the palette types into.
+pub enum PaletteRun {
+    /// The picker: the chord's capture.
+    Picked(Picker),
+    /// A plain search: the app the palette was opened over, captured once
+    /// focus is back there.
+    Over(Frontmost),
+}
+
+/// Enter in the palette, after it closed and handed focus back: type entry
+/// `c` on a worker.
+pub fn from_palette<R: Runtime>(app: &AppHandle<R>, run: PaletteRun, c: Candidate) {
+    let flight = app.state::<AppState>().autotype_flight.clone();
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new().name("autotype".into()).spawn(move || {
+        let result = match run {
+            PaletteRun::Picked(picker) => match picker.candidate(c.vault, c.id) {
+                // Typed as matched, under the unlock it was matched under.
+                Some(matched) => type_picked(&handle, &picker.target, matched),
+                None => Err(Notice::code("E_VALIDATION")),
+            },
+            PaletteRun::Over(previous) => match flight.try_begin() {
+                None => Err(Notice::from(&AutoTypeError::Busy)),
+                Some(_slot) => type_over(&handle, previous, &c),
+            },
+        };
+        if let Err(n) = result {
+            crate::palette::open_notice(&handle, n);
+        }
+    });
+    if spawned.is_err() {
+        crate::palette::open_notice(app, Notice::code("SPAWN_FAILED"));
+    }
+}
+
+fn type_picked<R: Runtime>(app: &AppHandle<R>, target: &Target, c: &Candidate) -> Result<(), Notice> {
+    let vaults = app.try_state::<Vaults>().ok_or_else(|| Notice::code("E_LOCKED"))?;
+    let options = Options {
+        focus_wait: FOCUS_BACK,
+        ..Options::default()
+    };
+    type_candidate(&vaults, target, c, options).map(|_| ())
+}
+
+/// Wait for `previous` to be in front again, capture its focused field and
+/// type there. A capture that just built the app's accessibility tree is
+/// taken once more after a short wait: unlike the chord, there is no
+/// "field the hotkey was pressed in" to lose, only the field focus came
+/// back to, and the second capture must still be stable on its own.
+fn type_over<R: Runtime>(app: &AppHandle<R>, previous: Frontmost, c: &Candidate) -> Result<(), Notice> {
+    let vaults = app.try_state::<Vaults>().ok_or_else(|| Notice::code("E_LOCKED"))?;
+    let target = capture_back(previous).map_err(|e| Notice::from(&e))?;
+    type_candidate(&vaults, &target, c, Options::default()).map(|_| ())
+}
+
+/// Wait (up to [`FOCUS_BACK`]) for `previous` to be in front again after
+/// the palette closed, then capture its focused field there.
+fn capture_back(previous: Frontmost) -> Result<Target, AutoTypeError> {
+    let moved = || AutoTypeError::Aborted {
+        reason: autotype::AbortReason::ForegroundChanged,
+        events_posted: 0,
+    };
+    let start = std::time::Instant::now();
+    while murmurvault_input::focus::frontmost().map(|f| f.pid) != Some(previous.pid) {
+        if start.elapsed() >= FOCUS_BACK {
+            return Err(moved());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let target = match autotype::capture_target() {
+        Err(AutoTypeError::AccessibilityNotReady) => {
+            std::thread::sleep(TREE_RETRY);
+            autotype::capture_target()
+        }
+        other => other,
+    }?;
+    if target.info.pid != previous.pid {
+        return Err(moved());
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(id: u64) -> Candidate {
+        Candidate {
+            vault: VaultRef::private(1),
+            unlock: 1,
+            id,
+            revision: "r".into(),
+            tier: Tier::Soft,
+        }
+    }
+
+    #[test]
+    fn one_match_types_several_pick_none_searches() {
+        assert_eq!(decide(false, vec![c(1)]), Decision::Palette, "nothing unlocked");
+        assert_eq!(decide(true, vec![]), Decision::Search);
+        assert_eq!(decide(true, vec![c(1)]), Decision::Type(c(1)));
+        assert_eq!(decide(true, vec![c(1), c(2)]), Decision::Pick(vec![c(1), c(2)]));
+    }
+
+    #[test]
+    fn the_chord_captures_before_announcing_and_not_when_busy() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let flight = SingleFlight::default();
+        let (slot, captured) = begin(
+            &flight,
+            || {
+                log.borrow_mut().push("capture");
+                7
+            },
+            || log.borrow_mut().push("announce"),
+        )
+        .unwrap();
+        assert_eq!(captured, 7);
+        assert_eq!(*log.borrow(), ["capture", "announce"]);
+        // A second press while the first run holds the slot.
+        log.borrow_mut().clear();
+        let busy = begin(
+            &flight,
+            || log.borrow_mut().push("capture"),
+            || log.borrow_mut().push("announce"),
+        );
+        assert!(busy.is_none());
+        assert_eq!(*log.borrow(), ["announce"]);
+        drop(slot);
+        assert!(flight.try_begin().is_some(), "the slot is freed with the run");
+    }
+
+    #[test]
+    fn empty_fields_are_never_typed_blindly() {
+        assert_eq!(
+            sequence("me", "pw").unwrap(),
+            [Step::Text("me"), Step::Tab, Step::Text("pw"), Step::Enter]
+        );
+        assert_eq!(sequence("", "pw").unwrap(), [Step::Text("pw"), Step::Enter]);
+        assert_eq!(sequence("me", ""), Err(Notice::code("E_NOTHING_TO_TYPE")));
+    }
+
+    #[test]
+    fn notices_carry_codes_and_counts_never_the_secure_input_pid() {
+        let n = Notice::from(&AutoTypeError::Aborted {
+            reason: autotype::AbortReason::FocusChanged,
+            events_posted: 7,
+        });
+        assert_eq!(
+            n,
+            Notice {
+                code: "ABORTED".into(),
+                reason: Some("FOCUS_CHANGED".into()),
+                events_posted: Some(7),
+            }
+        );
+        let n = Notice::from(&AutoTypeError::SecureInput { pid: Some(123) });
+        assert_eq!(n, Notice::code("SECURE_INPUT"));
+        let json = serde_json::to_string(&n).unwrap();
+        assert!(!json.contains("123"));
+        assert_eq!(Notice::from(&AutoTypeError::Busy), Notice::code("BUSY"));
+    }
+}

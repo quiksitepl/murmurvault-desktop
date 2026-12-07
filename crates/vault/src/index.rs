@@ -304,7 +304,92 @@ fn fold_char(c: char) -> Option<&'static str> {
     })
 }
 
+/// Shortest entry name that auto-type matches against a window title: a
+/// one- or two-letter name would match nearly every window.
+pub const MIN_TITLE_MATCH_CHARS: usize = 3;
+
+/// The registrable domain (eTLD+1) of a host: `accounts.google.com` →
+/// `google.com`, `www.bbc.co.uk` → `bbc.co.uk`. Hosts the public suffix
+/// list has no domain for (`localhost`, an IP address) stand for
+/// themselves.
+pub fn registrable_domain(host: &str) -> Option<SecretString> {
+    let host = host.trim().trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    // An address has no registrable part ("1.10" is not a domain).
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Some(SecretString::new(host.to_string()));
+    }
+    let domain = psl::domain_str(host).unwrap_or(host);
+    Some(SecretString::new(domain.to_string()))
+}
+
+/// How a match may touch the text around it.
+#[derive(Clone, Copy)]
+enum Whole {
+    /// A word: no letter or digit next to it, nor a dot or hyphen that
+    /// joins it to one (`github.com`, `my-github`); a sentence's full stop
+    /// is fine (`… to GitHub.`).
+    Word,
+    /// A domain: nothing joined after it (`github.com.evil.example`,
+    /// `github.com-x`), no letter, digit or hyphen before it
+    /// (`notgithub.com`, `my-github.com`), but a subdomain is fine
+    /// (`login.github.com`: same registrable domain).
+    Domain,
+}
+
+/// Whether `needle` occurs whole in `hay` (see [`Whole`]).
+fn contains_whole(hay: &str, needle: &str, whole: Whole) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    hay.match_indices(needle).any(|(at, _)| {
+        let mut before = hay[..at].chars().rev();
+        let mut after = hay[at + needle.len()..].chars();
+        let (b1, b2) = (before.next(), before.next());
+        let (a1, a2) = (after.next(), after.next());
+        let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        // Dots (the ideographic ones too: IDNA reads them as dots), hyphens
+        // and underscores join labels.
+        let joiner = |c: Option<char>| matches!(c, Some('.' | '-' | '_' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}'));
+        let hyphen = |c: Option<char>| matches!(c, Some('-' | '_'));
+        match whole {
+            Whole::Word => !alnum(b1) && !alnum(a1) && !(joiner(b1) && alnum(b2)) && !(joiner(a1) && alnum(a2)),
+            Whole::Domain => !alnum(b1) && !hyphen(b1) && !alnum(a1) && !(joiner(a1) && alnum(a2)),
+        }
+    })
+}
+
 impl Item {
+    /// Auto-type matching (plan Q12): a login whose name, or whose URL's
+    /// registrable domain, appears in the window title. Case- and
+    /// diacritic-insensitive; `folded_title` is [`fold`]ed. Other types
+    /// never match: the global sequence types a username and a password.
+    pub fn matches_title(&self, folded_title: &str) -> bool {
+        if self.kind != "login" || folded_title.trim().is_empty() {
+            return false;
+        }
+        let name = self.folded.expose().trim();
+        // Whole words and whole domains: no letter, digit, dot or hyphen
+        // may touch them, so `notgithub.com` and `github.com.evil.example`
+        // name neither `GitHub` nor `github.com`. A bare host (`nas`) needs
+        // the minimum length too.
+        if name.chars().count() >= MIN_TITLE_MATCH_CHARS && contains_whole(folded_title, name, Whole::Word) {
+            return true;
+        }
+        self.url_host
+            .as_ref()
+            .and_then(|h| registrable_domain(h.expose()))
+            .is_some_and(|d| {
+                let domain = zeroize::Zeroizing::new(fold(d.expose()));
+                // An address or a bare host has no subdomains: whole word.
+                let named = domain.contains('.') && domain.parse::<std::net::IpAddr>().is_err();
+                let whole = if named { Whole::Domain } else { Whole::Word };
+                domain.chars().count() >= MIN_TITLE_MATCH_CHARS && contains_whole(folded_title, &domain, whole)
+            })
+    }
+
     /// Search over the name, the username and the URL host.
     pub fn matches(&self, folded_query: &str) -> bool {
         if folded_query.is_empty() {
@@ -332,6 +417,78 @@ mod tests {
         assert_eq!(fold("Straße"), "strasse");
         assert_eq!(fold("CAFE\u{0301}"), "cafe");
         assert_eq!(fold("Ærø"), "aero");
+    }
+
+    fn login(name: &str, url_host: Option<&str>, kind: &str) -> Item {
+        Item {
+            id: 1,
+            uid: "u".into(),
+            tier: Tier::Soft,
+            kind: kind.into(),
+            folded: SecretString::new(fold(name)),
+            folded_username: None,
+            name: SecretString::new(name.into()),
+            username: None,
+            url_host: url_host.map(|h| SecretString::new(h.into())),
+            created_at: None,
+            updated_at: None,
+            revision: "r".into(),
+        }
+    }
+
+    #[test]
+    fn registrable_domains() {
+        let d = |h: &str| registrable_domain(h).map(|s| s.expose().to_string());
+        assert_eq!(d("accounts.google.com").as_deref(), Some("google.com"));
+        assert_eq!(d("www.bbc.co.uk").as_deref(), Some("bbc.co.uk"));
+        assert_eq!(d("github.com").as_deref(), Some("github.com"));
+        assert_eq!(d("localhost").as_deref(), Some("localhost"));
+        assert_eq!(d("192.168.1.10").as_deref(), Some("192.168.1.10"));
+        assert_eq!(d("::1").as_deref(), Some("::1"));
+        assert_eq!(d(" ").as_deref(), None);
+    }
+
+    #[test]
+    fn titles_match_by_name_or_registrable_domain() {
+        let title = |t: &str| fold(t);
+        let gh = login("GitHub", Some("github.com"), "login");
+        assert!(gh.matches_title(&title("Sign in to GitHub · GitHub - Google Chrome")));
+        let google = login("Work mail", Some("accounts.google.com"), "login");
+        assert!(google.matches_title(&title("Sign in – Google Accounts — google.com")));
+        assert!(!google.matches_title(&title("Inbox — Fastmail")));
+        // Case and diacritics don't matter.
+        let bank = login("Bank Śląski", None, "login");
+        assert!(bank.matches_title(&title("BANK SLASKI – logowanie")));
+        // Too short to match on its name alone.
+        assert!(!login("Me", None, "login").matches_title(&title("Messages")));
+        // Only logins: the sequence types a username and a password.
+        assert!(!login("GitHub", None, "api_key").matches_title(&title("GitHub")));
+        // An empty title matches nothing.
+        assert!(!gh.matches_title(""));
+        // Whole words and whole domains only.
+        assert!(!gh.matches_title(&title("notgithub.com - Sign in")));
+        assert!(!gh.matches_title(&title("github.com.evil.example - Sign in")));
+        assert!(!gh.matches_title(&title("my-github.com")));
+        assert!(gh.matches_title(&title("https://github.com/login")));
+        // A subdomain names the same site; a sentence may end after a name.
+        assert!(gh.matches_title(&title("login.github.com - Sign in")));
+        assert!(login("Work", Some("mail.google.com"), "login").matches_title(&title("mail.google.com - Inbox")));
+        assert!(login("GitHub", None, "login").matches_title(&title("Sign in to GitHub.")));
+        assert!(!login("GitHub", None, "login").matches_title(&title("github.company.example")));
+        assert!(!gh.matches_title(&title("github.com_login.evil.example")));
+        assert!(!gh.matches_title(&title("github.com\u{3002}evil.example")));
+        assert!(!login("Box", Some("10.0.0.1"), "login").matches_title(&title("1.10.0.0.1")));
+        assert!(!login("Box", Some("10.0.0.1"), "login").matches_title(&title("v2.10.0.0.1")));
+        assert!(!login("Git", None, "login").matches_title(&title("Digital Ocean")));
+        assert!(!login("Mail", None, "login").matches_title(&title("Gmail")));
+        assert!(login("Mail", None, "login").matches_title(&title("Mail — Inbox")));
+        let mail = login("Work", Some("mail.google.com"), "login");
+        assert!(mail.matches_title(&title("Inbox - me@google.com - Gmail")));
+        // Short bare hosts and longer addresses don't match.
+        assert!(!login("Router", Some("pi"), "login").matches_title(&title("pi - Raspberry")));
+        assert!(login("Storage", Some("nas"), "login").matches_title(&title("NAS - Synology")));
+        assert!(!login("Box", Some("10.0.0.1"), "login").matches_title(&title("10.0.0.11 admin")));
+        assert!(login("Box", Some("10.0.0.1"), "login").matches_title(&title("10.0.0.1 admin")));
     }
 
     #[test]

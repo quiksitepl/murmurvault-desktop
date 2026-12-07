@@ -8,7 +8,7 @@
 
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY,
@@ -21,8 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    GUITHREADINFO,
 };
+use zeroize::Zeroizing;
 
 use super::{AbortReason, AutoTypeError, Event, Focus, Platform, Status};
 
@@ -136,6 +138,19 @@ pub struct Captured {
     pub focus: Focus<isize, isize>,
 }
 
+/// The top-level window's title (`GetWindowTextW`), if it has one.
+pub fn window_title(window: &isize) -> Option<String> {
+    let hwnd = HWND(*window as *mut core::ffi::c_void);
+    // SAFETY: plain query; a stale handle yields 0.
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    let len = usize::try_from(len).ok().filter(|n| *n > 0)?;
+    let mut buf = Zeroizing::new(vec![0u16; len + 1]);
+    // SAFETY: the buffer holds len + 1 units, as the call is told.
+    let got = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    let got = usize::try_from(got).ok().filter(|n| *n > 0)?;
+    String::from_utf16(&buf[..got.min(len)]).ok()
+}
+
 pub fn capture() -> Result<Captured, AutoTypeError> {
     // SAFETY: plain query.
     if unsafe { GetForegroundWindow() }.is_invalid() {
@@ -172,6 +187,20 @@ impl Platform for Os {
 
     fn hazard(&self) -> Option<AbortReason> {
         None
+    }
+
+    fn secure_input_holder(&self) -> Option<i32> {
+        None
+    }
+
+    fn fields_are_elements(&self) -> bool {
+        false
+    }
+
+    fn takes_text(&self, _: &Self::Element) -> bool {
+        // Fields drawn inside one window (Chromium, XAML) have no handle of
+        // their own to ask; the focus checks still apply.
+        true
     }
 
     fn prepare(&self, event: Event) -> Result<Vec<INPUT>, ()> {

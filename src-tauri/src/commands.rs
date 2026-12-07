@@ -268,6 +268,8 @@ mod tests {
                 "allow-session-status",
                 "allow-palette-state",
                 "allow-palette-search",
+                "allow-palette-autotype",
+                "allow-request-accessibility",
                 "allow-palette-copy",
                 "allow-palette-hide",
                 "allow-palette-open-main",

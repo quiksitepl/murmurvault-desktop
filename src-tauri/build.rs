@@ -57,6 +57,7 @@ fn main() {
         "vault_entry_copy",
         "palette_state",
         "palette_search",
+        "palette_autotype",
         "palette_copy",
         "palette_hide",
         "palette_open_main",
