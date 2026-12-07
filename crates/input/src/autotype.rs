@@ -152,6 +152,9 @@ pub enum AbortReason {
     /// A Tab moved focus to something that does not take text (a link, a
     /// button): the rest of the sequence would land there.
     NotTextField,
+    /// A Tab did not move focus (macOS, where every field is its own
+    /// element): the password would go into the same field as the username.
+    TabIgnored,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -242,6 +245,10 @@ pub(crate) trait Platform {
     /// Whether `element` takes typed text (macOS: its accessibility role).
     /// `true` where the platform cannot tell.
     fn takes_text(&self, element: &Self::Element) -> bool;
+    /// Whether every field is its own element, so a Tab that leaves the
+    /// element unchanged did not move (macOS). `false` where apps draw all
+    /// their fields in one window handle (Windows).
+    fn fields_are_elements(&self) -> bool;
     /// Builds the key-down/key-up pair for `event`. Runs before the guard so
     /// the guard can be followed by the post with nothing in between.
     fn prepare(&self, event: Event) -> Result<Self::Keys, ()>;
@@ -257,19 +264,20 @@ pub(crate) trait Platform {
 /// reads, so they run last and Secure Input, a lock or a modifier that
 /// changed during the focus query is still caught right before the post.
 ///
-/// `secure_ok`: Secure Input is tolerated while the target app itself holds
-/// it (see [`run`]).
+/// `tabbed`: our own Tab has moved focus; from then on Secure Input is
+/// tolerated while the session names the target app itself as its holder
+/// (see [`run`]).
 fn guard<P: Platform>(
     p: &P,
     target: &Focus<P::Window, P::Element>,
     check_modifiers: bool,
-    secure_ok: bool,
+    tabbed: bool,
     still_wanted: &dyn Fn() -> bool,
 ) -> Result<(), AbortReason> {
     compare(target, p.focus().as_ref())?;
     match p.hazard() {
         None => {}
-        Some(AbortReason::SecureInput) if secure_ok && p.secure_input_holder() == Some(target.pid) => {}
+        Some(AbortReason::SecureInput) if tabbed && p.secure_input_holder() == Some(target.pid) => {}
         Some(h) => return Err(h),
     }
     if !still_wanted() {
@@ -321,14 +329,25 @@ fn settle_after_tab<P: Platform>(
         }
         let stable = last.as_ref() == Some(&now);
         let moved = now.element != before.element;
-        if stable && (moved || start.elapsed() >= options.tab_settle) {
-            if moved && !p.takes_text(&now.element) {
-                return Err(AbortReason::NotTextField);
-            }
+        // Moved onto something that takes no text: maybe a step on the way
+        // (a browser passing through its page), so keep reading.
+        let landed = moved && p.takes_text(&now.element);
+        let unmoved_ok = !moved && !p.fields_are_elements() && start.elapsed() >= options.tab_settle;
+        if stable && (landed || unmoved_ok) {
             return Ok(now);
         }
         if start.elapsed() >= options.tab_timeout {
-            return Err(AbortReason::FocusChanged);
+            return Err(if !moved {
+                if p.fields_are_elements() {
+                    AbortReason::TabIgnored
+                } else {
+                    AbortReason::FocusChanged
+                }
+            } else if stable {
+                AbortReason::NotTextField
+            } else {
+                AbortReason::FocusChanged
+            });
         }
         last = Some(now);
     }
@@ -401,12 +420,14 @@ pub(crate) fn run<P: Platform>(
     }
     // Secure Input that the target app turns on for the field our own Tab
     // moved into (a password field, Chrome and Safari): it was off before
-    // the Tab (every guard so far passed), the app and window are the same,
-    // and the session names the target as the holder. Keys go to the
-    // target's pid only (`CGEventPostToPid`), so they are typed there;
-    // Secure Input held by any other process, or on before the run, still
-    // stops it.
-    let mut secure_ok = false;
+    // the Tab (every guard so far passed with `tabbed` false), the app and
+    // window are the same, and the session names the target as the holder,
+    // checked again before every key. Keys go to the target's pid only
+    // (`CGEventPostToPid`), so they are typed there; Secure Input held by
+    // any other process, or on before the Tab, still stops the run. A run
+    // without a Tab (a password-only step) never gets this: pressed in a
+    // browser's password field it stops before the first key.
+    let mut tabbed = false;
     let start = Instant::now();
     loop {
         guard(p, &target, false, false, still_wanted).map_err(|r| aborted(r, 0))?;
@@ -423,7 +444,7 @@ pub(crate) fn run<P: Platform>(
         let keys = p
             .prepare(event)
             .map_err(|()| AutoTypeError::Injection { events_posted: posted })?;
-        guard(p, &target, true, secure_ok, still_wanted).map_err(|r| aborted(r, posted))?;
+        guard(p, &target, true, tabbed, still_wanted).map_err(|r| aborted(r, posted))?;
         p.post(&target, keys)
             .map_err(|()| AutoTypeError::Injection { events_posted: posted })?;
         posted += 1;
@@ -432,8 +453,7 @@ pub(crate) fn run<P: Platform>(
         }
         if event == Event::Tab {
             target = settle_after_tab(p, &target, options).map_err(|r| aborted(r, posted))?;
-            secure_ok = secure_ok
-                || (p.hazard() == Some(AbortReason::SecureInput) && p.secure_input_holder() == Some(target.pid));
+            tabbed = true;
         }
     }
     Ok(posted)
@@ -592,6 +612,7 @@ mod tests {
         calls: RefCell<Vec<&'static str>>,
         holder: Cell<Option<i32>>,
         not_text: RefCell<Vec<u32>>,
+        fields_are_elements: Cell<bool>,
     }
 
     fn next<T: Clone>(v: &RefCell<Vec<T>>) -> T {
@@ -615,6 +636,7 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 holder: Cell::new(None),
                 not_text: RefCell::new(Vec::new()),
+                fields_are_elements: Cell::new(false),
             }
         }
     }
@@ -641,6 +663,9 @@ mod tests {
         }
         fn takes_text(&self, element: &u32) -> bool {
             !self.not_text.borrow().contains(element)
+        }
+        fn fields_are_elements(&self) -> bool {
+            self.fields_are_elements.get()
         }
         fn prepare(&self, e: Event) -> Result<Event, ()> {
             self.calls.borrow_mut().push("prepare");
@@ -762,6 +787,44 @@ mod tests {
                 events_posted: 0
             })
         );
+    }
+
+    #[test]
+    fn secure_input_turning_on_late_after_our_tab_is_still_typed_through() {
+        let p = Fake::new();
+        *p.focus.borrow_mut() = target_then(4, Some(f(10, 1, 200)));
+        // Off through the Tab, still off for the first key after it, then on.
+        *p.hazard.borrow_mut() = vec![None, None, None, None, None, Some(AbortReason::SecureInput)];
+        p.holder.set(Some(10));
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("cd"), Step::Enter];
+        assert_eq!(run(&p, &TARGET, events(&steps), fast(), &|| true), Ok(6));
+    }
+
+    #[test]
+    fn a_tab_passing_through_a_non_text_element_waits_for_the_field() {
+        let p = Fake::new();
+        // Stable on a non-text element (the page) for a few reads, then the field.
+        let mut reads = target_then(4, Some(f(10, 1, 150)));
+        reads.extend([Some(f(10, 1, 150)), Some(f(10, 1, 150)), Some(f(10, 1, 200))]);
+        *p.focus.borrow_mut() = reads;
+        p.not_text.borrow_mut().push(150);
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("cd")];
+        assert_eq!(run(&p, &TARGET, events(&steps), fast(), &|| true), Ok(5));
+    }
+
+    #[test]
+    fn a_tab_that_does_not_move_stops_the_run_where_fields_are_elements() {
+        let p = Fake::new();
+        p.fields_are_elements.set(true);
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("secret")];
+        assert_eq!(
+            run(&p, &TARGET, events(&steps), fast(), &|| true),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::TabIgnored,
+                events_posted: 3
+            })
+        );
+        assert!(!p.posted.borrow().contains(&Event::Char('s')));
     }
 
     #[test]

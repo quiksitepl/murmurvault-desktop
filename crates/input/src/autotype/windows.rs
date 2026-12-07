@@ -193,6 +193,10 @@ impl Platform for Os {
         None
     }
 
+    fn fields_are_elements(&self) -> bool {
+        false
+    }
+
     fn takes_text(&self, _: &Self::Element) -> bool {
         // Fields drawn inside one window (Chromium, XAML) have no handle of
         // their own to ask; the focus checks still apply.

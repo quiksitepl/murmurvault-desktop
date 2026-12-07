@@ -245,9 +245,9 @@ pub fn request_permission() -> bool {
 const PLACEHOLDER_ROLES: [&str; 3] = ["AXWindow", "AXWebArea", "AXApplication"];
 
 /// Roles that take typed text: where a Tab may move the rest of the
-/// sequence (a password field is an `AXTextField` with the
-/// `AXSecureTextField` subrole).
-const TEXT_ROLES: [&str; 4] = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"];
+/// sequence (password and search fields are `AXTextField`s with the
+/// `AXSecureTextField` / `AXSearchField` subroles).
+const TEXT_ROLES: [&str; 3] = ["AXTextField", "AXTextArea", "AXComboBox"];
 
 /// True when the focused element is the window itself or a placeholder role,
 /// so it cannot identify the field the hotkey was pressed in. An unreadable
@@ -398,6 +398,10 @@ impl Platform for Os {
 
     fn secure_input_holder(&self) -> Option<i32> {
         secure_input_pid()
+    }
+
+    fn fields_are_elements(&self) -> bool {
+        true
     }
 
     fn takes_text(&self, element: &AxRef) -> bool {

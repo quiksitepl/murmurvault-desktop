@@ -295,7 +295,9 @@ fn type_candidate(
 
 /// `{USERNAME}{TAB}{PASSWORD}{ENTER}`. No password: nothing is typed (Enter
 /// would submit the form without one). No username: the password goes into
-/// the field the chord was pressed in (a password-only step of a sign-in).
+/// the field the chord was pressed in (a password-only step of a sign-in;
+/// in a browser's own password field Secure Input is already on, so the run
+/// stops before the first key and copy is the way there).
 fn sequence<'a>(username: &'a str, password: &'a str) -> Result<Vec<Step<'a>>, Notice> {
     if password.is_empty() {
         return Err(Notice::code("E_NOTHING_TO_TYPE"));

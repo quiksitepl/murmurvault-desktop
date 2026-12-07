@@ -325,17 +325,36 @@ pub fn registrable_domain(host: &str) -> Option<SecretString> {
     Some(SecretString::new(domain.to_string()))
 }
 
-/// Whether `needle` occurs in `hay` with no letter or digit (nor any of
-/// `joiners`) right before or after it.
-fn contains_whole(hay: &str, needle: &str, joiners: &[char]) -> bool {
+/// How a match may touch the text around it.
+#[derive(Clone, Copy)]
+enum Whole {
+    /// A word: no letter or digit next to it, nor a dot or hyphen that
+    /// joins it to one (`github.com`, `my-github`); a sentence's full stop
+    /// is fine (`… to GitHub.`).
+    Word,
+    /// A domain: nothing joined after it (`github.com.evil.example`,
+    /// `github.com-x`), no letter, digit or hyphen before it
+    /// (`notgithub.com`, `my-github.com`), but a subdomain is fine
+    /// (`login.github.com`: same registrable domain).
+    Domain,
+}
+
+/// Whether `needle` occurs whole in `hay` (see [`Whole`]).
+fn contains_whole(hay: &str, needle: &str, whole: Whole) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || joiners.contains(&c));
     hay.match_indices(needle).any(|(at, _)| {
-        let before = hay[..at].chars().next_back();
-        let after = hay[at + needle.len()..].chars().next();
-        !joins(before) && !joins(after)
+        let mut before = hay[..at].chars().rev();
+        let mut after = hay[at + needle.len()..].chars();
+        let (b1, b2) = (before.next(), before.next());
+        let (a1, a2) = (after.next(), after.next());
+        let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let joiner = |c: Option<char>| matches!(c, Some('.' | '-'));
+        match whole {
+            Whole::Word => !alnum(b1) && !alnum(a1) && !(joiner(b1) && alnum(b2)) && !(joiner(a1) && alnum(a2)),
+            Whole::Domain => !alnum(b1) && b1 != Some('-') && !alnum(a1) && !(joiner(a1) && alnum(a2)),
+        }
     })
 }
 
@@ -353,7 +372,7 @@ impl Item {
         // may touch them, so `notgithub.com` and `github.com.evil.example`
         // name neither `GitHub` nor `github.com`. A bare host (`nas`) needs
         // the minimum length too.
-        if name.chars().count() >= MIN_TITLE_MATCH_CHARS && contains_whole(folded_title, name, &['.', '-']) {
+        if name.chars().count() >= MIN_TITLE_MATCH_CHARS && contains_whole(folded_title, name, Whole::Word) {
             return true;
         }
         self.url_host
@@ -361,7 +380,7 @@ impl Item {
             .and_then(|h| registrable_domain(h.expose()))
             .is_some_and(|d| {
                 let domain = zeroize::Zeroizing::new(fold(d.expose()));
-                domain.chars().count() >= MIN_TITLE_MATCH_CHARS && contains_whole(folded_title, &domain, &['.', '-'])
+                domain.chars().count() >= MIN_TITLE_MATCH_CHARS && contains_whole(folded_title, &domain, Whole::Domain)
             })
     }
 
@@ -445,6 +464,11 @@ mod tests {
         assert!(!gh.matches_title(&title("github.com.evil.example - Sign in")));
         assert!(!gh.matches_title(&title("my-github.com")));
         assert!(gh.matches_title(&title("https://github.com/login")));
+        // A subdomain names the same site; a sentence may end after a name.
+        assert!(gh.matches_title(&title("login.github.com - Sign in")));
+        assert!(login("Work", Some("mail.google.com"), "login").matches_title(&title("mail.google.com - Inbox")));
+        assert!(login("GitHub", None, "login").matches_title(&title("Sign in to GitHub.")));
+        assert!(!login("GitHub", None, "login").matches_title(&title("github.company.example")));
         assert!(!login("Git", None, "login").matches_title(&title("Digital Ocean")));
         assert!(!login("Mail", None, "login").matches_title(&title("Gmail")));
         assert!(login("Mail", None, "login").matches_title(&title("Mail — Inbox")));

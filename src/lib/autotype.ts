@@ -36,6 +36,7 @@ const REASONS: Record<string, () => string> = {
   PERMISSION_LOST: () => t("Auto-type stopped: the Accessibility permission was removed."),
   CANCELLED: () => t("Auto-type stopped: the vault locked."),
   NOT_TEXT_FIELD: () => t("Auto-type stopped: Tab moved to something that is not a text field."),
+  TAB_IGNORED: () => t("Auto-type stopped: Tab did not move to the next field."),
 };
 
 export const noticeMessage = (notice: Notice): string => {

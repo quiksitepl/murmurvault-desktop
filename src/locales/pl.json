@@ -10,6 +10,7 @@
   "Auto-type stopped: a modifier key was pressed.": "Autowpisywanie zatrzymane: naciśnięto klawisz modyfikujący.",
   "Auto-type stopped: another window came to the front.": "Autowpisywanie zatrzymane: na pierwszy plan wysunęło się inne okno.",
   "Auto-type stopped: secure keyboard entry turned on.": "Autowpisywanie zatrzymane: włączyło się bezpieczne wprowadzanie z klawiatury.",
+  "Auto-type stopped: Tab did not move to the next field.": "Autowpisywanie zatrzymane: Tab nie przeniósł fokusu do następnego pola.",
   "Auto-type stopped: Tab moved to something that is not a text field.": "Autowpisywanie zatrzymane: Tab przeniósł fokus na coś, co nie jest polem tekstowym.",
   "Auto-type stopped: the Accessibility permission was removed.": "Autowpisywanie zatrzymane: odebrano uprawnienie Dostępność.",
   "Auto-type stopped: the focus moved to another field.": "Autowpisywanie zatrzymane: fokus przeszedł do innego pola.",

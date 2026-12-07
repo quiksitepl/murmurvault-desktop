@@ -251,12 +251,13 @@ fn show<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice: Option<No
     let picking = picker.is_some();
     let (view, generation, _replaced) = {
         let mut inner = state.slot();
-        let previous = if inner.open { inner.previous } else { frontmost };
+        let was_open = inner.open;
+        let previous = if was_open { inner.previous } else { frontmost };
         let generation = inner.opened(previous, query);
         inner.notice = notice;
         // An open picker stays through a notice (a palette run that found
         // the slot busy): only closing the palette drops it.
-        let replaced = if picker.is_some() || !inner.open {
+        let replaced = if picker.is_some() || !was_open {
             std::mem::replace(&mut inner.picker, picker)
         } else {
             None
