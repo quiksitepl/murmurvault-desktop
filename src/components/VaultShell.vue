@@ -242,7 +242,7 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
     <section class="min-w-0 overflow-y-auto p-6" data-test="detail">
       <EntryDetail
         v-if="shownItem"
-        :key="`${shownItem.vault.kind}:${shownItem.vault.id}:${shownItem.item.id}:${shownItem.item.revision}`"
+        :key="`${shownItem.vault.kind}:${shownItem.vault.id}:${shownItem.item.id}:${shownItem.item.revision}:${shell.unlockCount(shownItem.vault)}`"
         :vault="shownItem.vault"
         :item="shownItem.item"
         :vault-name="shell.vaultName(shownItem.vault)"

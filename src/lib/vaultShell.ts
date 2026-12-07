@@ -44,6 +44,13 @@ export function useVaultShell() {
   /** Vaults with a sync out, one entry each: selecting another vault never skips its own sync. */
   const syncingVaults = ref<VaultRef[]>([]);
   const error = ref<string | null>(null);
+  /**
+   * Unlocks seen per vault (`kind:id`). A second unlock can replace the
+   * first without a lock in between: views read under the old one (the
+   * open entry, its revealed values) are keyed by this and go with it.
+   */
+  const unlocks = ref<Record<string, number>>({});
+  const unlockCount = (r: VaultRef) => unlocks.value[`${r.kind}:${r.id}`] ?? 0;
   let alive = true;
   const unlisteners: Array<() => void> = [];
   const nextLists = sequencer();
@@ -242,6 +249,10 @@ export function useVaultShell() {
     await listen(
       onKeyringChanged((change) => {
         if (change.what === "locked") forget(change.vault);
+        else {
+          const k = `${change.vault.kind}:${change.vault.id}`;
+          unlocks.value = { ...unlocks.value, [k]: (unlocks.value[k] ?? 0) + 1 };
+        }
         void reload();
       }),
     );
@@ -287,6 +298,7 @@ export function useVaultShell() {
     syncing,
     error,
     isUnlocked,
+    unlockCount,
     vaultName,
     select,
     unlock,
