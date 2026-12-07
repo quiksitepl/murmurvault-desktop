@@ -8,8 +8,10 @@
 //!   keys);
 //! - when the OS key is gone (new fingerprints enrolled, Hello PIN reset):
 //!   `E_QUICK_INVALIDATED`;
-//! - when its wrap or the key it gives no longer opens the vault (passphrase
-//!   changed or vault re-created on the web): `E_QUICK_STALE`;
+//! - when its wrap or the key it gives no longer opens the vault (the vault
+//!   re-keyed or re-created on the web): `E_QUICK_STALE`. A passphrase change
+//!   alone rewraps the same key, so quick unlock keeps working, as a
+//!   passkey does;
 //! - when the vault is no longer listed (deleted, access removed);
 //! - when the person turns it off.
 
@@ -47,8 +49,9 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     let wipe = store.clone();
     let handle = app.clone();
     account.session.add_wiper("quick-unlock", move || {
-        let gone = wipe.wipe().map_err(|_| ())?;
-        // The OS keys after the file: without it they open nothing. Off this
+        let (gone, removed) = wipe.wipe();
+        // The OS keys after the file, and even when the file couldn't go
+        // (the wiper is retried; the keys it named would be lost). Off this
         // thread (the wiper holds the session lock; Hello waits on WinRT),
         // best effort.
         let names: Vec<String> = gone.into_iter().map(|e| e.key_name).collect();
@@ -56,7 +59,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         let _ = std::thread::Builder::new()
             .name("quick-unlock-wipe".into())
             .spawn(move || native_auth::quick_delete(&app, &names, true));
-        Ok(())
+        removed.map_err(|_| ())
     });
     app.manage(QuickUnlock { store });
     Ok(())
@@ -195,24 +198,28 @@ pub async fn vault_quick_unlock_enable<R: Runtime>(
         .map_err(quick_error)?;
     // Wrapped and stored under the session it began in, with the key of
     // the same unlock: a sign-out's wipe can't interleave.
-    let stored = vaults
-        .session
-        .with_access(generation, || -> Result<Vec<Enrolment>, CommandError> {
-            let wrapped = vaults
-                .keyring
-                .with_key_at(vault, unlock, |key| {
-                    quick::wrap(&enrolled.secret, source, &owner, vault, key)
-                })
-                .ok_or_else(locked)??;
-            let enrolment = Enrolment {
-                vault,
-                source: source.label().into(),
-                key_name: name.clone(),
-                material: to_b64(&enrolled.material),
-                wrapped,
-            };
-            quick.store.put(&owner, enrolment).map_err(|_| code("E_QUICK_FAILED"))
-        });
+    // Keyring events (an idle lock found by `with_key_at`) go out after the
+    // session lock.
+    let stored = murmurvault_vault::keyring::deferring(|| {
+        vaults
+            .session
+            .with_access(generation, || -> Result<Vec<Enrolment>, CommandError> {
+                let wrapped = vaults
+                    .keyring
+                    .with_key_at(vault, unlock, |key| {
+                        quick::wrap(&enrolled.secret, source, &owner, vault, key)
+                    })
+                    .ok_or_else(locked)??;
+                let enrolment = Enrolment {
+                    vault,
+                    source: source.label().into(),
+                    key_name: name.clone(),
+                    material: to_b64(&enrolled.material),
+                    wrapped,
+                };
+                quick.store.put(&owner, enrolment).map_err(|_| code("E_QUICK_FAILED"))
+            })
+    });
     drop(enrolled);
     match stored.unwrap_or_else(|| Err(locked())) {
         Ok(displaced) => {

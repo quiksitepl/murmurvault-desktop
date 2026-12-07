@@ -15,7 +15,8 @@
 //! An enrolment is dropped when it can't open its vault any more: the OS
 //! key is gone (new fingerprints enrolled, Hello PIN reset), the wrap
 //! doesn't open, or the key it gives doesn't open the vault's verifier
-//! (passphrase changed or vault re-created on the web).
+//! (the vault re-keyed or re-created on the web; a passphrase change alone
+//! keeps the key, so the enrolment keeps working).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -68,9 +69,15 @@ pub fn vault_label(r: VaultRef) -> String {
     format!("{kind}-{}", r.id)
 }
 
-/// The OS key's name for `r` in `owner`'s session.
+/// A new OS key name for an enrolment of `r` in `owner`'s session. Random
+/// per enrolment: a key being deleted (a failed or replaced enrolment, off
+/// the caller's thread) never shares a name with the one replacing it.
 pub fn key_name(owner: &str, r: VaultRef) -> String {
-    format!("{owner}.{}", vault_label(r))
+    use rand_core::RngCore;
+    let mut nonce = [0u8; 8];
+    rand_core::OsRng.fill_bytes(&mut nonce);
+    let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{owner}.{}.{nonce}", vault_label(r))
 }
 
 fn aad(source: Source, owner: &str, r: VaultRef) -> Vec<u8> {
@@ -222,13 +229,14 @@ impl QuickStore {
     }
 
     /// Account wipe: every enrolment, of any session, and the file. Returns
-    /// them (for their OS keys) once the file is gone.
-    pub fn wipe(&self) -> std::io::Result<Vec<Enrolment>> {
+    /// the enrolments (for their OS keys) whether or not the file could be
+    /// removed, and how removing it went.
+    pub fn wipe(&self) -> (Vec<Enrolment>, std::io::Result<()>) {
         let _g = self.guard();
         let entries = self.read().entries;
-        remove(&self.path)?;
+        let removed = remove(&self.path);
         let _ = remove(&with_suffix(&self.path, ".tmp"));
-        Ok(entries)
+        (entries, removed)
     }
 }
 
@@ -319,8 +327,13 @@ mod tests {
         assert!(store.list("o1").is_empty());
         assert!(store.put("o1", enrolment("o1", a, &key, &[1; 32])).unwrap().is_empty());
         assert!(store.put("o1", enrolment("o1", b, &key, &[1; 32])).unwrap().is_empty());
-        // Same vault again: replaced (same OS key name, nothing to delete).
-        assert!(store.put("o1", enrolment("o1", a, &key, &[2; 32])).unwrap().is_empty());
+        // Same vault again: replaced; the old OS key (another name) is handed
+        // back for deletion.
+        let first = store.get("o1", a).unwrap().key_name;
+        let replaced = store.put("o1", enrolment("o1", a, &key, &[2; 32])).unwrap();
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].key_name, first);
+        assert_ne!(store.get("o1", a).unwrap().key_name, first, "a new name per enrolment");
         assert_eq!(store.list("o1").len(), 2);
         assert!(store.list("o2").is_empty(), "another session sees nothing");
         #[cfg(unix)]
@@ -337,7 +350,8 @@ mod tests {
         assert_eq!(store.remove("o2", a).unwrap().len(), 1);
         assert!(!dir.join("quick.json").exists(), "an empty book is no file");
         store.put("o2", enrolment("o2", b, &key, &[1; 32])).unwrap();
-        let wiped = store.wipe().unwrap();
+        let (wiped, removed) = store.wipe();
+        removed.unwrap();
         assert_eq!(wiped.len(), 1);
         assert!(!dir.join("quick.json").exists());
         assert!(store.list("o2").is_empty());
@@ -349,7 +363,8 @@ mod tests {
         let (store, dir) = temp_store("corrupt");
         std::fs::write(dir.join("quick.json"), b"{not json").unwrap();
         assert!(store.list("o1").is_empty());
-        assert!(store.wipe().unwrap().is_empty());
+        let (wiped, removed) = store.wipe();
+        assert!(wiped.is_empty() && removed.is_ok());
         assert!(!dir.join("quick.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

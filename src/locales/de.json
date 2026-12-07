@@ -113,6 +113,6 @@
   "murmurvault had a problem. Try again in a moment.": "murmurvault hatte ein Problem. Versuche es gleich noch einmal.",
   "murmurvault sent an answer the app does not understand. Update the app and try again.": "murmurvault hat eine Antwort gesendet, die die App nicht versteht. Aktualisiere die App und versuche es erneut.",
   "murmurvault took too long to answer. Try again.": "murmurvault hat zu lange gebraucht. Versuche es erneut.",
-  "turn on Touch ID for the vault “:name”": "Touch ID für den Tresor „:name“ zu aktivieren",
+  "turn on :method for the vault “:name”": ":method für den Tresor „:name“ zu aktivieren",
   "unlock the vault “:name”": "den Tresor „:name“ zu entsperren"
 }

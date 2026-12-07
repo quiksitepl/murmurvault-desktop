@@ -113,6 +113,6 @@
   "murmurvault had a problem. Try again in a moment.": "murmurvault napotkał problem. Spróbuj ponownie za chwilę.",
   "murmurvault sent an answer the app does not understand. Update the app and try again.": "murmurvault wysłał odpowiedź, której aplikacja nie rozumie. Zaktualizuj aplikację i spróbuj ponownie.",
   "murmurvault took too long to answer. Try again.": "murmurvault odpowiada zbyt długo. Spróbuj ponownie.",
-  "turn on Touch ID for the vault “:name”": "włączyć Touch ID dla sejfu „:name”",
+  "turn on :method for the vault “:name”": "włączyć :method dla sejfu „:name”",
   "unlock the vault “:name”": "odblokować sejf „:name”"
 }

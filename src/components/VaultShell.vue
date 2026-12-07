@@ -70,7 +70,7 @@ const quickOnHere = computed(() => selected.value !== null && shell.quickOn(sele
 const vaultName = computed(() => current.value?.name ?? "");
 // The OS prompt's text (macOS shows "MurmurVault is trying to …").
 const unlockQuick = () => shell.unlockQuick(t("unlock the vault “:name”", { name: vaultName.value }));
-const enableQuick = () => shell.enableQuick(t("turn on Touch ID for the vault “:name”", { name: vaultName.value }));
+const enableQuick = () => shell.enableQuick(t("turn on :method for the vault “:name”", { method: quickMethod.value, name: vaultName.value }));
 
 const guard = async (fn: () => Promise<unknown>) => {
   pageError.value = null;

@@ -79,7 +79,9 @@ unsafe fn buffer<'a>(ptr: *const u8, len: u32, max: u32) -> Option<&'a [u8]> {
 impl Assertion {
     /// Read the credential id and the PRF output. Fields the assertion's
     /// `dwVersion` doesn't cover are never touched.
-    pub fn read(&self) -> Result<Read, AuthError> {
+    /// Takes the assertion: the DLL's PRF buffer is zeroed by the read, so
+    /// there is no second one. Freed when this returns.
+    pub fn read(self) -> Result<Read, AuthError> {
         let a = self.0;
         // SAFETY: `a` is non-null (checked on construction) and every
         // version starts with `dwVersion` and the version-1 fields; later
@@ -296,7 +298,6 @@ pub fn passkey_assert<R: Runtime>(
     let hwnd = HWND(window.hwnd().map_err(|_| AuthError::Failed)?.0);
     let (assertion, _) = get_assertion(hwnd, rp_id, salt, ids, SaltMode::Prf).map_err(|r| assertion_error(&r))?;
     let read = assertion.read()?;
-    drop(assertion);
     let prf = read.prf.ok_or(AuthError::PrfUnsupported)?;
     Ok(PrfAssertion {
         credential_id: read.credential_id,
