@@ -73,6 +73,8 @@ impl Drop for Assertion {
 
 /// What was read from an assertion, within its version.
 pub struct Read {
+    /// Reported by the probe only.
+    #[cfg_attr(not(feature = "probe"), allow(dead_code))]
     pub version: u32,
     pub credential_id: Vec<u8>,
     /// `hmac-secret` / PRF `first`, when the assertion has one of the
@@ -140,6 +142,7 @@ pub enum SaltMode {
     Prf,
     /// Pre-hashed by us, as a raw hmac-secret salt
     /// (`WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG`). Probe only.
+    #[cfg_attr(not(feature = "probe"), allow(dead_code))]
     RawHmacSecret,
 }
 
@@ -155,6 +158,8 @@ pub fn prf_input_to_hmac_salt(input: &[u8]) -> [u8; 32] {
 
 /// One options version tried and refused.
 pub struct Refused {
+    /// Reported by the probe only.
+    #[cfg_attr(not(feature = "probe"), allow(dead_code))]
     pub options_version: u32,
     pub hresult: HRESULT,
     pub name: String,
