@@ -219,6 +219,13 @@ describe("PaletteApp", () => {
     emit("palette-opened", { generation: 7, query: "b" });
     await flushPromises();
     expect(calls("palette_search")).toEqual([{ query: "a" }, { query: "b" }]);
+    await flushPromises();
+    expect(w.findAll("[data-test=palette-hit]")).toHaveLength(3);
+    // A close older than that opening (emitted out of order) leaves it alone.
+    emit("palette-closed", { generation: 6 });
+    await flushPromises();
+    expect(w.findAll("[data-test=palette-hit]")).toHaveLength(3);
+    expect((w.get("[data-test=palette-query]").element as HTMLInputElement).value).toBe("b");
     w.unmount();
   });
 

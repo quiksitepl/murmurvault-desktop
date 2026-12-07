@@ -86,9 +86,11 @@ impl Inner {
         self.open = false;
         self.generation += 1;
         self.query = None;
+        // A hidden window is not in front, even if its blur event never comes.
+        let in_front = std::mem::take(&mut self.focused);
         Some(Closed {
             previous: self.previous.take(),
-            in_front: self.focused,
+            in_front,
             generation: self.generation,
         })
     }
@@ -455,6 +457,7 @@ mod tests {
     fn opening_and_closing() {
         let mut inner = Inner::default();
         assert_eq!(inner.closed(), None, "closing a closed palette does nothing");
+        // Whatever is in front (often nothing on CI): handed back unchanged.
         let previous = focus::frontmost();
         let first = inner.opened(previous, Some("title".into()));
         assert!(inner.is_open_as(first));
@@ -464,6 +467,7 @@ mod tests {
         let closed = inner.closed().unwrap();
         assert_eq!(closed.previous, previous);
         assert!(closed.in_front);
+        assert!(!inner.focused, "a closed palette is not in front, blur event or not");
         assert!(closed.generation > first, "the close is newer than the opening");
         assert!(!inner.is_open_as(first), "work of a closed opening stops");
         assert_eq!(inner.query, None);

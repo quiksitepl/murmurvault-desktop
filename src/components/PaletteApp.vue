@@ -171,7 +171,9 @@ onMounted(async () => {
   await listen(onPaletteOpened(opened));
   await listen(
     onPaletteClosed((generation) => {
-      seen = Math.max(seen, generation);
+      // A close that lost a race with a newer opening leaves that opening alone.
+      if (generation < seen) return;
+      seen = generation;
       reset();
     }),
   );
