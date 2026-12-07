@@ -446,6 +446,9 @@ impl<R: Remote> Syncer<R> {
                 // Same for removals: no sync already out may bring a removed
                 // vault's rows back.
                 self.record(self.ticket(), write.removed.iter().copied());
+                // And for new unlock terms: a sync already out may carry the
+                // old passphrase wrap, which must not come back.
+                self.record(self.ticket(), write.rekeyed.iter().copied());
                 Ok(write.removed)
             })
             .ok_or(SyncError::SessionChanged)??;
