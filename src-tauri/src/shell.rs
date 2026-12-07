@@ -50,7 +50,11 @@ pub fn init(app: &AppHandle<Wry>) -> tauri::Result<()> {
                 }
             }
         });
-    if let Some(icon) = app.default_window_icon() {
+    if cfg!(target_os = "macos") {
+        // The menu bar wants a template image: the bare mark, which the
+        // system tints for light and dark menu bars.
+        tray = tray.icon_templated(tauri::include_image!("icons/tray-template.png"));
+    } else if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
     }
     tray.build(app)?;

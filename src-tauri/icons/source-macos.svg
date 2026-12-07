@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14" />
+      <feOffset dy="12" result="blur" />
+      <feComponentTransfer><feFuncA type="linear" slope="0.35" /></feComponentTransfer>
+      <feMerge><feMergeNode /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+  </defs><rect x="100" y="100" width="824" height="824" rx="185.4" fill="#0a0a0a" filter="url(#shadow)" />
+    <rect x="101" y="101" width="822" height="822" rx="184.4" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2" /><svg x="222" y="222" width="580" height="580" viewBox="0 0 24 24" color="#fafafa" fill="none"
+    stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+  <rect width="18" height="18" x="3" y="3" rx="2" />
+  <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" />
+  <path d="m7.9 7.9 2.7 2.7" />
+  <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" />
+  <path d="m13.4 10.6 2.7-2.7" />
+  <circle cx="7.5" cy="16.5" r=".5" fill="currentColor" />
+  <path d="m7.9 16.1 2.7-2.7" />
+  <circle cx="16.5" cy="16.5" r=".5" fill="currentColor" />
+  <path d="m13.4 13.4 2.7 2.7" />
+  <circle cx="12" cy="12" r="2" /></svg></svg>
