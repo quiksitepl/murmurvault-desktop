@@ -194,6 +194,12 @@ pub async fn vault_unlock_passphrase(
     // Ticket first: a lock watcher that stops after this check also locks
     // everything, which supersedes the ticket.
     let ticket = keyring.begin(vault);
+    // The session too, at admission: a sign-out and a new sign-in while
+    // this waits its turn below end it (every read is under this
+    // generation), so a passphrase typed before never opens anything after.
+    let (generation, bearer) = vaults.session.credential().ok_or_else(locked)?;
+    let owner = bearer.fingerprint();
+    drop(bearer);
     if !crate::lock_triggers::ready() {
         return Err(lock_watch());
     }
@@ -202,9 +208,6 @@ pub async fn vault_unlock_passphrase(
     if !keyring.is_current(ticket) {
         return Err(locked());
     }
-    let (generation, bearer) = vaults.session.credential().ok_or_else(locked)?;
-    let owner = bearer.fingerprint();
-    drop(bearer);
     let mut snap = snapshot_for(&vaults, generation, &owner, vault)?;
     let passphrase = Arc::new(passphrase);
     // A change mid-derive costs one more derive; give up after a few.

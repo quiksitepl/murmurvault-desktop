@@ -360,8 +360,11 @@ impl Keyring {
             return Err(UnlockError::BadState);
         }
         usable(state)?;
-        private::check_verifier(key.key(), &state.verifier).map_err(|_| UnlockError::VerifierMismatch)?;
-        let index = build_index(key.key(), r, state, rows);
+        if !opens_verifier(key.key(), &state.verifier) {
+            return Err(UnlockError::VerifierMismatch);
+        }
+        // Membership keys that don't open leave nothing readable: no unlock.
+        let index = build_index(key.key(), r, state, rows).map_err(|_| UnlockError::Crypto)?;
         let (adopted, mut changes) = self.live_quiet(|inner| {
             if inner.epoch(r) != ticket.epoch {
                 return Err(UnlockError::Superseded);
@@ -445,14 +448,19 @@ impl Keyring {
             if snap.revision <= res.revision {
                 return None;
             }
-            let stale = private::check_verifier(res.key.key(), &snap.state.verifier).is_err()
-                || access_of(&snap.state) != res.access;
-            if stale {
+            let stale = !opens_verifier(res.key.key(), &snap.state.verifier) || access_of(&snap.state) != res.access;
+            // Fresh membership keys that don't open lock it too.
+            let index = if stale {
+                None
+            } else {
+                build_index(res.key.key(), r, &snap.state, &snap.rows).ok()
+            };
+            let Some(index) = index else {
                 inner.evict(r);
                 return Some(LockReason::KeyChanged);
-            }
+            };
             res.idle = idle_for(snap.state.auto_lock_minutes);
-            res.index = Some(build_index(res.key.key(), r, &snap.state, &snap.rows));
+            res.index = Some(index);
             res.revision = snap.revision;
             None
         });
@@ -607,15 +615,25 @@ impl Keyring {
     }
 }
 
-fn build_index(key: &Key32, r: VaultRef, state: &VaultState, rows: &[ApiSecret]) -> VaultIndex {
-    match Opener::new(key, r, state) {
-        Ok(opener) => index::build(&opener, rows),
-        // Membership keys that don't open: nothing is readable.
-        Err(_) => VaultIndex {
-            items: Vec::new(),
-            skipped: rows.len(),
-        },
-    }
+/// The decrypted list. Rows that don't open are skipped (counted); the
+/// vault's own keys not opening (a team's membership keys) is an error.
+fn build_index(key: &Key32, r: VaultRef, state: &VaultState, rows: &[ApiSecret]) -> Result<VaultIndex, CryptoError> {
+    Opener::new(key, r, state).map(|opener| index::build(&opener, rows))
+}
+
+/// Whether `key` opens the vault's verifier. Opening copies the key into
+/// cipher state on the stack: that happens in its own frame, wiped as soon
+/// as it returns, before the answer is acted on (a mismatch returns early,
+/// a refresh may evict before any `Opener` would wipe).
+fn opens_verifier(key: &Key32, verifier: &str) -> bool {
+    let opens = opens_verifier_in(key, verifier);
+    crate::locked::wipe_stack();
+    opens
+}
+
+#[inline(never)]
+fn opens_verifier_in(key: &Key32, verifier: &str) -> bool {
+    private::check_verifier(key, verifier).is_ok()
 }
 
 fn state_kind(state: &VaultState) -> VaultKind {
@@ -907,11 +925,21 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn team_details(permission: &str) -> murmurvault_client::types::TeamDetails {
+    /// A membership whose keys open with `member_key` (an identity seed
+    /// wrapped for it; no vault key, so rows would need their own sealed
+    /// keys).
+    pub(crate) fn team_details(member_key: &Key32, permission: &str) -> murmurvault_client::types::TeamDetails {
+        let seed = Key32::generate(&mut OsRng);
+        let wrapped = aead::wrap(
+            &mut OsRng,
+            member_key,
+            seed.expose(),
+            Some(&murmurvault_core::team::aad::identity()),
+        );
         serde_json::from_value(serde_json::json!({
             "keyVersion": 1, "rekeyRequired": false, "ownerName": "O",
             "member": {"id": 1, "role": "member", "scope": "vault", "permission": permission, "status": "active",
-              "identitySeedWrapped": null, "boxPublicKey": null, "signPublicKey": null, "topPublicKey": null,
+              "identitySeedWrapped": wrapped, "boxPublicKey": null, "signPublicKey": null, "topPublicKey": null,
               "topPublicKeySignature": null, "vaultKeySealed": null, "vaultTopKeySealed": null},
             "can": {"create": false, "edit": false, "delete": false, "manageAccess": false}
         }))
@@ -989,14 +1017,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_membership_whose_keys_dont_open_never_unlocks() {
+        let k = Keyring::new();
+        let r = VaultRef::team(1);
+        let (mut state, mk, _) = fixture(r);
+        let other = Key32::generate(&mut OsRng);
+        state.team = Some(team_details(&other, "edit"));
+        assert_eq!(
+            k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap_err(),
+            UnlockError::Crypto
+        );
+        assert!(!k.is_unlocked(r));
+    }
+
+    #[test]
     fn a_changed_membership_locks() {
         let k = Keyring::new();
         let r = VaultRef::team(1);
         let (mut state, mk, _) = fixture(r);
-        state.team = Some(team_details("edit"));
+        state.team = Some(team_details(&mk, "edit"));
+        let mut narrowed = state.team.clone().unwrap();
+        narrowed.member.permission = "view".into();
         k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
         assert!(!k.refresh(r, Some(&snap(&state, &[], 2))), "same terms");
-        state.team = Some(team_details("view"));
+        state.team = Some(narrowed);
         assert!(k.refresh(r, Some(&snap(&state, &[], 3))), "narrowed permission");
         assert!(!k.is_unlocked(r));
     }
