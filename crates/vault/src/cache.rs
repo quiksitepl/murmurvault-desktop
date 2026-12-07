@@ -268,15 +268,35 @@ pub struct Snapshot {
 /// Whether what an unlock uses (the passphrase wrap, its KDF, the passkey
 /// wraps, the verifier) changed between two vault resources. The cached
 /// ones may open with a superseded passphrase or passkey. Unreadable
-/// counts as changed.
+/// counts as changed. Passkey wraps compare by what opens them (credential,
+/// PRF salt, wrapped keys), in any order: a renamed passkey is no change.
 fn unlock_terms_changed(old: &str, new: &str) -> bool {
     let terms = |r: &str| {
         let v = serde_json::from_str::<serde_json::Value>(r).ok()?;
         let state = v.get("state")?;
+        let wrappers = match state.get("wrappers") {
+            Some(serde_json::Value::Array(list)) => {
+                let mut keyed: Vec<String> = list
+                    .iter()
+                    .map(|w| {
+                        serde_json::json!([
+                            w.get("credentialId"),
+                            w.get("prfSalt"),
+                            w.get("mkWrappedByPasskey"),
+                            w.get("tkWrappedByPasskey"),
+                        ])
+                        .to_string()
+                    })
+                    .collect();
+                keyed.sort();
+                serde_json::json!(keyed)
+            }
+            other => serde_json::json!(other),
+        };
         Some(serde_json::json!([
             state.get("mkWrappedByPassphrase"),
             state.get("kdf"),
-            state.get("wrappers"),
+            wrappers,
             state.get("verifier"),
         ]))
     };
@@ -368,6 +388,9 @@ pub struct ListWrite {
     /// Vaults whose unlock terms (passphrase wrap, KDF, passkey wraps,
     /// verifier) this write changed.
     pub rekeyed: Vec<VaultRef>,
+    /// Vaults whose unlock terms this answer and a newer sync disagree on:
+    /// denied until a fresh answer settles them.
+    pub conflicted: Vec<VaultRef>,
 }
 
 impl Cache {
@@ -1165,6 +1188,7 @@ impl Cache {
             written,
             narrowed,
             rekeyed,
+            conflicted,
         })
     }
 
@@ -1897,6 +1921,30 @@ pub(crate) mod tests {
         c.write_lists("o", Some(std::slice::from_ref(&rekeyed)), TeamList::Keep, &none)
             .unwrap();
         assert_eq!(c.snapshot(r).unwrap().unwrap().state.verifier, "rekeyed");
+    }
+
+    #[test]
+    fn passkey_wraps_compare_by_what_opens_them() {
+        let with = |wrappers: serde_json::Value| {
+            serde_json::json!({"state": {"verifier": "v", "kdf": null, "mkWrappedByPassphrase": "w", "wrappers": wrappers}})
+                .to_string()
+        };
+        let a = serde_json::json!({"id": 1, "credentialId": "a", "name": "Mac", "prfSalt": "s", "mkWrappedByPasskey": "m", "tkWrappedByPasskey": null, "hasTopKey": false});
+        let b = serde_json::json!({"id": 2, "credentialId": "b", "name": "Phone", "prfSalt": "t", "mkWrappedByPasskey": "n", "tkWrappedByPasskey": null, "hasTopKey": false});
+        let mut renamed = a.clone();
+        renamed["name"] = "Laptop".into();
+        let old = with(serde_json::json!([a, b]));
+        assert!(
+            !unlock_terms_changed(&old, &with(serde_json::json!([b, renamed]))),
+            "order and names"
+        );
+        let mut rewrapped = a.clone();
+        rewrapped["mkWrappedByPasskey"] = "m2".into();
+        assert!(unlock_terms_changed(&old, &with(serde_json::json!([rewrapped, b]))));
+        assert!(
+            unlock_terms_changed(&old, &with(serde_json::json!([a]))),
+            "a passkey gone"
+        );
     }
 
     #[test]
