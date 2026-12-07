@@ -25,7 +25,7 @@ const emit = defineEmits<{ close: [] }>();
 
 const view = ref<ShortcutsView | null>(null);
 const recording = ref<Action | null>(null);
-const error = ref<{ action: Action | null; text: string } | null>(null);
+const error = ref<{ action: Action | null; text: string; note?: boolean } | null>(null);
 const dialog = ref<HTMLElement | null>(null);
 let alive = true;
 let off: (() => void) | null = null;
@@ -117,6 +117,7 @@ const reset = async () => {
       error.value = {
         action: kept.action,
         text: t("The default is used by another app or the system, so this shortcut was kept."),
+        note: true,
       };
   } catch (err) {
     if (alive) error.value = { action: null, text: refusal(err) };
@@ -124,9 +125,12 @@ const reset = async () => {
 };
 
 // Modal: nothing behind the dialog takes focus or clicks (Tab included).
+// Focus goes back to whatever opened it.
 let background: HTMLElement | null = null;
+let opener: HTMLElement | null = null;
 
 onMounted(async () => {
+  opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   background = document.getElementById("app");
   if (background?.inert) background = null;
   if (background) background.inert = true;
@@ -144,6 +148,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   alive = false;
   if (background) background.inert = false;
+  opener?.focus();
   window.removeEventListener("keydown", onKeydown, true);
   off?.();
 });
@@ -182,8 +187,9 @@ onBeforeUnmount(() => {
                 </span>
                 <span
                   v-if="error && error.action === b.action"
-                  class="block text-xs text-destructive"
-                  role="alert"
+                  class="block text-xs"
+                  :class="error.note ? 'text-muted-foreground' : 'text-destructive'"
+                  :role="error.note ? 'status' : 'alert'"
                   data-test="shortcut-error"
                   >{{ error.text }}</span
                 >

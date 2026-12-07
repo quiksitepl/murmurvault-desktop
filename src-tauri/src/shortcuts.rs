@@ -110,23 +110,26 @@ fn refusal(e: &ChordError) -> &'static str {
 }
 
 /// In-app chords the system or every app owns: they would quit, close,
-/// hide or switch instead of (or as well as) acting. ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z
-/// stay allowed (⌘C copies the password by default); the frontend leaves
-/// them to text fields (`editingChord`).
+/// hide, lock or switch instead of (or as well as) acting. That is every
+/// chord a global one may not take, except ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z (⌘C copies
+/// the password by default; the frontend leaves them to text fields,
+/// `editingChord`), plus a few that only matter inside an app.
 fn app_staple(os: Os, chord: &Chord) -> bool {
     let k = chord.key.as_str();
-    match os {
-        Os::Macos => {
-            let cmd_only = chord.meta && !chord.ctrl && !chord.alt && !chord.shift;
-            let cmd_shift = chord.meta && chord.shift && !chord.ctrl && !chord.alt;
-            // ⌘Q quit, ⌘W close, ⌘H hide, ⌘M minimise, ⌘Tab / ⌘Space switch
-            // and Spotlight; ⇧⌘Q log out, ⇧⌘3/4/5 screenshots.
-            (cmd_only && matches!(k, "Q" | "W" | "H" | "M" | "Tab" | "Space"))
-                || (cmd_shift && matches!(k, "Q" | "3" | "4" | "5"))
+    let editing = os == Os::Macos
+        && chord.meta
+        && !chord.ctrl
+        && !chord.alt
+        && !chord.shift
+        && matches!(k, "C" | "V" | "X" | "A" | "Z");
+    let system = chord::reserved(os, chord) && !editing;
+    system
+        || match os {
+            // ⇧⌘Q log out.
+            Os::Macos => chord.meta && chord.shift && !chord.ctrl && !chord.alt && k == "Q",
+            // Ctrl+Esc Start, Ctrl+Shift+Esc Task Manager, Ctrl+F4 close.
+            Os::Windows => chord.ctrl && matches!(k, "Escape" | "F4"),
         }
-        // Ctrl+Esc Start, Ctrl+Shift+Esc Task Manager, Ctrl+F4 close.
-        Os::Windows => chord.ctrl && matches!(k, "Escape" | "F4"),
-    }
 }
 
 /// Whether `chord` may be bound to `action` next to `bindings`.
@@ -452,12 +455,12 @@ pub fn shortcuts_reset<R: Runtime>(
     {
         let mut inner = shortcuts.slot();
         let (before, failed_before) = (inner.bindings.clone(), inner.failures.clone());
-        let active: Vec<Chord> = before
+        let active: Vec<(Action, Chord)> = before
             .iter()
             .filter(|(a, _)| a.is_global() && !failed_before.contains_key(*a))
-            .map(|(_, c)| c.clone())
+            .map(|(a, c)| (*a, c.clone()))
             .collect();
-        for chord in &active {
+        for (_, chord) in &active {
             crate::hotkeys::unregister(&app, chord);
         }
         let (bindings, failures, registered) = reset_bindings(current_os(), &before, &failed_before, |c| {
@@ -469,10 +472,15 @@ pub fn shortcuts_reset<R: Runtime>(
             for chord in &registered {
                 crate::hotkeys::unregister(&app, chord);
             }
-            for chord in &active {
-                let _ = crate::hotkeys::register(&app, chord);
-            }
             (inner.bindings, inner.failures) = (before, failed_before);
+            for (action, chord) in &active {
+                if let Err(lost) = crate::hotkeys::register(&app, chord) {
+                    inner.failures.insert(*action, lost);
+                }
+            }
+            drop(inner);
+            publish_status(&app);
+            let _ = app.emit(CHANGED_EVENT, shortcuts.view());
             return Err(e);
         }
     }
@@ -664,7 +672,20 @@ mod tests {
     #[test]
     fn in_app_chords_leave_app_and_system_staples_alone() {
         let m = defaults(Os::Macos);
-        for key in ["Cmd+Q", "Cmd+W", "Cmd+H", "Cmd+M", "Cmd+Tab", "Shift+Cmd+Q"] {
+        for key in [
+            "Cmd+Q",
+            "Cmd+W",
+            "Cmd+H",
+            "Cmd+M",
+            "Cmd+Tab",
+            "Cmd+Space",
+            "Shift+Cmd+Q",
+            "Shift+Cmd+3",
+            "Shift+Cmd+4",
+            "Shift+Cmd+5",
+            "Ctrl+Cmd+Q",
+            "Ctrl+Cmd+F",
+        ] {
             assert_eq!(
                 check(Os::Macos, &m, Action::Lock, &chord(key)),
                 Err("E_SHORTCUT_RESERVED"),
@@ -672,7 +693,16 @@ mod tests {
             );
         }
         assert_eq!(check(Os::Macos, &m, Action::Lock, &chord("Cmd+K")), Ok(()));
+        // ⌘C copies the password by default.
+        assert_eq!(check(Os::Macos, &m, Action::CopyPassword, &chord("Cmd+C")), Ok(()));
+        // Saved by an older build: back to the default.
+        let saved = r#"{"lock": {"ctrl": false, "alt": false, "shift": false, "meta": true, "key": "Q"}}"#;
+        assert_eq!(load(Os::Macos, Some(saved)), m);
         let w = defaults(Os::Windows);
+        assert_eq!(
+            check(Os::Windows, &w, Action::Lock, &chord("Ctrl+Win+D")),
+            Err("E_SHORTCUT_RESERVED")
+        );
         assert_eq!(
             check(Os::Windows, &w, Action::Lock, &chord("Ctrl+Escape")),
             Err("E_SHORTCUT_RESERVED")
