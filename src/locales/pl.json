@@ -27,7 +27,7 @@
   "Locked": "Zablokowany",
   "Log out": "Wyloguj się",
   "Login": "Login",
-  "MurmurVault couldn't clear the copied value from the clipboard because another app is using it. Quit again to leave it there.": "MurmurVault nie mógł usunąć skopiowanej wartości ze schowka, bo używa go inna aplikacja. Zakończ ponownie, aby ją tam zostawić.",
+  "MurmurVault couldn't make sure a copied value is gone from the clipboard (another app may be using it, or a copy was still finishing). Quit again to quit anyway.": "MurmurVault nie mógł upewnić się, że skopiowanej wartości nie ma już w schowku (może go używać inna aplikacja albo kopiowanie jeszcze trwało). Zakończ ponownie, aby mimo to wyjść.",
   "Note": "Notatka",
   "Notes": "Notatki",
   "Nothing matches.": "Brak wyników.",

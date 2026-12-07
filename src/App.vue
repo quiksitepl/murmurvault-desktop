@@ -69,7 +69,7 @@ onBeforeUnmount(() => unlisteners.forEach((off) => off()));
     <p class="flex-1">
       {{
         t(
-          "MurmurVault couldn't clear the copied value from the clipboard because another app is using it. Quit again to leave it there.",
+          "MurmurVault couldn't make sure a copied value is gone from the clipboard (another app may be using it, or a copy was still finishing). Quit again to quit anyway.",
         )
       }}
     </p>

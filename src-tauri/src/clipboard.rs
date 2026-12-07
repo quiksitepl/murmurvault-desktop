@@ -166,7 +166,9 @@ mod imp {
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
         IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
     use zeroize::Zeroizing;
 
     const CF_UNICODETEXT: u32 = 13;
@@ -177,14 +179,18 @@ mod imp {
     }
 
     fn global_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
-        // SAFETY: allocate, copy, unlock; ownership passes to the clipboard on success.
+        // SAFETY: allocate, zero, copy, unlock; ownership passes to the
+        // clipboard on success.
         unsafe {
-            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).map_err(|_| "E_ALLOC")?;
+            let handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)).map_err(|_| "E_ALLOC")?;
             let ptr = GlobalLock(handle) as *mut u8;
             if ptr.is_null() {
                 let _ = GlobalFree(Some(handle));
                 return Err("E_ALLOC".into());
             }
+            // The block may be larger than asked for, and readers get all of
+            // it: no byte of it may be left over from another allocation.
+            std::ptr::write_bytes(ptr, 0, GlobalSize(handle).max(bytes.len()));
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
             let _ = GlobalUnlock(handle);
             Ok(handle)
@@ -193,11 +199,12 @@ mod imp {
 
     /// Zero a block we still own (it may hold the text), then free it.
     fn free_wiped(handle: HGLOBAL, len: usize) {
-        // SAFETY: our own allocation of at least `len` bytes.
+        // SAFETY: our own allocation of at least `len` bytes (its whole
+        // size is wiped).
         unsafe {
             let ptr = GlobalLock(handle) as *mut u8;
             if !ptr.is_null() {
-                for i in 0..len {
+                for i in 0..GlobalSize(handle).max(len) {
                     std::ptr::write_volatile(ptr.add(i), 0);
                 }
                 let _ = GlobalUnlock(handle);
