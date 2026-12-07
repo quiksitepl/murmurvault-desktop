@@ -945,13 +945,18 @@ impl Cache {
     /// updated or added (a team narrowing still drops their rows). Returns
     /// the removed refs, every ref whose row this wrote with a different
     /// value (added, moved, resource changed, removed), and the narrowed.
-    /// Written vaults whose unlock terms changed go to `rekeyed`.
+    /// Written vaults whose unlock terms changed go to `rekeyed`. Skipped
+    /// vaults whose unlock terms this answer contradicts go to `rekeyed`
+    /// and `conflicted`: which of the two is newer can't be told (the list
+    /// was asked first but may have been answered later), so the caller
+    /// denies them until a fresh answer settles it.
     fn replace<T: Serialize>(
         tx: &rusqlite::Transaction<'_>,
         kind: VaultKind,
         items: &[(u64, i64, T)],
         skip: &HashSet<VaultRef>,
         rekeyed: &mut Vec<VaultRef>,
+        conflicted: &mut Vec<VaultRef>,
     ) -> Result<(Vec<VaultRef>, Vec<VaultRef>, Vec<VaultRef>)> {
         let (vaults, secrets) = tables(kind);
         let mut narrowed = Vec::new();
@@ -972,6 +977,16 @@ impl Cache {
             tx.execute(&format!("DELETE FROM {vaults} WHERE id = ?1"), [*id as i64])?;
         }
         let mut written = Vec::new();
+        for (id, _, resource) in items.iter().filter(|(id, _, _)| skipped(id)) {
+            let json = serde_json::to_string(resource).map_err(|_| CacheError::Corrupt)?;
+            if existing
+                .get(id)
+                .is_some_and(|(_, old)| unlock_terms_changed(old, &json))
+            {
+                rekeyed.push(VaultRef { kind, id: *id });
+                conflicted.push(VaultRef { kind, id: *id });
+            }
+        }
         // A vault with a newer committed change keeps its resource, but a
         // narrowing in this answer still drops its rows: the newer change
         // (often a sync that read the old grants) can't vouch for them.
@@ -1051,22 +1066,33 @@ impl Cache {
         // `None`: the private list didn't arrive; leave private vaults as
         // they are and still apply the team answer.
         let mut rekeyed = Vec::new();
+        let mut conflicted = Vec::new();
         let (mut removed, mut written, mut narrowed) = match private {
             Some(private) => {
                 let items: Vec<_> = private.iter().map(|v| (v.id, v.position, v)).collect();
-                Self::replace(&tx, VaultKind::Private, &items, skip, &mut rekeyed)?
+                Self::replace(&tx, VaultKind::Private, &items, skip, &mut rekeyed, &mut conflicted)?
             }
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
         let available = match team {
             TeamList::Rows(rows) => {
                 let items: Vec<_> = rows.iter().map(|v| (v.id, v.position, v)).collect();
-                Some((Self::replace(&tx, VaultKind::Team, &items, skip, &mut rekeyed)?, true))
+                Some((
+                    Self::replace(&tx, VaultKind::Team, &items, skip, &mut rekeyed, &mut conflicted)?,
+                    true,
+                ))
             }
             // Team vaults switched off: every team vault goes, newer
             // answers or not (a sync can't outrank the feature being off).
             TeamList::Off => Some((
-                Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new(), &mut rekeyed)?,
+                Self::replace::<ApiTeamVault>(
+                    &tx,
+                    VaultKind::Team,
+                    &[],
+                    &HashSet::new(),
+                    &mut rekeyed,
+                    &mut conflicted,
+                )?,
                 false,
             )),
             TeamList::Keep => None,
@@ -1116,7 +1142,7 @@ impl Cache {
             }
         }
         tx.commit()?;
-        self.lift(|d| {
+        let ((), saved) = self.settle(|d| {
             for r in settled.iter().chain(&removed) {
                 d.tainted.remove(r);
             }
@@ -1125,7 +1151,13 @@ impl Cache {
             }
             // Kept denied by name, also those only a whole-kind denial held.
             d.tainted.extend(held_back);
+            // Unlock terms this answer and a newer sync disagree on: no
+            // unlock with either until a fresh answer settles them.
+            d.tainted.extend(conflicted.iter().copied());
         });
+        if saved.is_err() && !conflicted.is_empty() {
+            self.quarantine();
+        }
         self.purge(&conn, true);
         self.publish(conn, Touched::All, &narrowed, &removed);
         Ok(ListWrite {
@@ -1141,8 +1173,14 @@ impl Cache {
     pub fn drop_team(&self) -> Result<Vec<VaultRef>> {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
-        let (removed, _, _) =
-            Self::replace::<ApiTeamVault>(&tx, VaultKind::Team, &[], &HashSet::new(), &mut Vec::new())?;
+        let (removed, _, _) = Self::replace::<ApiTeamVault>(
+            &tx,
+            VaultKind::Team,
+            &[],
+            &HashSet::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('team_available', '0')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1185,7 +1223,8 @@ impl Cache {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
-        let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Private, &items, skip, &mut Vec::new())?;
+        let (removed, _, narrowed) =
+            Self::replace(&tx, VaultKind::Private, &items, skip, &mut Vec::new(), &mut Vec::new())?;
         tx.commit()?;
         self.publish(conn, Touched::All, &narrowed, &removed);
         Ok(removed)
@@ -1196,7 +1235,8 @@ impl Cache {
         let mut conn = self.write()?;
         let tx = conn.transaction()?;
         let items: Vec<_> = list.iter().map(|v| (v.id, v.position, v)).collect();
-        let (removed, _, narrowed) = Self::replace(&tx, VaultKind::Team, &items, skip, &mut Vec::new())?;
+        let (removed, _, narrowed) =
+            Self::replace(&tx, VaultKind::Team, &items, skip, &mut Vec::new(), &mut Vec::new())?;
         tx.commit()?;
         self.publish(conn, Touched::All, &narrowed, &removed);
         Ok(removed)
@@ -1854,6 +1894,40 @@ pub(crate) mod tests {
         rekeyed.state.verifier = "rekeyed".into();
         c.deny_lists(Some(std::slice::from_ref(&rekeyed)), TeamList::Keep);
         assert!(c.snapshot(r).unwrap().is_none());
+        c.write_lists("o", Some(std::slice::from_ref(&rekeyed)), TeamList::Keep, &none)
+            .unwrap();
+        assert_eq!(c.snapshot(r).unwrap().unwrap().state.verifier, "rekeyed");
+    }
+
+    #[test]
+    fn unlock_terms_a_newer_sync_contradicts_hide_the_vault_until_settled() {
+        let c = Cache::open_in_memory().unwrap();
+        c.bind_owner("o").unwrap();
+        let none = HashSet::new();
+        let v = vault(1, 0);
+        c.write_lists("o", Some(std::slice::from_ref(&v)), TeamList::Keep, &none)
+            .unwrap();
+        let r = VaultRef::private(1);
+        let skip: HashSet<VaultRef> = [r].into();
+        // A sync committed after this list was asked for: the list's other
+        // terms don't overwrite it, and a rename alone hides nothing.
+        let mut renamed = v.clone();
+        renamed.display_name = "Other".into();
+        let write = c
+            .write_lists("o", Some(std::slice::from_ref(&renamed)), TeamList::Keep, &skip)
+            .unwrap();
+        assert!(write.rekeyed.is_empty());
+        assert!(c.snapshot(r).unwrap().is_some());
+        // New unlock terms in the list, the old ones in the sync's row: which
+        // is newer can't be told, so neither unlocks, and a barrier is due.
+        let mut rekeyed = v.clone();
+        rekeyed.state.verifier = "rekeyed".into();
+        let write = c
+            .write_lists("o", Some(std::slice::from_ref(&rekeyed)), TeamList::Keep, &skip)
+            .unwrap();
+        assert_eq!(write.rekeyed, vec![r]);
+        assert!(c.snapshot(r).unwrap().is_none());
+        // A fresh list settles it.
         c.write_lists("o", Some(std::slice::from_ref(&rekeyed)), TeamList::Keep, &none)
             .unwrap();
         assert_eq!(c.snapshot(r).unwrap().unwrap().state.verifier, "rekeyed");

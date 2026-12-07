@@ -155,6 +155,9 @@ struct Work {
     /// Set by a lock before it waits for `keys`: the work stops at the next
     /// row instead of taking the mutex again ahead of the lock.
     revoking: AtomicBool,
+    /// An unlock's key ([`Candidate`]), not a resident's copy: its ticket
+    /// goes stale with every era bump.
+    candidate: bool,
     keys: Mutex<Option<WorkKeys>>,
 }
 
@@ -253,8 +256,13 @@ impl Inner {
 
     /// Lend `keys` to work on `r` outside the lock.
     fn lend(&mut self, r: VaultRef, keys: WorkKeys) -> WorkSlot {
+        self.lend_as(r, keys, false)
+    }
+
+    fn lend_as(&mut self, r: VaultRef, keys: WorkKeys, candidate: bool) -> WorkSlot {
         let slot = Arc::new(Work {
             revoking: AtomicBool::new(false),
+            candidate,
             keys: Mutex::new(Some(keys)),
         });
         let list = self.work.entry(r).or_default();
@@ -277,18 +285,36 @@ impl Inner {
 
     /// Zero the keys lent for every vault `which` picks.
     fn revoke_work(&mut self, which: impl Fn(VaultRef) -> bool) {
-        let refs: Vec<VaultRef> = self.work.keys().copied().filter(|r| which(*r)).collect();
-        for r in refs {
-            let slots = self.work.remove(&r).unwrap_or_default();
-            // Flag them all first: each work stops at its next row.
-            for slot in &slots {
-                slot.revoking.store(true, Ordering::Release);
-            }
-            for slot in slots {
-                // Waits for at most one row's decrypt.
-                *held(&slot) = None;
-            }
+        self.revoke_slots(|r, _| which(r));
+    }
+
+    /// Zero the keys of every lent slot `which` picks.
+    fn revoke_slots(&mut self, which: impl Fn(VaultRef, &Work) -> bool) {
+        let mut gone = Vec::new();
+        self.work.retain(|r, list| {
+            list.retain(|slot| {
+                let pick = which(*r, slot);
+                if pick {
+                    gone.push(slot.clone());
+                }
+                !pick
+            });
+            !list.is_empty()
+        });
+        // Flag them all first: each work stops at its next row.
+        for slot in &gone {
+            slot.revoking.store(true, Ordering::Release);
         }
+        for slot in gone {
+            // Waits for at most one row's decrypt.
+            *held(&slot) = None;
+        }
+    }
+
+    /// An era bump: every ticket goes stale, so every unlock's key goes.
+    fn bump_era(&mut self) {
+        self.era += 1;
+        self.revoke_slots(|_, w| w.candidate);
     }
 
     /// Lock every vault idle past its timeout.
@@ -488,7 +514,7 @@ impl Keyring {
         if inner.epoch(ticket.vault) != ticket.epoch {
             return Err(UnlockError::Superseded);
         }
-        let slot = inner.lend(ticket.vault, WorkKeys { key, team: None });
+        let slot = inner.lend_as(ticket.vault, WorkKeys { key, team: None }, true);
         Ok(Candidate { ticket, slot })
     }
 
@@ -686,7 +712,7 @@ impl Keyring {
     pub fn supersede_kind_quiet(&self, kind: VaultKind, reason: LockReason) -> Changes {
         let mut refs: Vec<VaultRef> = {
             let mut inner = self.lock_inner();
-            inner.era += 1;
+            inner.bump_era();
             inner.revoke_work(|r| r.kind == kind);
             let refs: Vec<VaultRef> = inner.vaults.keys().filter(|r| r.kind == kind).copied().collect();
             for r in &refs {
@@ -705,7 +731,7 @@ impl Keyring {
     pub fn lock_all_quiet(&self, reason: LockReason) -> Changes {
         let mut refs: Vec<VaultRef> = {
             let mut inner = self.lock_inner();
-            inner.era += 1;
+            inner.bump_era();
             inner.revoke_work(|_| true);
             inner.vaults.drain().map(|(r, _)| r).collect()
         };
@@ -1289,6 +1315,16 @@ pub(crate) mod tests {
         k.lock(r, LockReason::Sleep);
         assert!(k.lend_candidate(ticket, LockedKey::new(mk)).is_err());
         assert!(k.lock_inner().work.is_empty());
+    }
+
+    #[test]
+    fn a_kind_wide_denial_zeroes_every_unlocks_key() {
+        let k = Keyring::new();
+        let p = VaultRef::private(1);
+        let (_, mk, _) = fixture(p);
+        let candidate = k.lend_candidate(k.begin(p), LockedKey::new(mk)).unwrap();
+        k.supersede_kind_quiet(VaultKind::Team, LockReason::Removed);
+        assert!(held(&candidate.slot).is_none(), "its ticket went stale with the era");
     }
 
     #[test]
