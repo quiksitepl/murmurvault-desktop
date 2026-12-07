@@ -124,8 +124,9 @@ pub struct FieldView {
     /// Masked like on the web: its value arrives only on reveal.
     pub secret: bool,
     pub empty: bool,
-    /// Unmasked fields only.
-    pub value: Option<String>,
+    /// Unmasked fields only. Zeroed when the response drops (the IPC
+    /// serializes its own copy for the webview).
+    pub value: Option<SecretString>,
 }
 
 #[derive(Debug, Serialize)]
@@ -184,11 +185,7 @@ pub fn vault_entry(
                     key,
                     secret,
                     empty: value.is_none(),
-                    value: if secret {
-                        None
-                    } else {
-                        value.map(|v| v.expose().to_string())
-                    },
+                    value: if secret { None } else { value.cloned() },
                 }
             })
             .collect();
@@ -212,10 +209,11 @@ pub fn vault_entry_reveal(
     id: u64,
     revision: String,
     field: String,
-) -> Result<String, CommandError> {
+) -> Result<SecretString, CommandError> {
+    // Zeroed when the response drops, once the IPC has serialized it.
     with_record(&vaults, vault, id, &revision, |record, _| {
         let (value, _) = self::field(&record, &field)?;
-        Ok(value.map(|v| v.expose().to_string()).unwrap_or_default())
+        Ok(value.cloned().unwrap_or_else(|| SecretString::new(String::new())))
     })
 }
 
@@ -237,11 +235,12 @@ pub struct Copied {
 /// 1. Under the session, cache and keyring locks, the row is checked (still
 ///    under `unlock`, same revision, field not empty, a value the clipboard
 ///    can hold). A copy that can't happen leaves the clipboard alone.
-/// 2. With no lock held, the clipboard is taken. That may wait for the
-///    previous owner (`WM_DESTROYCLIPBOARD` on Windows) and for a clear in
-///    progress. Right before it is emptied, `unlock` must still be the
-///    resident one: a copy superseded during the wait leaves the clipboard
-///    as it was.
+/// 2. With no lock held, the clipboard is taken. That may wait for a clear
+///    in progress and for the clipboard itself. Once it is ours but before
+///    it is emptied, the step 1 check runs again (under the locks, released
+///    before emptying, which may wait for the previous owner's
+///    `WM_DESTROYCLIPBOARD`): a copy that went stale during the wait (a
+///    lock, an edit or deletion by a sync) leaves the clipboard as it was.
 /// 3. Under the locks again, the row is read fresh and must still be under
 ///    `unlock`: a lock (and any re-unlock) during the wait ends the copy.
 ///    The value is written, published and recorded, tied to that unlock,
@@ -261,26 +260,37 @@ pub fn vault_entry_copy<R: Runtime>(
     field: String,
 ) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
-    with_record(&vaults, vault, id, &revision, |record, now| {
-        if now != unlock {
-            // The view asking is from an earlier unlock.
-            return Err(CommandError::from(UnlockError::Superseded));
-        }
-        let (value, _) = self::field(&record, &field)?;
-        let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
-        if !crate::clipboard::can_hold(value.expose()) {
-            return Err(error("E_CLIPBOARD"));
-        }
-        Ok(())
-    })?;
-    let mut copy =
-        crate::clipboard::stage(window.as_ref(), || vaults.keyring.unlocked_at(vault, unlock)).map_err(|e| {
-            if e == crate::clipboard::E_SUPERSEDED {
-                CommandError::from(UnlockError::Superseded)
-            } else {
-                error("E_CLIPBOARD")
+    // Whether the copy can still happen: same unlock (not the view of an
+    // earlier one), same revision, field not empty, a value the clipboard
+    // can hold.
+    let check = || {
+        with_record(&vaults, vault, id, &revision, |record, now| {
+            if now != unlock {
+                return Err(CommandError::from(UnlockError::Superseded));
             }
-        })?;
+            let (value, _) = self::field(&record, &field)?;
+            let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
+            if !crate::clipboard::can_hold(value.expose()) {
+                return Err(error("E_CLIPBOARD"));
+            }
+            Ok(())
+        })
+    };
+    check()?;
+    // Asked again once the clipboard is ours, before anything on it
+    // changes; why it refused is kept for the answer.
+    let refused = std::cell::RefCell::new(None);
+    let mut copy = crate::clipboard::stage(window.as_ref(), || match check() {
+        Ok(()) => true,
+        Err(e) => {
+            *refused.borrow_mut() = Some(e);
+            false
+        }
+    })
+    .map_err(|e| match refused.take() {
+        Some(why) if e == crate::clipboard::E_SUPERSEDED => why,
+        _ => error("E_CLIPBOARD"),
+    })?;
     let published = with_record(&vaults, vault, id, &revision, |record, now| {
         if now != unlock {
             // Locked (and maybe unlocked again) while the clipboard was taken.

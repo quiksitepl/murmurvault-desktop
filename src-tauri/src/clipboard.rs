@@ -621,8 +621,9 @@ pub const E_SUPERSEDED: &str = "E_SUPERSEDED";
 /// once quit has started. `still_wanted` is asked after the waits (a clear
 /// in progress, the clipboard itself) and before anything on the clipboard
 /// changes: false ends the copy with [`E_SUPERSEDED`], the clipboard as it
-/// was. It may take the keyring lock (that comes after `CLEARING`) but no
-/// lock held while the clipboard is waited on.
+/// was. It may take the session, cache and keyring locks (they come after
+/// `CLEARING`) and must release them before it returns: emptying may wait
+/// for the main thread (`WM_DESTROYCLIPBOARD`).
 pub fn stage<R: Runtime>(
     window: Option<&WebviewWindow<R>>,
     still_wanted: impl FnOnce() -> bool,
