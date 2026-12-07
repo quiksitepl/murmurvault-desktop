@@ -5,7 +5,7 @@ import SignInView from "./components/SignInView.vue";
 import VaultShell from "./components/VaultShell.vue";
 import Button from "./ui/Button.vue";
 import { locale, pickLocale, setLocale, t } from "./lib/i18n";
-import { probeStatus } from "./lib/probe";
+import { type HotkeyStatus, probeStatus } from "./lib/probe";
 import {
   newerStatus,
   onSessionChanged,
@@ -24,6 +24,10 @@ const showProbe = ref(false);
 const clearFailed = ref(false);
 /** A copy stopped after clearing the clipboard: the earlier contents are gone. */
 const copyCleared = ref(false);
+/** Global shortcuts the OS refused (plan Q9: never silent). */
+const hotkeysFailed = ref<HotkeyStatus[]>([]);
+const hotkeysDismissed = ref(false);
+const actionName = (action: HotkeyStatus["action"]) => (action === "palette" ? t("Search palette") : t("Auto-type"));
 const unlisteners: Array<() => void> = [];
 
 const apply = (next: SessionStatus) => {
@@ -54,7 +58,9 @@ onMounted(async () => {
   unlisteners.push(await onClipboardClearFailed(() => (clearFailed.value = true)));
   unlisteners.push(await onCopyClearedClipboard(() => (copyCleared.value = true)));
   apply(await sessionStatus());
-  probe.value = (await probeStatus().catch(() => null))?.probe_build === true;
+  const probed = await probeStatus().catch(() => null);
+  probe.value = probed?.probe_build === true;
+  hotkeysFailed.value = (probed?.hotkeys ?? []).filter((h) => !h.registered);
 });
 onBeforeUnmount(() => unlisteners.forEach((off) => off()));
 </script>
@@ -87,6 +93,26 @@ onBeforeUnmount(() => unlisteners.forEach((off) => off()));
       {{ t("Nothing was copied, and the clipboard was cleared: the entry changed, its vault locked, or the clipboard refused the copy.") }}
     </p>
     <Button variant="outline" size="sm" data-test="copy-cleared-dismiss" @click="copyCleared = false">
+      {{ t("OK") }}
+    </Button>
+  </div>
+  <div
+    v-if="hotkeysFailed.length > 0 && !hotkeysDismissed"
+    class="flex items-start gap-3 border-b border-border bg-warning-surface px-4 py-3 text-warning"
+    role="alert"
+    data-test="hotkeys-failed"
+  >
+    <div class="flex-1 space-y-1">
+      <p v-for="h in hotkeysFailed" :key="h.action">
+        {{
+          t("The shortcut :shortcut (:action) could not be set up. Another app or the system may be using it.", {
+            shortcut: h.label,
+            action: actionName(h.action),
+          })
+        }}
+      </p>
+    </div>
+    <Button variant="outline" size="sm" data-test="hotkeys-failed-dismiss" @click="hotkeysDismissed = true">
       {{ t("OK") }}
     </Button>
   </div>

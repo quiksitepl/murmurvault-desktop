@@ -1,5 +1,5 @@
-import { flushPromises, mount } from "@vue/test-utils";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { enableAutoUnmount, flushPromises, mount } from "@vue/test-utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 const listeners = new Map<string, (e: { payload: unknown }) => void>();
@@ -34,6 +34,9 @@ const signedIn: SessionStatus = {
   state: "signedIn",
   me: { id: 1, name: "Ada", email: "ada@example.com", locale: "pl", has_passkeys: true, features: [] },
 };
+
+// A mounted App's locale watcher would answer the next test's locale reset.
+enableAutoUnmount(afterEach);
 
 beforeEach(() => {
   invoke.mockReset();
@@ -152,5 +155,24 @@ describe("App", () => {
     expect(invoke).toHaveBeenCalledWith("tray_labels", {
       labels: { open: "Otwórz MurmurVault", lockAll: "Zablokuj wszystkie sejfy", quit: "Zakończ MurmurVault" },
     });
+  });
+
+  it("says which global shortcuts the OS refused, never silently", async () => {
+    backend(signedOut, {
+      probe_status: () => ({
+        probe_build: false,
+        hotkeys: [
+          { action: "autotype", label: "⌃⌘A", accelerator: "Control+Super+A", registered: true, error: null },
+          { action: "palette", label: "⌃⌘K", accelerator: "Control+Super+K", registered: false, error: "taken" },
+        ],
+      }),
+    });
+    const w = mount(App);
+    await flushPromises();
+    const banner = w.get("[data-test=hotkeys-failed]");
+    expect(banner.text()).toContain("⌃⌘K (Search palette)");
+    expect(banner.text()).not.toContain("⌃⌘A");
+    await w.get("[data-test=hotkeys-failed-dismiss]").trigger("click");
+    expect(w.find("[data-test=hotkeys-failed]").exists()).toBe(false);
   });
 });

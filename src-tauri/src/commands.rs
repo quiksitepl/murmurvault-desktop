@@ -204,7 +204,10 @@ mod tests {
     #[test]
     fn release_capability_set_has_no_probe_permissions() {
         let base = json(include_str!("../tauri.conf.json"));
-        assert_eq!(base["app"]["security"]["capabilities"], serde_json::json!(["main"]));
+        assert_eq!(
+            base["app"]["security"]["capabilities"],
+            serde_json::json!(["main", "palette"])
+        );
         let release = json(include_str!("../tauri.release.conf.json"));
         assert!(
             release.get("app").is_none(),
@@ -241,7 +244,39 @@ mod tests {
         assert_eq!(dev["build"]["features"], serde_json::json!(["probe"]));
         assert_eq!(
             dev["app"]["security"]["capabilities"],
-            serde_json::json!(["main", "probe"])
+            serde_json::json!(["main", "palette", "probe"])
         );
+    }
+
+    /// The palette window gets its own commands and the session status (for
+    /// its language), nothing else: no reveal, no entry reads, no probes.
+    #[test]
+    fn palette_capability_is_minimal() {
+        let palette = json(include_str!("../capabilities/palette.json"));
+        assert_eq!(palette["windows"], serde_json::json!(["palette"]));
+        let perms: Vec<&str> = palette["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            perms,
+            [
+                "core:event:allow-listen",
+                "core:event:allow-unlisten",
+                "allow-session-status",
+                "allow-palette-search",
+                "allow-palette-copy",
+                "allow-palette-hide",
+                "allow-palette-open-main",
+            ]
+        );
+        for capability in [
+            include_str!("../capabilities/main.json"),
+            include_str!("../capabilities/probe.json"),
+        ] {
+            assert_eq!(json(capability)["windows"], serde_json::json!(["main"]));
+        }
     }
 }

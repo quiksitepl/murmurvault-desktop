@@ -68,16 +68,11 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
                         emit_result(app, json!({ "ok": false, "error": { "code": code } }));
                     }
                 }
+                // The palette reads which app is in front before it takes
+                // focus, so the read comes first.
                 "palette" => {
+                    crate::palette::toggle(app);
                     announce();
-                    if let Some(window) = app.get_webview_window("main") {
-                        // On Windows, show() + set_focus() make a minimised
-                        // window foreground but leave it minimised (seen on
-                        // Win11 26300), so the palette never appears.
-                        let _ = window.unminimize();
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
                 }
                 _ => announce(),
             }

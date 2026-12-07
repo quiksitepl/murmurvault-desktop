@@ -9,6 +9,9 @@
 //! * [`chord`] decides which global chords are allowed: none that can
 //!   produce a character (Ctrl+Alt = AltGr on Windows, bare ⌥ / ⇧⌥ on macOS), and none the OS
 //!   reserves.
+//! * [`focus`] remembers which app was in front before ours and hands focus
+//!   back to it (the palette).
 
 pub mod autotype;
 pub mod chord;
+pub mod focus;

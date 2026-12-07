@@ -31,7 +31,7 @@ pub const CLIPBOARD_CLEAR_SECS: u64 = 30;
 
 /// The fields of each secret type, in the web's order (murmurvault
 /// `resources/js/vault/secretTypes.ts`), and whether the web masks them.
-fn fields_of(kind: &str) -> &'static [(&'static str, bool)] {
+pub(crate) fn fields_of(kind: &str) -> &'static [(&'static str, bool)] {
     match kind {
         "api_key" => &[("value", true), ("notes", false)],
         "login" => &[
@@ -269,16 +269,49 @@ pub fn vault_entry_copy<R: Runtime>(
     unlock: u64,
     field: String,
 ) -> Result<Copied, CommandError> {
+    copy_field(&app, &vaults, vault, id, &revision, Some(unlock), |record| {
+        fields_of(&record.kind)
+            .iter()
+            .find(|(key, _)| *key == field)
+            .map(|(key, _)| *key)
+            .ok_or_else(|| error("E_VALIDATION"))
+    })
+}
+
+/// The copy behind [`vault_entry_copy`] (see there for the three steps),
+/// also used by the palette. `pick` names the field to copy from the
+/// decrypted record (`E_VALIDATION` when the type has no such field).
+///
+/// `unlock: Some(u)` binds the copy to the unlock a view was read under;
+/// `None` (the palette, which shows no entry view) binds it to the unlock
+/// of its first check: a lock (and any re-unlock) between the steps still
+/// ends it.
+pub(crate) fn copy_field<R: Runtime>(
+    app: &AppHandle<R>,
+    vaults: &Vaults,
+    vault: VaultRef,
+    id: u64,
+    revision: &str,
+    unlock: Option<u64>,
+    pick: impl Fn(&SoftRecord) -> Result<&'static str, CommandError>,
+) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
-    // Whether the copy can still happen: same unlock (not the view of an
-    // earlier one), same revision, field not empty, a value the clipboard
-    // can hold.
+    let bound = std::cell::Cell::new(unlock);
+    // Same unlock as the view (or as the first check), recorded once.
+    let same_unlock = |now: u64| match bound.get() {
+        Some(u) if u != now => Err(CommandError::from(UnlockError::Superseded)),
+        Some(_) => Ok(()),
+        None => {
+            bound.set(Some(now));
+            Ok(())
+        }
+    };
+    // Whether the copy can still happen: same unlock, same revision, field
+    // not empty, a value the clipboard can hold.
     let check = || {
-        with_record(&vaults, vault, id, &revision, |record, now| {
-            if now != unlock {
-                return Err(CommandError::from(UnlockError::Superseded));
-            }
-            let (value, _) = self::field(&record, &field)?;
+        with_record(vaults, vault, id, revision, |record, now| {
+            same_unlock(now)?;
+            let (value, _) = self::field(&record, pick(&record)?)?;
             let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
             if !crate::clipboard::can_hold(value.expose()) {
                 return Err(error("E_CLIPBOARD"));
@@ -301,17 +334,15 @@ pub fn vault_entry_copy<R: Runtime>(
         Some(why) if e == crate::clipboard::E_SUPERSEDED => why,
         _ => error("E_CLIPBOARD"),
     })?;
-    let published = with_record(&vaults, vault, id, &revision, |record, now| {
-        if now != unlock {
-            // Locked (and maybe unlocked again) while the clipboard was taken.
-            return Err(CommandError::from(UnlockError::Superseded));
-        }
-        let (value, _) = self::field(&record, &field)?;
+    let published = with_record(vaults, vault, id, revision, |record, now| {
+        // Locked (and maybe unlocked again) while the clipboard was taken.
+        same_unlock(now)?;
+        let (value, _) = self::field(&record, pick(&record)?)?;
         let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
         copy.publish(
             SecretString::new(value.expose().to_string()),
             CLIPBOARD_CLEAR_SECS,
-            Some((vault, unlock)),
+            Some((vault, now)),
         )
         .map_err(|_| error("E_CLIPBOARD"))
     });

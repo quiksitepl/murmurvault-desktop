@@ -10,6 +10,7 @@ mod entries;
 mod hotkeys;
 mod lock_triggers;
 mod native;
+mod palette;
 #[cfg(feature = "probe")]
 mod platform;
 mod probe_log;
@@ -126,6 +127,10 @@ pub fn run() {
         entries::vault_entry,
         entries::vault_entry_reveal,
         entries::vault_entry_copy,
+        palette::palette_search,
+        palette::palette_copy,
+        palette::palette_hide,
+        palette::palette_open_main,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -156,10 +161,24 @@ pub fn run() {
         entries::vault_entry,
         entries::vault_entry_reveal,
         entries::vault_entry_copy,
+        palette::palette_search,
+        palette::palette_copy,
+        palette::palette_hide,
+        palette::palette_open_main,
     ]);
 
     builder
         .on_window_event(|window, event| match event {
+            // The palette closes when it loses focus (a click elsewhere),
+            // leaving focus where the person put it; its close button and
+            // ⌘W only hide it.
+            tauri::WindowEvent::Focused(false) if window.label() == palette::LABEL => {
+                palette::close(window.app_handle(), false)
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == palette::LABEL => {
+                api.prevent_close();
+                palette::close(window.app_handle(), false);
+            }
             tauri::WindowEvent::Focused(true) => vaults::on_focus(window.app_handle()),
             tauri::WindowEvent::CloseRequested { api, .. } => shell::on_close_requested(window, api),
             _ => {}
@@ -185,6 +204,7 @@ pub fn run() {
             vaults::after_boot(app.handle());
             lock_triggers::start(app.handle());
             shell::init(app.handle()).map_err(|e| format!("tray init failed: {e}"))?;
+            palette::init(app.handle());
             hotkeys::register_defaults(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());
