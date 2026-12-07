@@ -189,6 +189,16 @@ impl Platform for Os {
         None
     }
 
+    fn secure_input_holder(&self) -> Option<i32> {
+        None
+    }
+
+    fn takes_text(&self, _: &Self::Element) -> bool {
+        // Fields drawn inside one window (Chromium, XAML) have no handle of
+        // their own to ask; the focus checks still apply.
+        true
+    }
+
     fn prepare(&self, event: Event) -> Result<Vec<INPUT>, ()> {
         Ok(match event {
             Event::Char(ch) => {

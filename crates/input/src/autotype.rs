@@ -149,6 +149,9 @@ pub enum AbortReason {
     PermissionLost,
     /// The caller no longer wants the keys typed (the vault locked).
     Cancelled,
+    /// A Tab moved focus to something that does not take text (a link, a
+    /// button): the rest of the sequence would land there.
+    NotTextField,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -233,6 +236,12 @@ pub(crate) trait Platform {
     fn modifiers_held(&self) -> bool;
     /// Environment hazards that must stop typing (trust, Secure Input).
     fn hazard(&self) -> Option<AbortReason>;
+    /// macOS: the process holding Secure Input, as the session reports it
+    /// (only a hint: it has been seen naming the wrong process).
+    fn secure_input_holder(&self) -> Option<i32>;
+    /// Whether `element` takes typed text (macOS: its accessibility role).
+    /// `true` where the platform cannot tell.
+    fn takes_text(&self, element: &Self::Element) -> bool;
     /// Builds the key-down/key-up pair for `event`. Runs before the guard so
     /// the guard can be followed by the post with nothing in between.
     fn prepare(&self, event: Event) -> Result<Self::Keys, ()>;
@@ -247,15 +256,21 @@ pub(crate) trait Platform {
 /// target app); the hazard, caller and modifier checks are cheap local
 /// reads, so they run last and Secure Input, a lock or a modifier that
 /// changed during the focus query is still caught right before the post.
+///
+/// `secure_ok`: Secure Input is tolerated while the target app itself holds
+/// it (see [`run`]).
 fn guard<P: Platform>(
     p: &P,
     target: &Focus<P::Window, P::Element>,
     check_modifiers: bool,
+    secure_ok: bool,
     still_wanted: &dyn Fn() -> bool,
 ) -> Result<(), AbortReason> {
     compare(target, p.focus().as_ref())?;
-    if let Some(h) = p.hazard() {
-        return Err(h);
+    match p.hazard() {
+        None => {}
+        Some(AbortReason::SecureInput) if secure_ok && p.secure_input_holder() == Some(target.pid) => {}
+        Some(h) => return Err(h),
     }
     if !still_wanted() {
         return Err(AbortReason::Cancelled);
@@ -307,6 +322,9 @@ fn settle_after_tab<P: Platform>(
         let stable = last.as_ref() == Some(&now);
         let moved = now.element != before.element;
         if stable && (moved || start.elapsed() >= options.tab_settle) {
+            if moved && !p.takes_text(&now.element) {
+                return Err(AbortReason::NotTextField);
+            }
             return Ok(now);
         }
         if start.elapsed() >= options.tab_timeout {
@@ -381,9 +399,17 @@ pub(crate) fn run<P: Platform>(
     if !options.focus_wait.is_zero() {
         wait_for_target(p, &target, options).map_err(|r| aborted(r, 0))?;
     }
+    // Secure Input that the target app turns on for the field our own Tab
+    // moved into (a password field, Chrome and Safari): it was off before
+    // the Tab (every guard so far passed), the app and window are the same,
+    // and the session names the target as the holder. Keys go to the
+    // target's pid only (`CGEventPostToPid`), so they are typed there;
+    // Secure Input held by any other process, or on before the run, still
+    // stops it.
+    let mut secure_ok = false;
     let start = Instant::now();
     loop {
-        guard(p, &target, false, still_wanted).map_err(|r| aborted(r, 0))?;
+        guard(p, &target, false, false, still_wanted).map_err(|r| aborted(r, 0))?;
         if !p.modifiers_held() {
             break;
         }
@@ -397,7 +423,7 @@ pub(crate) fn run<P: Platform>(
         let keys = p
             .prepare(event)
             .map_err(|()| AutoTypeError::Injection { events_posted: posted })?;
-        guard(p, &target, true, still_wanted).map_err(|r| aborted(r, posted))?;
+        guard(p, &target, true, secure_ok, still_wanted).map_err(|r| aborted(r, posted))?;
         p.post(&target, keys)
             .map_err(|()| AutoTypeError::Injection { events_posted: posted })?;
         posted += 1;
@@ -406,13 +432,16 @@ pub(crate) fn run<P: Platform>(
         }
         if event == Event::Tab {
             target = settle_after_tab(p, &target, options).map_err(|r| aborted(r, posted))?;
+            secure_ok = secure_ok
+                || (p.hazard() == Some(AbortReason::SecureInput) && p.secure_input_holder() == Some(target.pid));
         }
     }
     Ok(posted)
 }
 
 /// What the app is about to type into. Deliberately no window title: titles
-/// can carry document names or private data and never leave Rust.
+/// can carry document names or private data and are kept out of reports
+/// and logs ([`Target::title`] is for matching entries only).
 #[derive(Debug, Clone, Serialize)]
 pub struct TargetInfo {
     pub pid: i32,
@@ -561,6 +590,8 @@ mod tests {
         fail_post_at: Option<usize>,
         focus_reads: Cell<usize>,
         calls: RefCell<Vec<&'static str>>,
+        holder: Cell<Option<i32>>,
+        not_text: RefCell<Vec<u32>>,
     }
 
     fn next<T: Clone>(v: &RefCell<Vec<T>>) -> T {
@@ -582,6 +613,8 @@ mod tests {
                 fail_post_at: None,
                 focus_reads: Cell::new(0),
                 calls: RefCell::new(Vec::new()),
+                holder: Cell::new(None),
+                not_text: RefCell::new(Vec::new()),
             }
         }
     }
@@ -602,6 +635,12 @@ mod tests {
         fn hazard(&self) -> Option<AbortReason> {
             self.calls.borrow_mut().push("hazard");
             next(&self.hazard)
+        }
+        fn secure_input_holder(&self) -> Option<i32> {
+            self.holder.get()
+        }
+        fn takes_text(&self, element: &u32) -> bool {
+            !self.not_text.borrow().contains(element)
         }
         fn prepare(&self, e: Event) -> Result<Event, ()> {
             self.calls.borrow_mut().push("prepare");
@@ -683,6 +722,60 @@ mod tests {
                 Event::Char('d'),
                 Event::Enter
             ]
+        );
+    }
+
+    #[test]
+    fn secure_input_the_target_turns_on_after_our_tab_is_typed_through() {
+        let p = Fake::new();
+        *p.focus.borrow_mut() = target_then(4, Some(f(10, 1, 200)));
+        // Off for the wait and "ab" and the Tab; on from the password field.
+        *p.hazard.borrow_mut() = vec![None, None, None, None, Some(AbortReason::SecureInput)];
+        p.holder.set(Some(10));
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("cd"), Step::Enter];
+        assert_eq!(run(&p, &TARGET, events(&steps), fast(), &|| true), Ok(6));
+    }
+
+    #[test]
+    fn secure_input_of_another_app_or_on_before_the_tab_still_stops() {
+        // Another process holds it after the Tab.
+        let p = Fake::new();
+        *p.focus.borrow_mut() = target_then(4, Some(f(10, 1, 200)));
+        *p.hazard.borrow_mut() = vec![None, None, None, None, Some(AbortReason::SecureInput)];
+        p.holder.set(Some(99));
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("cd")];
+        assert_eq!(
+            run(&p, &TARGET, events(&steps), fast(), &|| true),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::SecureInput,
+                events_posted: 3
+            })
+        );
+        // The target holds it, but it was on before the Tab: no key goes out.
+        let p = Fake::new();
+        *p.hazard.borrow_mut() = vec![None, Some(AbortReason::SecureInput)];
+        p.holder.set(Some(10));
+        assert_eq!(
+            run(&p, &TARGET, events(&steps), fast(), &|| true),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::SecureInput,
+                events_posted: 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_tab_onto_something_that_takes_no_text_stops_the_run() {
+        let p = Fake::new();
+        *p.focus.borrow_mut() = target_then(4, Some(f(10, 1, 200)));
+        p.not_text.borrow_mut().push(200);
+        let steps = [Step::Text("ab"), Step::Tab, Step::Text("secret"), Step::Enter];
+        assert_eq!(
+            run(&p, &TARGET, events(&steps), fast(), &|| true),
+            Err(AutoTypeError::Aborted {
+                reason: AbortReason::NotTextField,
+                events_posted: 3
+            })
         );
     }
 

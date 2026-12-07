@@ -190,7 +190,15 @@ const onKeydown = (e: KeyboardEvent) => {
   if (e.key === "Escape") {
     e.preventDefault();
     void paletteHide();
-  } else if (e.key === "Enter" && !e.isComposing && !withMod && !e.altKey && !e.shiftKey) {
+  } else if (
+    e.key === "Enter" &&
+    !e.isComposing &&
+    !withMod &&
+    !e.altKey &&
+    !e.shiftKey &&
+    !(e.target instanceof HTMLButtonElement)
+  ) {
+    // Enter on a focused button (Open System Settings) presses that button.
     e.preventDefault();
     void type();
   } else if (e.key === "ArrowDown") {

@@ -21,12 +21,14 @@
 //! (`palette-closed`).
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use murmurvault_client::types::VaultRef;
 use murmurvault_core::record::SoftRecord;
 use murmurvault_input::focus::{self, Frontmost};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Runtime, State};
+use zeroize::Zeroizing;
 
 use crate::account::CommandError;
 use crate::auto_type::{self, Candidate, ChordOver, Notice, PaletteRun, Picker};
@@ -60,8 +62,9 @@ struct Inner {
     generation: u64,
     /// The app in front before the palette opened (not ours).
     previous: Option<Frontmost>,
-    /// The query it opened with, for a webview that missed `palette-opened`.
-    query: Option<String>,
+    /// The query it opened with, for a webview that missed `palette-opened`
+    /// (auto-type's window title: wiped when replaced).
+    query: Option<Zeroizing<String>>,
     /// The palette window has focus, as its `Focused` events say. Kept here
     /// rather than asked of the window: on Windows the focus sits in the
     /// WebView2 child, and the top-level window reports itself unfocused.
@@ -87,7 +90,7 @@ impl Inner {
         self.open = true;
         self.generation += 1;
         self.previous = previous;
-        self.query = query;
+        self.query = query.map(Zeroizing::new);
         self.generation
     }
 
@@ -114,7 +117,7 @@ impl Inner {
     fn view(&self) -> View {
         View {
             generation: self.generation,
-            query: self.query.clone(),
+            query: self.query.as_deref().cloned(),
             picker: self.picker.is_some(),
             notice: self.notice.clone(),
         }
@@ -180,9 +183,9 @@ pub fn chord_pressed<R: Runtime>(app: &AppHandle<R>) -> ChordOver {
     let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return ChordOver::Nothing;
     };
-    let (open, picking, previous) = {
+    let (open, focused, picking, previous) = {
         let inner = state.slot();
-        (inner.open, inner.picker.is_some(), inner.previous)
+        (inner.open, inner.focused, inner.picker.is_some(), inner.previous)
     };
     if !open {
         ChordOver::Nothing
@@ -190,6 +193,14 @@ pub fn chord_pressed<R: Runtime>(app: &AppHandle<R>) -> ChordOver {
         let _ = window.show();
         let _ = window.set_focus();
         ChordOver::Picker
+    } else if !focused {
+        // Left open without focus (no blur came to close it): the chord was
+        // pressed in another app, which is captured right away as usual.
+        close(app, false);
+        ChordOver::Nothing
+    } else if previous.is_none() {
+        // Opened over MurmurVault itself: nothing to type into; it stays.
+        ChordOver::Palette(None)
     } else {
         close(app, true);
         ChordOver::Palette(previous)
@@ -238,13 +249,19 @@ fn show<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice: Option<No
     };
     let frontmost = focus::frontmost().filter(|f| !f.is_own());
     let picking = picker.is_some();
-    let (view, _replaced) = {
+    let (view, generation, _replaced) = {
         let mut inner = state.slot();
         let previous = if inner.open { inner.previous } else { frontmost };
-        inner.opened(previous, query);
+        let generation = inner.opened(previous, query);
         inner.notice = notice;
-        let replaced = std::mem::replace(&mut inner.picker, picker);
-        (inner.view(), replaced)
+        // An open picker stays through a notice (a palette run that found
+        // the slot busy): only closing the palette drops it.
+        let replaced = if picker.is_some() || !inner.open {
+            std::mem::replace(&mut inner.picker, picker)
+        } else {
+            None
+        };
+        (inner.view(), generation, replaced)
     };
     if picking {
         place_at_cursor(app, &window);
@@ -254,6 +271,31 @@ fn show<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice: Option<No
     let _ = window.show();
     let _ = window.set_focus();
     let _ = app.emit_to(LABEL, OPENED_EVENT, view);
+    if picking {
+        close_unless_focused(app, generation);
+    }
+}
+
+/// How long a picker may wait for focus. One that never gets it (the OS
+/// refused `set_focus`) would never see a blur, and would hold auto-type's
+/// capture and slot until clicked: it closes instead.
+const PICKER_FOCUS: Duration = Duration::from_millis(1500);
+
+fn close_unless_focused<R: Runtime>(app: &AppHandle<R>, generation: u64) {
+    let handle = app.clone();
+    let _ = std::thread::Builder::new().name("palette-focus".into()).spawn(move || {
+        std::thread::sleep(PICKER_FOCUS);
+        let Some(state) = handle.try_state::<Palette>() else {
+            return;
+        };
+        let unfocused = {
+            let inner = state.slot();
+            inner.is_open_as(generation) && !inner.focused
+        };
+        if unfocused {
+            close(&handle, false);
+        }
+    });
 }
 
 /// Just below and right of the cursor (auto-type's picker), kept on the
@@ -613,7 +655,7 @@ mod tests {
         assert!(!inner.focused, "a closed palette is not in front, blur event or not");
         assert!(closed.generation > first, "the close is newer than the opening");
         assert!(!inner.is_open_as(first), "work of a closed opening stops");
-        assert_eq!(inner.query, None);
+        assert!(inner.query.is_none());
         // Blur after Escape: the second close finds nothing to hand back.
         assert_eq!(inner.closed(), None);
         let second = inner.opened(None, None);

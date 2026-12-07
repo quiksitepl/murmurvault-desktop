@@ -24,6 +24,7 @@ const MESSAGES: Record<string, () => string> = {
   OWN_WINDOW: () => t("Auto-type fills other apps. Switch to the app to fill, then press the shortcut."),
   NO_MATCH: () => t("No login matches this window. Search for one, then press Enter to type it."),
   E_NO_TARGET: () => t("There is no app to type into. Open the palette over the app you want to fill."),
+  E_NOTHING_TO_TYPE: () => t("This login has no password, so nothing was typed."),
 };
 
 const REASONS: Record<string, () => string> = {
@@ -34,6 +35,7 @@ const REASONS: Record<string, () => string> = {
   SECURE_INPUT: () => t("Auto-type stopped: secure keyboard entry turned on."),
   PERMISSION_LOST: () => t("Auto-type stopped: the Accessibility permission was removed."),
   CANCELLED: () => t("Auto-type stopped: the vault locked."),
+  NOT_TEXT_FIELD: () => t("Auto-type stopped: Tab moved to something that is not a text field."),
 };
 
 export const noticeMessage = (notice: Notice): string => {

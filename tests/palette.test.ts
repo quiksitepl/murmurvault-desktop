@@ -328,6 +328,12 @@ describe("PaletteApp", () => {
     await flushPromises();
     await w.get("[data-test=palette-allow-accessibility]").trigger("click");
     expect(calls("request_accessibility")).toHaveLength(1);
+    // Enter on the button is the button's, not a type (a login is selected).
+    await w.get("[data-test=palette]").trigger("keydown", { key: "ArrowDown" });
+    await w.get("[data-test=palette-allow-accessibility]").trigger("keydown", { key: "Enter" });
+    expect(calls("palette_autotype")).toEqual([]);
+    await w.get("[data-test=palette]").trigger("keydown", { key: "Enter" });
+    expect(calls("palette_autotype")).toHaveLength(1);
     w.unmount();
   });
 

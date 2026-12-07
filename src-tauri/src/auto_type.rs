@@ -156,7 +156,11 @@ fn candidates(vaults: &Vaults, title: Option<&str>) -> Option<(bool, Vec<Candida
 pub fn on_hotkey<R: Runtime>(app: &AppHandle<R>, announce: impl FnOnce()) {
     let flight = app.state::<AppState>().autotype_flight.clone();
     let worker = match crate::palette::chord_pressed(app) {
-        ChordOver::Picker | ChordOver::Palette(None) => return announce(),
+        ChordOver::Picker => return announce(),
+        ChordOver::Palette(None) => {
+            announce();
+            return crate::palette::open_notice(app, Notice::code("OWN_WINDOW"));
+        }
         ChordOver::Palette(Some(previous)) => {
             let Some(slot) = flight.try_begin() else {
                 return announce();
@@ -216,7 +220,7 @@ fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Tar
         return crate::palette::open_notice(app, Notice::code("OWN_WINDOW"));
     }
     let Some(vaults) = app.try_state::<Vaults>() else {
-        return;
+        return crate::palette::open_notice(app, Notice::code("E_LOCKED"));
     };
     let found = candidates(&vaults, target.title());
     let (any, found) = found.unwrap_or((false, Vec::new()));
@@ -282,16 +286,26 @@ fn type_candidate(
         return Err(Notice::code("E_TOP_SECRET"));
     }
     let (username, password) = crate::entries::login_credentials(vaults, c.vault, c.id, &c.revision, c.unlock)?;
-    let steps = [
-        Step::Text(username.expose()),
-        Step::Tab,
-        Step::Text(password.expose()),
-        Step::Enter,
-    ];
+    let steps = sequence(username.expose(), password.expose())?;
     let still_unlocked = || vaults.keyring.unlocked_at(c.vault, c.unlock);
     let report = autotype::type_sequence(target, &steps, options, &still_unlocked).map_err(|e| Notice::from(&e))?;
     vaults.keyring.touch(c.vault);
     Ok(report)
+}
+
+/// `{USERNAME}{TAB}{PASSWORD}{ENTER}`. No password: nothing is typed (Enter
+/// would submit the form without one). No username: the password goes into
+/// the field the chord was pressed in (a password-only step of a sign-in).
+fn sequence<'a>(username: &'a str, password: &'a str) -> Result<Vec<Step<'a>>, Notice> {
+    if password.is_empty() {
+        return Err(Notice::code("E_NOTHING_TO_TYPE"));
+    }
+    let mut steps = Vec::with_capacity(4);
+    if !username.is_empty() {
+        steps.extend([Step::Text(username), Step::Tab]);
+    }
+    steps.extend([Step::Text(password), Step::Enter]);
+    Ok(steps)
 }
 
 /// What Enter in the palette types into.
@@ -424,6 +438,16 @@ mod tests {
         assert_eq!(*log.borrow(), ["announce"]);
         drop(slot);
         assert!(flight.try_begin().is_some(), "the slot is freed with the run");
+    }
+
+    #[test]
+    fn empty_fields_are_never_typed_blindly() {
+        assert_eq!(
+            sequence("me", "pw").unwrap(),
+            [Step::Text("me"), Step::Tab, Step::Text("pw"), Step::Enter]
+        );
+        assert_eq!(sequence("", "pw").unwrap(), [Step::Text("pw"), Step::Enter]);
+        assert_eq!(sequence("me", ""), Err(Notice::code("E_NOTHING_TO_TYPE")));
     }
 
     #[test]
