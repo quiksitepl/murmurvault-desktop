@@ -50,6 +50,7 @@ fn main() {
         "vault_entry",
         "vault_entry_reveal",
         "vault_entry_copy",
+        "palette_state",
         "palette_search",
         "palette_copy",
         "palette_hide",

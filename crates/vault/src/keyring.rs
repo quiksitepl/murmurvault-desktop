@@ -828,6 +828,14 @@ impl Keyring {
         self.lock_inner().vaults.get(&r).is_some_and(|res| res.unlock == unlock)
     }
 
+    /// The unlock the vault's resident key belongs to (as handed to
+    /// [`Self::open_soft_with`]); `None` when locked. Lets a list shown
+    /// outside an entry view (the palette) tie a later copy to the unlock
+    /// it was shown under.
+    pub fn unlock_of(&self, r: VaultRef) -> Option<u64> {
+        self.live(|inner| inner.vaults.get(&r).map(|res| res.unlock))
+    }
+
     /// Activity in this vault (selection, copy, auto-type) restarts its
     /// idle timer. A vault already past its timeout locks instead: activity
     /// never revives an expired key.

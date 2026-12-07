@@ -269,7 +269,7 @@ pub fn vault_entry_copy<R: Runtime>(
     unlock: u64,
     field: String,
 ) -> Result<Copied, CommandError> {
-    copy_field(&app, &vaults, vault, id, &revision, Some(unlock), |record| {
+    copy_field(&app, &vaults, vault, id, &revision, unlock, &|| true, |record| {
         fields_of(&record.kind)
             .iter()
             .find(|(key, _)| *key == field)
@@ -279,35 +279,36 @@ pub fn vault_entry_copy<R: Runtime>(
 }
 
 /// The copy behind [`vault_entry_copy`] (see there for the three steps),
-/// also used by the palette. `pick` names the field to copy from the
-/// decrypted record (`E_VALIDATION` when the type has no such field).
-///
-/// `unlock: Some(u)` binds the copy to the unlock a view was read under;
-/// `None` (the palette, which shows no entry view) binds it to the unlock
-/// of its first check: a lock (and any re-unlock) between the steps still
-/// ends it.
+/// also used by the palette. `unlock` is the one the list or view asking
+/// was read under: a copy under any other unlock never happens. `pick`
+/// names the field to copy from the decrypted record (`E_VALIDATION` when
+/// the type has no such field). `still_wanted` is asked with every check,
+/// under the locks: false (the palette closed meanwhile) ends the copy with
+/// `E_SUPERSEDED`, the clipboard untouched unless it was already taken.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_field<R: Runtime>(
     app: &AppHandle<R>,
     vaults: &Vaults,
     vault: VaultRef,
     id: u64,
     revision: &str,
-    unlock: Option<u64>,
+    unlock: u64,
+    still_wanted: &dyn Fn() -> bool,
     pick: impl Fn(&SoftRecord) -> Result<&'static str, CommandError>,
 ) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
-    let bound = std::cell::Cell::new(unlock);
-    // Same unlock as the view (or as the first check), recorded once.
-    let same_unlock = |now: u64| match bound.get() {
-        Some(u) if u != now => Err(CommandError::from(UnlockError::Superseded)),
-        Some(_) => Ok(()),
-        None => {
-            bound.set(Some(now));
-            Ok(())
+    let same_unlock = |now: u64| {
+        if now != unlock {
+            return Err(CommandError::from(UnlockError::Superseded));
         }
+        if !still_wanted() {
+            return Err(error(crate::clipboard::E_SUPERSEDED));
+        }
+        Ok(())
     };
-    // Whether the copy can still happen: same unlock, same revision, field
-    // not empty, a value the clipboard can hold.
+    // Whether the copy can still happen: same unlock (not the view of an
+    // earlier one), still wanted, same revision, field not empty, a value
+    // the clipboard can hold.
     let check = || {
         with_record(vaults, vault, id, revision, |record, now| {
             same_unlock(now)?;

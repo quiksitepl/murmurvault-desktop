@@ -18,6 +18,7 @@ import type { PaletteHit, PaletteResults } from "../src/lib/palette";
 const hit = (id: number, name: string, type = "login", tier: "soft" | "top" = "soft"): PaletteHit => ({
   vault: { kind: "private", id: 1 },
   vaultName: "Personal",
+  unlock: 4,
   item: { id, uid: `u${id}`, tier, type, name, createdAt: null, updatedAt: null, revision: `r${id}` },
 });
 
@@ -142,8 +143,8 @@ describe("PaletteApp", () => {
     await root.trigger("keydown", { key: "b", metaKey: true });
     await flushPromises();
     expect(calls("palette_copy")).toEqual([
-      { vault: { kind: "private", id: 1 }, id: 1, revision: "r1", what: "secret" },
-      { vault: { kind: "private", id: 1 }, id: 1, revision: "r1", what: "username" },
+      { vault: { kind: "private", id: 1 }, id: 1, revision: "r1", unlock: 4, what: "secret" },
+      { vault: { kind: "private", id: 1 }, id: 1, revision: "r1", unlock: 4, what: "username" },
     ]);
     // Ctrl is not the copy modifier on macOS.
     await root.trigger("keydown", { key: "c", ctrlKey: true });
@@ -174,8 +175,40 @@ describe("PaletteApp", () => {
     await root.trigger("keydown", { key: "ArrowDown" });
     await root.trigger("keydown", { key: "c", ctrlKey: true });
     await flushPromises();
-    expect(calls("palette_copy")).toEqual([{ vault: { kind: "private", id: 1 }, id: 6, revision: "r6", what: "secret" }]);
+    expect(calls("palette_copy")).toEqual([{ vault: { kind: "private", id: 1 }, id: 6, revision: "r6", unlock: 4, what: "secret" }]);
     expect(w.get("[data-test=palette-error]").text()).toContain("pust");
+    w.unmount();
+  });
+
+  it("catches up when it was opened before it was listening", async () => {
+    let state = { open: true, query: "Mail" as string | null };
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "palette_state") return state;
+      return cmd === "palette_search" ? results : null;
+    });
+    const w = mount(PaletteApp);
+    await flushPromises();
+    expect(calls("palette_search")).toEqual([{ query: "Mail" }]);
+    w.unmount();
+    // Closed: a fresh page asks nothing.
+    state = { open: false, query: null };
+    invoke.mockClear();
+    mount(PaletteApp).unmount();
+    await flushPromises();
+    expect(calls("palette_search")).toEqual([]);
+  });
+
+  it("drops the listed hits when a search fails", async () => {
+    const w = await mountOpen();
+    expect(w.findAll("[data-test=palette-hit]")).toHaveLength(3);
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "palette_search") throw { code: "E_CACHE", status: 0, message: null };
+      return null;
+    });
+    await w.get("[data-test=palette-query]").setValue("x");
+    await flushPromises();
+    expect(w.findAll("[data-test=palette-hit]")).toHaveLength(0);
+    expect(w.find("[data-test=palette-error]").exists()).toBe(true);
     w.unmount();
   });
 

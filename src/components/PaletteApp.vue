@@ -12,6 +12,7 @@ import {
   paletteHide,
   paletteOpenMain,
   paletteSearch,
+  paletteState,
   type Standing,
 } from "../lib/palette";
 import { typeOf } from "../lib/secretTypes";
@@ -56,7 +57,10 @@ const search = async () => {
     );
     active.value = Math.min(active.value, Math.max(hits.value.length - 1, 0));
   } catch (e) {
-    if (alive && open.value && mine === asked) error.value = errorMessage(e);
+    if (!alive || !open.value || mine !== asked) return;
+    // Nothing from an earlier answer stays listed (or copyable) under this query.
+    hits.value = [];
+    error.value = errorMessage(e);
   }
 };
 
@@ -77,6 +81,16 @@ const reset = () => {
   active.value = 0;
   error.value = null;
   copying.value = false;
+};
+
+const opened = (q: string | null) => {
+  open.value = true;
+  void useAccountLanguage();
+  setQuery(q ?? "");
+  void nextTick(() => {
+    input.value?.focus();
+    input.value?.select();
+  });
 };
 
 const useAccountLanguage = async () => {
@@ -106,7 +120,7 @@ const copy = async (what: CopyWhat) => {
   error.value = null;
   try {
     // On success Rust closes the palette (`palette-closed` resets it).
-    await paletteCopy(hit.vault, hit.item.id, hit.item.revision, what);
+    await paletteCopy(hit.vault, hit.item.id, hit.item.revision, hit.unlock, what);
   } catch (e) {
     if (alive && open.value) error.value = errorMessage(e);
   } finally {
@@ -141,22 +155,15 @@ onMounted(async () => {
     if (alive) unlisteners.push(off);
     else off();
   };
-  await listen(
-    onPaletteOpened((q) => {
-      open.value = true;
-      void useAccountLanguage();
-      setQuery(q ?? "");
-      void nextTick(() => {
-        input.value?.focus();
-        input.value?.select();
-      });
-    }),
-  );
+  await listen(onPaletteOpened(opened));
   await listen(onPaletteClosed(reset));
   // Locks, unlocks, syncs and sign-outs change what can be found.
   await listen(onKeyringChanged(() => void search()));
   await listen(onVaultsChanged(() => void search()));
   await listen(onSessionChanged(() => void search()));
+  // Opened before this page was listening (right after launch): catch up.
+  const state = await paletteState().catch(() => null);
+  if (alive && state?.open && !open.value) opened(state.query);
 });
 onBeforeUnmount(() => {
   alive = false;

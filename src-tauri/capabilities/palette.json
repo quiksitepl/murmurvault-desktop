@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "palette",
-  "description": "Palette window, every build: search unlocked vaults, copy from a hit (the value never enters the webview), close, open the main window, and the session status for its language. Nothing else: no vault management, no reveal, no probes.",
+  "description": "Palette window, every build: its open state, search unlocked vaults, copy from a hit (the value never enters the webview), close, open the main window, and the session status for its language. Nothing else: no vault management, no reveal, no probes.",
   "windows": [
     "palette"
   ],
@@ -9,6 +9,7 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-session-status",
+    "allow-palette-state",
     "allow-palette-search",
     "allow-palette-copy",
     "allow-palette-hide",

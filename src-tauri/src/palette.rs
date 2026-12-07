@@ -41,11 +41,45 @@ const LIMIT: usize = 200;
 /// Longest query searched; anything longer is cut.
 const MAX_QUERY_CHARS: usize = 256;
 
+/// The palette's state, kept free of windows for tests.
 #[derive(Default)]
 struct Inner {
     open: bool,
+    /// Bumped on every open and close: work started while the palette was
+    /// open (a copy) checks it is still the same opening.
+    generation: u64,
     /// The app in front before the palette opened (not ours).
     previous: Option<Frontmost>,
+    /// The query it opened with, for a webview that missed `palette-opened`.
+    query: Option<String>,
+}
+
+impl Inner {
+    /// Opens it; the generation of this opening.
+    fn opened(&mut self, previous: Option<Frontmost>, query: Option<String>) -> u64 {
+        self.open = true;
+        self.generation += 1;
+        self.previous = previous;
+        self.query = query;
+        self.generation
+    }
+
+    /// Closes it: where focus may go back to. `None` when it was not open
+    /// (a second close does nothing).
+    fn closed(&mut self) -> Option<Option<Frontmost>> {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        self.generation += 1;
+        self.query = None;
+        Some(self.previous.take())
+    }
+
+    /// Still the opening `generation`.
+    fn is_open_as(&self, generation: u64) -> bool {
+        self.open && self.generation == generation
+    }
 }
 
 /// Whether the palette is open and where focus goes back to.
@@ -62,31 +96,33 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
     app.manage(Palette::default());
 }
 
-/// The palette chord: open the palette, or close it (focus back to the
-/// previous app) when it is already open.
+/// The palette chord: open the palette; when it is open and in front, close
+/// it (focus back to the previous app); when it is open but something else
+/// took focus without closing it (Windows' foreground lock can refuse
+/// `set_focus`), bring it to the front again.
 pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
-    let Some(state) = app.try_state::<Palette>() else {
+    let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return;
     };
-    if state.slot().open {
+    let open = state.slot().open;
+    if !open {
+        open_with(app, None);
+    } else if window.is_focused().unwrap_or(false) {
         close(app, true);
     } else {
-        open(app, None);
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 
 /// Open the palette with `query` (or empty). The app in front is read
 /// first, before the palette takes focus.
-pub fn open<R: Runtime>(app: &AppHandle<R>, query: Option<String>) {
+pub fn open_with<R: Runtime>(app: &AppHandle<R>, query: Option<String>) {
     let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return;
     };
     let previous = focus::frontmost().filter(|f| !f.is_own());
-    {
-        let mut inner = state.slot();
-        inner.open = true;
-        inner.previous = previous;
-    }
+    state.slot().opened(previous, query.clone());
     place_under_cursor(app, &window);
     let _ = window.show();
     let _ = window.set_focus();
@@ -111,45 +147,60 @@ fn place_under_cursor<R: Runtime>(app: &AppHandle<R>, window: &tauri::WebviewWin
 }
 
 /// Close the palette. With `restore`, focus goes back to the app that was
-/// in front before it opened (Escape, the chord, a copy); without, focus
-/// stays wherever the person put it (the palette lost focus).
+/// in front before it opened (Escape, the chord, a copy), but only while
+/// the palette itself is in front: Windows lets only the foreground process
+/// hand the foreground on. Without, focus stays wherever the person put it
+/// (the palette lost focus).
 pub fn close<R: Runtime>(app: &AppHandle<R>, restore: bool) {
     let Some(state) = app.try_state::<Palette>() else {
         return;
     };
-    let previous = {
-        let mut inner = state.slot();
-        if !inner.open {
-            return;
-        }
-        inner.open = false;
-        inner.previous.take()
+    let Some(previous) = state.slot().closed() else {
+        return;
     };
     let _ = app.emit_to(LABEL, CLOSED_EVENT, ());
     let handle = app.clone();
     // On the main thread (AppKit), in this order: the previous app comes
-    // back while the palette still has focus (Windows lets only the
-    // foreground process hand the foreground on), then the palette hides.
+    // back while the palette still has focus, then the palette hides.
     let _ = app.run_on_main_thread(move || {
+        let window = handle.get_webview_window(LABEL);
+        let in_front = window.as_ref().and_then(|w| w.is_focused().ok()).unwrap_or(false);
+        let restore = restore && in_front;
         let restored = restore && previous.is_some_and(|p| p.restore());
-        if let Some(window) = handle.get_webview_window(LABEL) {
+        if let Some(window) = window {
             let _ = window.hide();
         }
-        // macOS: nothing to go back to and no window of ours showing: hide
+        // macOS: nothing to go back to and no window of ours on screen: hide
         // the app, so the system activates the app that was in front.
         #[cfg(target_os = "macos")]
         if restore && !restored {
-            let main_visible = handle
+            let main_on_screen = handle
                 .get_webview_window("main")
-                .and_then(|w| w.is_visible().ok())
-                .unwrap_or(false);
-            if !main_visible {
+                .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+            if !main_on_screen {
                 let _ = handle.hide();
             }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = restored;
     });
+}
+
+/// Whether the palette is open, and the query it opened with: for a
+/// webview that loaded after `palette-opened` was sent.
+#[derive(Debug, Serialize)]
+pub struct PaletteState {
+    pub open: bool,
+    pub query: Option<String>,
+}
+
+#[tauri::command]
+pub fn palette_state(palette: State<'_, Palette>) -> PaletteState {
+    let inner = palette.slot();
+    PaletteState {
+        open: inner.open,
+        query: inner.query.clone(),
+    }
 }
 
 /// Where a search stands.
@@ -167,6 +218,9 @@ pub enum Standing {
 pub struct PaletteHit {
     pub vault: VaultRef,
     pub vault_name: String,
+    /// The unlock the hit was found under: a copy from it happens only
+    /// under that same unlock.
+    pub unlock: u64,
     pub item: ItemView,
 }
 
@@ -182,10 +236,16 @@ pub struct PaletteResults {
 /// unlocked by a hit.
 #[tauri::command]
 pub fn palette_search(vaults: State<'_, Vaults>, query: String) -> PaletteResults {
-    let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
+    let query = clip(&query);
     let found = decrypted_read(&vaults, |keyring| {
-        let any = !keyring.unlocked().is_empty();
-        (any, keyring.search(&query, LIMIT))
+        let unlocked = keyring.unlocked();
+        let any = !unlocked.is_empty();
+        let hits: Vec<_> = keyring
+            .search(&query, LIMIT)
+            .into_iter()
+            .filter_map(|(r, item)| Some((r, keyring.unlock_of(r)?, item)))
+            .collect();
+        (any, hits)
     });
     let Some((any, found)) = found else {
         return PaletteResults {
@@ -212,13 +272,19 @@ pub fn palette_search(vaults: State<'_, Vaults>, query: String) -> PaletteResult
         standing: Standing::Ready,
         hits: found
             .iter()
-            .map(|(vault, item)| PaletteHit {
+            .map(|(vault, unlock, item)| PaletteHit {
                 vault: *vault,
                 vault_name: name_of(*vault),
+                unlock: *unlock,
                 item: item.into(),
             })
             .collect(),
     }
+}
+
+/// The query as searched: at most `MAX_QUERY_CHARS` characters.
+fn clip(query: &str) -> String {
+    query.chars().take(MAX_QUERY_CHARS).collect()
 }
 
 /// What a palette copy takes from the entry.
@@ -250,18 +316,39 @@ fn pick(record: &SoftRecord, what: CopyWhat) -> Result<&'static str, CommandErro
 /// Copy from a hit as sensitive, the value never in a webview, then close
 /// the palette and hand focus back (the person pastes there). The same
 /// checks as a copy from the entry view (`entries::copy_field`), bound to
-/// the unlock the copy starts under.
+/// the unlock the hit was found under (`PaletteHit::unlock`) and to this
+/// opening of the palette: closing it (Escape, a click elsewhere) while
+/// the copy waits for the clipboard ends the copy.
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub fn palette_copy<R: Runtime>(
     app: AppHandle<R>,
     vaults: State<'_, Vaults>,
+    palette: State<'_, Palette>,
     vault: VaultRef,
     id: u64,
     revision: String,
+    unlock: u64,
     what: CopyWhat,
 ) -> Result<Copied, CommandError> {
-    let copied = entries::copy_field(&app, &vaults, vault, id, &revision, None, |record| pick(record, what))?;
-    close(&app, true);
+    let generation = {
+        let inner = palette.slot();
+        if !inner.open {
+            return Err(CommandError {
+                code: crate::clipboard::E_SUPERSEDED,
+                status: 0,
+                message: None,
+            });
+        }
+        inner.generation
+    };
+    let wanted = || palette.slot().is_open_as(generation);
+    let copied = entries::copy_field(&app, &vaults, vault, id, &revision, unlock, &wanted, |record| {
+        pick(record, what)
+    })?;
+    if wanted() {
+        close(&app, true);
+    }
     Ok(copied)
 }
 
@@ -305,6 +392,49 @@ mod tests {
         assert_eq!(username("login"), Ok("username"));
         assert_eq!(username("api_key"), Err("E_VALIDATION"));
         assert_eq!(username("secure_note"), Err("E_VALIDATION"));
+    }
+
+    #[test]
+    fn opening_and_closing() {
+        let mut inner = Inner::default();
+        assert_eq!(inner.closed(), None, "closing a closed palette does nothing");
+        let previous = Frontmost::for_tests(42);
+        let first = inner.opened(Some(previous), Some("title".into()));
+        assert!(inner.is_open_as(first));
+        assert_eq!(inner.query.as_deref(), Some("title"));
+        assert_eq!(inner.closed(), Some(Some(previous)));
+        assert!(!inner.is_open_as(first), "work of a closed opening stops");
+        assert_eq!(inner.query, None);
+        // Blur after Escape: the second close finds nothing to hand back.
+        assert_eq!(inner.closed(), None);
+        let second = inner.opened(None, None);
+        assert!(!inner.is_open_as(first), "nor does it resume in a later opening");
+        assert!(inner.is_open_as(second));
+        assert_eq!(inner.closed(), Some(None));
+    }
+
+    #[test]
+    fn queries_are_clipped() {
+        assert_eq!(clip("ab"), "ab");
+        assert_eq!(clip(&"ą".repeat(300)).chars().count(), MAX_QUERY_CHARS);
+    }
+
+    /// The window's page exists and Vite builds it: a missing input would
+    /// ship a blank palette.
+    #[test]
+    fn palette_page_is_built() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let url = conf["app"]["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["label"] == LABEL)
+            .and_then(|w| w["url"].as_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(url, "palette.html");
+        assert!(include_str!("../../palette.html").contains("/src/palette.ts"));
+        assert!(include_str!("../../vite.config.ts").contains(r#"resolve(__dirname, "palette.html")"#));
     }
 
     #[test]

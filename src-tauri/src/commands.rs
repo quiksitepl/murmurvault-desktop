@@ -266,6 +266,7 @@ mod tests {
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
                 "allow-session-status",
+                "allow-palette-state",
                 "allow-palette-search",
                 "allow-palette-copy",
                 "allow-palette-hide",
