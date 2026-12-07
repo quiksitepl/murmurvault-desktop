@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { needsPermission, noticeMessage } from "../lib/autotype";
 import { errorMessage } from "../lib/errors";
 import { pickLocale, setLocale, t } from "../lib/i18n";
@@ -56,6 +56,12 @@ const picker = ref(false);
 const waiting = ref(false);
 /** Unlocked here with auto-type waiting: Rust is matching the window (and may type or reopen). */
 const resuming = ref(false);
+/**
+ * An unlock started here is running. The unlock stays mounted until it answers, even when the
+ * keyring event's search lands first: its answer is what resumes auto-type.
+ */
+const unlockBusy = ref(false);
+const root = ref<HTMLElement | null>(null);
 const notice = ref<Notice | null>(null);
 const input = ref<HTMLInputElement | null>(null);
 const list = ref<HTMLElement | null>(null);
@@ -70,7 +76,7 @@ const unlisteners: Array<() => void> = [];
 
 const selected = computed(() => hits.value[active.value] ?? null);
 /** Nothing unlocked (or auto-type is going on after an unlock): the unlock replaces the search. */
-const unlocking = computed(() => standing.value === "locked" || resuming.value);
+const unlocking = computed(() => standing.value === "locked" || resuming.value || unlockBusy.value);
 /** The hits are listed (and the list keys act). */
 const listing = computed(() => standing.value === "ready" && !resuming.value);
 
@@ -115,8 +121,17 @@ const reset = () => {
   picker.value = false;
   waiting.value = false;
   resuming.value = false;
+  unlockBusy.value = false;
   notice.value = null;
 };
+
+// The keys live on the root: focus must stay inside the palette when the unlock leaves.
+watch(resuming, (r) => {
+  if (r) void nextTick(() => root.value?.focus());
+});
+watch(unlocking, (u) => {
+  if (!u && open.value) void nextTick(() => input.value?.focus());
+});
 
 const opened = (view: PaletteView) => {
   // A late event or state answer for an opening already handled (or closed).
@@ -204,6 +219,8 @@ const type = async () => {
  */
 const unlocked = async () => {
   const mine = copies;
+  // The unlock answered; the resume (if any) holds the screen from here.
+  unlockBusy.value = false;
   if (waiting.value) resuming.value = true;
   try {
     await paletteResume(seen);
@@ -285,7 +302,9 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="flex h-full flex-col overflow-hidden border border-border bg-background"
+    ref="root"
+    tabindex="-1"
+    class="flex h-full flex-col overflow-hidden border border-border bg-background outline-none"
     data-test="palette"
     @keydown="onKeydown"
   >
@@ -344,7 +363,12 @@ onBeforeUnmount(() => {
     <p v-else-if="resuming" class="m-auto p-6 text-center text-muted-foreground" data-test="palette-resuming">
       {{ t("Unlocked. Looking for a login for this window…") }}
     </p>
-    <PaletteUnlock v-else-if="unlocking" :waiting="waiting" @unlocked="unlocked" />
+    <PaletteUnlock
+      v-else-if="unlocking"
+      :waiting="waiting"
+      @unlocked="unlocked"
+      @busy="(b: boolean) => (unlockBusy = b)"
+    />
 
     <ul
       v-else

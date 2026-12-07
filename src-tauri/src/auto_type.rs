@@ -35,7 +35,6 @@ use murmurvault_input::focus::Frontmost;
 use murmurvault_vault::index::{self, Tier};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
-use zeroize::Zeroizing;
 
 use crate::account::CommandError;
 use crate::entries::Typed;
@@ -257,49 +256,51 @@ pub struct Waiting {
     slot: FlightGuard,
 }
 
-impl Waiting {
-    /// The captured window title (a copy, wiped when dropped).
-    pub fn title(&self) -> Option<Zeroizing<String>> {
-        self.target.title().map(|t| Zeroizing::new(t.to_string()))
-    }
-}
-
 /// An unlock in the palette succeeded (`palette_resume`). When the palette,
 /// still at opening `generation`, holds a chord's capture waiting for it,
-/// the captured title is matched now and the run goes on as the chord's:
-/// one match is typed, several are offered in the picker, none opens the
-/// search with the title. The palette's focus is waited for first (an OS
-/// prompt just had it): only a palette in front hands focus back to the
-/// captured app, and the typing waits for that app's field to be in front
-/// again ([`type_picked`]). Still nothing unlocked (a lock overtook the
-/// unlock): it keeps waiting.
+/// the run goes on as the chord's: one match is typed, several are offered
+/// in the picker, none opens the search with the title.
+///
+/// The captured window's title is read again for this: an unlock may take
+/// a while, and the page may have changed meanwhile. The palette's focus is
+/// waited for first (an OS prompt just had it): only a palette in front
+/// hands focus back to the captured app, and the typing waits for that
+/// app's field to be in front again ([`type_picked`]). Still nothing
+/// unlocked (a lock overtook the unlock): it keeps waiting. The capture is
+/// out of the palette while this decides; a palette closed or reopened
+/// meanwhile drops it (and frees the slot).
 pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
-    let Some(title) = crate::palette::waiting_title(app, generation) else {
-        return;
-    };
-    let handle = app.clone();
-    let found = tauri::async_runtime::spawn_blocking(move || {
-        crate::palette::wait_for_focus(&handle, generation);
-        let vaults = handle.try_state::<Vaults>()?;
-        candidates(&vaults, title.as_deref().map(String::as_str))
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some((true, found)) = found else {
-        return;
-    };
     let Some(waiting) = crate::palette::take_waiting(app, generation) else {
         return;
     };
-    match decide(true, found) {
-        Decision::Unlock => {}
+    let handle = app.clone();
+    let decided = tauri::async_runtime::spawn_blocking(move || {
+        crate::palette::wait_for_focus(&handle, generation);
+        let title = waiting.target.title_now();
+        let found = handle
+            .try_state::<Vaults>()
+            .and_then(|vaults| candidates(&vaults, title.as_deref().map(String::as_str)));
+        let decision = match found {
+            Some((any, found)) => decide(any, found),
+            None => Decision::Unlock,
+        };
+        (waiting, title, decision)
+    })
+    .await;
+    let Ok((waiting, title, decision)) = decided else {
+        return;
+    };
+    match decision {
+        Decision::Unlock => crate::palette::put_back(app, generation, waiting),
         Decision::Search => {
-            let title = waiting.target.title().map(str::to_string);
+            let title = title.as_deref().cloned();
             crate::palette::search_as(app, generation, title, Notice::code("NO_MATCH"));
         }
         Decision::Type(c) => {
-            crate::palette::close(app, true);
+            // Closed or reopened meanwhile: nothing is typed.
+            if !crate::palette::close_as(app, generation, true) {
+                return;
+            }
             let handle = app.clone();
             let spawned = std::thread::Builder::new().name("autotype".into()).spawn(move || {
                 let Waiting { target, slot: _slot } = waiting;

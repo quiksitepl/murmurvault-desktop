@@ -502,6 +502,53 @@ describe("PaletteApp unlock", () => {
     w.unmount();
   });
 
+  it("keeps the keys working: focus goes to the search after an unlock, to the palette while resuming", async () => {
+    quick = { method: "touchId", available: false, enrolled: [] };
+    const w = await open();
+    await w.get("[data-test=palette-unlock-passphrase]").setValue("pw");
+    await w.get("[data-test=palette-unlock-form]").trigger("submit");
+    await flushPromises();
+    expect(document.activeElement).toBe(w.get("[data-test=palette-query]").element);
+    w.unmount();
+
+    let decided: (v: unknown) => void = () => {};
+    resume = () => new Promise((r) => (decided = r));
+    results = { standing: "locked", hits: [] };
+    const v = await open({ waiting: true });
+    await v.get("[data-test=palette-unlock-passphrase]").setValue("pw");
+    await v.get("[data-test=palette-unlock-form]").trigger("submit");
+    await flushPromises();
+    expect(v.find("[data-test=palette-resuming]").exists()).toBe(true);
+    expect(document.activeElement).toBe(v.get("[data-test=palette]").element);
+    // Escape still closes.
+    await v.get("[data-test=palette]").trigger("keydown", { key: "Escape" });
+    expect(calls("palette_hide")).toHaveLength(1);
+    decided(null);
+    await flushPromises();
+    v.unmount();
+  });
+
+  it("resumes auto-type even when the keyring event's search lands before the unlock answers", async () => {
+    let answer: () => void = () => {};
+    unlock = () => new Promise((r) => (answer = () => r(null)));
+    quick = { method: "touchId", available: false, enrolled: [] };
+    const w = await open({ waiting: true });
+    await w.get("[data-test=palette-unlock-passphrase]").setValue("pw");
+    await w.get("[data-test=palette-unlock-form]").trigger("submit");
+    await flushPromises();
+    // Rust announces the unlock first; the search now finds entries.
+    results = { standing: "ready", hits: [hit(1, "GitHub")] };
+    emit("keyring-changed", { what: "unlocked", vault: { kind: "private", id: 1 } });
+    await flushPromises();
+    // No hit to type yet: the unlock is still waiting for its answer.
+    expect(w.find("[data-test=palette-hit]").exists()).toBe(false);
+    expect(w.find("[data-test=palette-unlock]").exists()).toBe(true);
+    answer();
+    await flushPromises();
+    expect(calls("palette_resume")).toEqual([{ generation: 1 }]);
+    w.unmount();
+  });
+
   it("forgets an unlock answer from an earlier opening", async () => {
     let finish: () => void = () => {};
     unlock = () =>

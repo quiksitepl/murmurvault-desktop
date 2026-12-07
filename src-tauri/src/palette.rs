@@ -323,14 +323,16 @@ pub fn search_as<R: Runtime>(app: &AppHandle<R>, generation: u64, query: Option<
     show_as(app, Some(generation), query, Some(notice), None);
 }
 
-/// The window title of the capture the palette holds for an unlock, while
-/// it is still at opening `generation`. `None`: it holds none.
-pub fn waiting_title<R: Runtime>(app: &AppHandle<R>, generation: u64) -> Option<Option<Zeroizing<String>>> {
-    let state = app.try_state::<Palette>()?;
-    let inner = state.slot();
-    match &inner.held {
-        Some(Held::Unlock(waiting)) if inner.is_open_as(generation) => Some(waiting.title()),
-        _ => None,
+/// Give back a capture taken with [`take_waiting`] (still nothing to type
+/// with), while the palette is still at opening `generation` and holds
+/// nothing else; otherwise it is dropped and its slot freed.
+pub fn put_back<R: Runtime>(app: &AppHandle<R>, generation: u64, waiting: Waiting) {
+    let Some(state) = app.try_state::<Palette>() else {
+        return;
+    };
+    let mut inner = state.slot();
+    if inner.is_open_as(generation) && inner.held.is_none() {
+        inner.held = Some(Held::Unlock(waiting));
     }
 }
 
@@ -453,24 +455,41 @@ pub fn prompt<R: Runtime>(window: &WebviewWindow<R>) -> Option<Prompting<R>> {
 }
 
 impl<R: Runtime> Drop for Prompting<R> {
+    /// On the main thread, after the window events already queued: a blur
+    /// the prompt caused but that arrives after the prompt ended (one that
+    /// failed at once) still finds the prompt flag set.
     fn drop(&mut self) {
-        let Some(state) = self.app.try_state::<Palette>() else {
-            return;
-        };
-        let generation = {
-            let mut inner = state.slot();
-            // Closed meanwhile: `closed` already cleared it.
-            if !(inner.open && std::mem::take(&mut inner.prompting)) {
-                return;
-            }
-            inner.generation
-        };
-        if let Some(window) = self.app.get_webview_window(LABEL) {
-            let _ = window.show();
-            let _ = window.set_focus();
+        let app = self.app.clone();
+        let ended = move || prompt_ended(&app);
+        if self.app.run_on_main_thread(ended.clone()).is_err() {
+            ended();
         }
-        close_unless_focused(&self.app, generation);
     }
+}
+
+fn prompt_ended<R: Runtime>(app: &AppHandle<R>) {
+    let Some(state) = app.try_state::<Palette>() else {
+        return;
+    };
+    let generation = {
+        let inner = state.slot();
+        // Closed meanwhile: `closed` already cleared it.
+        if !(inner.open && inner.prompting) {
+            return;
+        }
+        inner.generation
+    };
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    {
+        let mut inner = state.slot();
+        if inner.is_open_as(generation) {
+            inner.prompting = false;
+        }
+    }
+    close_unless_focused(app, generation);
 }
 
 /// How long a palette holding auto-type's capture (or back from an OS
@@ -536,11 +555,28 @@ fn place_under_cursor<R: Runtime>(app: &AppHandle<R>, window: &tauri::WebviewWin
 /// hand the foreground on. Without, focus stays wherever the person put it
 /// (the palette lost focus).
 pub fn close<R: Runtime>(app: &AppHandle<R>, restore: bool) {
+    close_if(app, restore, None);
+}
+
+/// [`close`], only while the palette is still at opening `generation`.
+/// Whether it closed it.
+pub fn close_as<R: Runtime>(app: &AppHandle<R>, generation: u64, restore: bool) -> bool {
+    close_if(app, restore, Some(generation))
+}
+
+fn close_if<R: Runtime>(app: &AppHandle<R>, restore: bool, only: Option<u64>) -> bool {
     let Some(state) = app.try_state::<Palette>() else {
-        return;
+        return false;
     };
-    let Some(closed) = state.slot().closed() else {
-        return;
+    let closed = {
+        let mut inner = state.slot();
+        if only.is_some_and(|g| !inner.is_open_as(g)) {
+            return false;
+        }
+        inner.closed()
+    };
+    let Some(closed) = closed else {
+        return false;
     };
     let _ = app.emit_to(
         LABEL,
@@ -572,6 +608,7 @@ pub fn close<R: Runtime>(app: &AppHandle<R>, restore: bool) {
         #[cfg(not(target_os = "macos"))]
         let _ = restored;
     });
+    true
 }
 
 /// Whether the palette is open, and what it shows: for a webview that

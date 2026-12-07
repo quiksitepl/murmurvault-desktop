@@ -24,7 +24,8 @@ import TextInput from "../ui/TextInput.vue";
  */
 
 const props = defineProps<{ waiting: boolean }>();
-const emit = defineEmits<{ unlocked: [] }>();
+/** `busy`: an unlock is running (the palette keeps this mounted until it answers). */
+const emit = defineEmits<{ unlocked: []; busy: [boolean] }>();
 
 const lists = ref<VaultLists | null>(null);
 const quick = ref<QuickStatus | null>(null);
@@ -77,6 +78,8 @@ const load = async () => {
   }
 };
 
+watch(busy, (b) => emit("busy", b));
+
 // Another vault, another form: never carry a typed passphrase across.
 watch(chosenKey, () => {
   passphrase.value = "";
@@ -127,6 +130,8 @@ onMounted(async () => {
   if (alive) focusFirst();
 });
 onBeforeUnmount(() => {
+  // Whatever still runs answers to no one now.
+  if (busy.value) emit("busy", false);
   alive = false;
   passphrase.value = "";
   off?.();
