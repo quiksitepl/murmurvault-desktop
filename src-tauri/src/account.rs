@@ -96,13 +96,19 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         // The installation's own record of its token: a token the OS store
         // kept through an app reset or reinstall is wiped, not restored.
         .with_token_record(data_dir.join(format!("token-record@{local_slot}")))
-        .with_revoke_flag(data_dir.join(format!("revoke-pending@{local_slot}")));
+        .with_revoke_flag(data_dir.join(format!("revoke-pending@{local_slot}")))
+        // A freeze or a refused version outlives a restart (offline too).
+        .with_restrictions(
+            data_dir.join(format!("frozen@{local_slot}")),
+            data_dir.join(format!("upgrade-required@{local_slot}")),
+        );
     let api = Arc::new(ApiClient::new(env)?);
     let session = Arc::new(Session::new(api, store, marker));
 
     let handle = app.clone();
     session.set_on_change(move |status| {
         let _ = handle.emit(SESSION_EVENT, status);
+        crate::unlock::on_session_change(&handle, status);
     });
     #[cfg(feature = "probe")]
     if std::env::var_os("MURMURVAULT_PROBE_TOKEN_STORE").is_some() {

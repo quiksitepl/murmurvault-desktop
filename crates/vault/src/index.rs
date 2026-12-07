@@ -1,0 +1,406 @@
+//! The decrypted metadata of an unlocked vault (plan Q11): name, type, and
+//! for logins the username and the URL's host, so the list, search, the
+//! palette and auto-type matching work without decrypting again. RAM only,
+//! never on disk; it lives inside the vault's keyring slot, so a lock drops
+//! it together with the key. Field values (passwords, notes, codes) are not
+//! kept: they are decrypted on demand when an entry is opened or copied.
+
+use murmurvault_client::types::{ApiSecret, SecretPayload, VaultRef, VaultState};
+use murmurvault_core::keys::Key32;
+use murmurvault_core::record::{SecretString, SoftRecord, TopMeta};
+use murmurvault_core::team::{self, EntryKeys, MemberScope, TeamKeyContext};
+use murmurvault_core::{private, Cipher, CryptoError};
+use serde::Serialize;
+
+/// The secret types the web knows. Rows of any other type are skipped
+/// (like the web and mobile).
+pub const SECRET_TYPES: [&str; 4] = ["api_key", "login", "recovery_codes", "secure_note"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    Soft,
+    Top,
+}
+
+/// One decrypted list entry.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub id: u64,
+    pub uid: String,
+    pub tier: Tier,
+    pub kind: String,
+    pub name: SecretString,
+    /// Logins only (soft tier: top values stay sealed until a reveal).
+    pub username: Option<SecretString>,
+    pub url_host: Option<SecretString>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    /// Folded name and username for search, computed once (and wiped with
+    /// the item): searching never leaves folded copies on the heap.
+    folded: SecretString,
+    folded_username: Option<SecretString>,
+}
+
+/// A vault's decrypted list.
+#[derive(Debug, Default)]
+pub struct VaultIndex {
+    pub items: Vec<Item>,
+    /// Rows that did not decrypt or have an unknown type (not shown, like
+    /// the web).
+    pub skipped: usize,
+}
+
+/// The member's keys for a team vault, on the heap. Not inlined: the
+/// temporaries it leaves are below the caller's frame, for
+/// [`crate::locked::wipe_stack`].
+#[inline(never)]
+fn open_team(
+    key: &Key32,
+    r: VaultRef,
+    t: &murmurvault_client::types::TeamDetails,
+) -> Result<Box<TeamKeyContext>, CryptoError> {
+    let scope = if t.member.scope == "vault" {
+        MemberScope::Vault
+    } else {
+        MemberScope::Selected
+    };
+    let seed = t.member.identity_seed_wrapped.as_deref().ok_or(CryptoError::NoKey)?;
+    Ok(Box::new(team::open_team_keys(
+        key,
+        r.id,
+        t.key_version,
+        scope,
+        seed,
+        t.member.vault_key_sealed.as_deref(),
+    )?))
+}
+
+/// Opens rows of one vault with its resident key (borrowed, never copied).
+/// Its keys are zeroed when it drops, and so is the stack below the frame
+/// that holds it: the copies that moves and the crypto calls (team key
+/// opening, data keys, decrypted records) left there.
+pub enum Opener<'a> {
+    Private(&'a Key32),
+    Team(Box<TeamKeyContext>),
+}
+
+impl Drop for Opener<'_> {
+    fn drop(&mut self) {
+        crate::locked::wipe_stack();
+    }
+}
+
+impl<'a> Opener<'a> {
+    /// Private: the MK itself. Team: the member's keys derived from the
+    /// member key and the membership in `state` (zeroed on drop).
+    pub fn new(key: &'a Key32, r: VaultRef, state: &VaultState) -> Result<Self, CryptoError> {
+        match &state.team {
+            None => Ok(Self::Private(key)),
+            Some(t) => {
+                let opened = open_team(key, r, t);
+                // The context moved through `open_team`'s frame on its way
+                // to the heap: wipe what it left there (also on failure).
+                crate::locked::wipe_stack();
+                Ok(Self::Team(opened?))
+            }
+        }
+    }
+
+    /// A team opener that borrows nothing (its keys are derived and owned),
+    /// for keeping beyond the key it was derived from.
+    pub fn team_owned(
+        key: &Key32,
+        r: VaultRef,
+        t: &murmurvault_client::types::TeamDetails,
+    ) -> Result<Opener<'static>, CryptoError> {
+        let opened = open_team(key, r, t);
+        crate::locked::wipe_stack();
+        Ok(Opener::Team(opened?))
+    }
+
+    fn cipher(c: &murmurvault_client::types::CipherDto) -> Cipher {
+        Cipher {
+            ct: c.ct.clone(),
+            nonce: c.nonce.clone(),
+        }
+    }
+
+    fn data_key(ctx: &TeamKeyContext, row: &ApiSecret) -> Result<Key32, CryptoError> {
+        team::secret_key_for(
+            ctx,
+            EntryKeys {
+                uid: &row.uid,
+                key_version: row.team.key_version,
+                key_wrapped: row.team.key_wrapped.as_deref(),
+                key_sealed: row.team.key_sealed.as_deref(),
+            },
+        )
+    }
+
+    /// A soft row's whole record (detail, copy).
+    pub fn open_soft(&self, row: &ApiSecret) -> Result<SoftRecord, CryptoError> {
+        let SecretPayload::Soft(c) = &row.payload else {
+            return Err(CryptoError::Record);
+        };
+        match self {
+            Self::Private(k) => private::open_soft(k, &row.uid, &Self::cipher(c)),
+            Self::Team(ctx) => {
+                let dek = Self::data_key(ctx, row)?;
+                team::open_soft(&dek, ctx.vault_id, &row.uid, &Self::cipher(c))
+            }
+        }
+    }
+
+    fn open_top_meta(&self, row: &ApiSecret) -> Result<TopMeta, CryptoError> {
+        let SecretPayload::Top { meta, .. } = &row.payload else {
+            return Err(CryptoError::Record);
+        };
+        match self {
+            Self::Private(k) => private::open_top_meta(k, &row.uid, &Self::cipher(meta)),
+            Self::Team(ctx) => {
+                let dek = Self::data_key(ctx, row)?;
+                team::open_top_meta(&dek, ctx.vault_id, &row.uid, &Self::cipher(meta))
+            }
+        }
+    }
+
+    pub fn item(&self, row: &ApiSecret) -> Result<Item, CryptoError> {
+        let (tier, name, kind, username, url_host) = match row.tier.as_str() {
+            "soft" => {
+                let rec = self.open_soft(row)?;
+                let login = rec.kind == "login";
+                let field = |k: &str| {
+                    login
+                        .then(|| rec.fields.get(k))
+                        .flatten()
+                        .filter(|v| !v.expose().is_empty())
+                };
+                let username = field("username").cloned();
+                let url_host = field("url").and_then(|u| host_of(u.expose()));
+                (Tier::Soft, rec.name, rec.kind, username, url_host)
+            }
+            "top" => {
+                let meta = self.open_top_meta(row)?;
+                (Tier::Top, meta.name, meta.kind, None, None)
+            }
+            _ => return Err(CryptoError::Record),
+        };
+        if !SECRET_TYPES.contains(&kind.as_str()) {
+            return Err(CryptoError::Record);
+        }
+        Ok(Item {
+            id: row.id,
+            uid: row.uid.clone(),
+            tier,
+            folded: SecretString::new(fold(name.expose())),
+            folded_username: username.as_ref().map(|u| SecretString::new(fold(u.expose()))),
+            kind,
+            name,
+            username,
+            url_host,
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+        })
+    }
+}
+
+/// Decrypt `rows` (newest first, as the cache returns them).
+pub fn build(opener: &Opener<'_>, rows: &[ApiSecret]) -> VaultIndex {
+    let mut index = VaultIndex::default();
+    for row in rows {
+        index.add(opener.item(row));
+    }
+    index
+}
+
+impl VaultIndex {
+    /// One row's outcome: listed, or counted as skipped.
+    pub fn add(&mut self, item: Result<Item, CryptoError>) {
+        match item {
+            Ok(item) => self.items.push(item),
+            Err(_) => self.skipped += 1,
+        }
+    }
+}
+
+/// The host of a login URL (`https://Example.com:8443/x` → `example.com`),
+/// also for bare `example.com/path`. Used for auto-type matching only.
+pub fn host_of(url: &str) -> Option<SecretString> {
+    let trimmed = url.trim();
+    let rest = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    let host = host.trim_end_matches('.').to_lowercase();
+    (!host.is_empty()).then(|| SecretString::new(host))
+}
+
+/// Case- and diacritic-insensitive folding (web `foldForSearch`): lower
+/// case, Latin letters with diacritics to their base letter (ł → l, ß → ss).
+pub fn fold(value: &str) -> String {
+    // Room for the longest expansion up front: a reallocation would leave
+    // a partial copy of a secret behind.
+    let mut out = String::with_capacity(value.len() * 3);
+    for c in value.chars().flat_map(char::to_lowercase) {
+        match fold_char(c) {
+            Some(s) => out.push_str(s),
+            None if is_combining_mark(c) => {}
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036F}')
+}
+
+/// Lower-case Latin-1 Supplement and Latin Extended-A letters → base.
+fn fold_char(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĵ' => "j",
+        'ķ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => return None,
+    })
+}
+
+impl Item {
+    /// Search over the name, the username and the URL host.
+    pub fn matches(&self, folded_query: &str) -> bool {
+        if folded_query.is_empty() {
+            return true;
+        }
+        self.folded.expose().contains(folded_query)
+            || self
+                .folded_username
+                .as_ref()
+                .is_some_and(|u| u.expose().contains(folded_query))
+            || self
+                .url_host
+                .as_ref()
+                .is_some_and(|h| h.expose().contains(folded_query))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_like_the_web() {
+        assert_eq!(fold("Łóżko"), "lozko");
+        assert_eq!(fold("Straße"), "strasse");
+        assert_eq!(fold("CAFE\u{0301}"), "cafe");
+        assert_eq!(fold("Ærø"), "aero");
+    }
+
+    #[test]
+    fn hosts() {
+        let h = |u: &str| host_of(u).map(|s| s.expose().to_string());
+        assert_eq!(h("https://Example.com:8443/login?x").as_deref(), Some("example.com"));
+        assert_eq!(h("example.com/path").as_deref(), Some("example.com"));
+        assert_eq!(
+            h("https://user:pw@sub.example.org./").as_deref(),
+            Some("sub.example.org")
+        );
+        assert_eq!(h("https://[::1]:3000/").as_deref(), Some("::1"));
+        assert_eq!(h("  ").as_deref(), None);
+    }
+
+    /// The web's team golden vectors (vendored in crates/core): both access
+    /// paths (vault key, own sealed key) open the same entries.
+    #[test]
+    fn team_entries_open_through_either_access_path() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../core/tests/fixtures/team-crypto-vectors.json")).unwrap();
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let member_key = Key32::from_slice(&hex(v["keys"]["member_key_hex"].as_str().unwrap())).unwrap();
+        let m = &v["membership"];
+        let vault_id = v["vault_id"].as_u64().unwrap();
+        let state_for = |scope: &str| -> VaultState {
+            serde_json::from_value(serde_json::json!({
+                "id": vault_id, "kind": "team", "name": "T", "position": 0, "topEnabled": true, "topSecretsTotal": 1,
+                "autoLockMinutes": 5, "topWindowSeconds": 180, "topWindowExpiresAt": null,
+                "mkWrappedByPassphrase": m["mk_wrapped_by_passphrase"], "verifier": m["verifier"],
+                "kdf": {"salt": m["kdf_salt"], "params": m["kdf_params"]}, "wrappers": [],
+                "team": {"keyVersion": 1, "rekeyRequired": false, "ownerName": "O",
+                  "member": {"id": v["member_id"], "role": "member", "scope": scope, "permission": "edit",
+                    "status": "active", "identitySeedWrapped": m["identity_seed_wrapped"],
+                    "boxPublicKey": m["box_public_key"], "signPublicKey": m["sign_public_key"],
+                    "topPublicKey": null, "topPublicKeySignature": null,
+                    "vaultKeySealed": if scope == "vault" { m["vault_key_sealed"].clone() } else { serde_json::Value::Null },
+                    "vaultTopKeySealed": null},
+                  "can": {"create": true, "edit": true, "delete": true, "manageAccess": false}}
+            }))
+            .unwrap()
+        };
+        let rows_for = |sealed: bool| -> Vec<ApiSecret> {
+            v["secrets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let payload = if s["tier"] == "soft" {
+                        s["payload"].clone()
+                    } else {
+                        serde_json::json!({"meta": s["payload"]["meta"], "hasValue": true})
+                    };
+                    serde_json::from_value(serde_json::json!({
+                        "id": i + 1, "uid": s["uid"], "tier": s["tier"], "payload": payload,
+                        "createdAt": null, "updatedAt": null, "keyVersion": s["key_version"],
+                        "keyWrapped": if sealed { serde_json::Value::Null } else { s["key_wrapped"].clone() },
+                        "keySealed": if sealed { s["key_sealed"].clone() } else { serde_json::Value::Null },
+                        "grantees": []
+                    }))
+                    .unwrap()
+                })
+                .collect()
+        };
+        let r = VaultRef::team(vault_id);
+        for (scope, sealed) in [("vault", false), ("selected", true)] {
+            let state = state_for(scope);
+            murmurvault_core::private::check_verifier(&member_key, &state.verifier).unwrap();
+            let opener = Opener::new(&member_key, r, &state).unwrap();
+            let idx = build(&opener, &rows_for(sealed));
+            assert_eq!(idx.skipped, 0, "{scope}");
+            let names: Vec<&str> = idx.items.iter().map(|i| i.name.expose()).collect();
+            assert_eq!(names, vec!["Shared deploy key", "Root AWS account"], "{scope}");
+            assert_eq!(idx.items[1].tier, Tier::Top);
+            assert!(idx.items[1].username.is_none(), "top values stay sealed");
+        }
+        // A selected member without its own sealed key can't open entries.
+        let opener = Opener::new(&member_key, r, &state_for("selected")).unwrap();
+        assert_eq!(build(&opener, &rows_for(false)).skipped, 2);
+    }
+}

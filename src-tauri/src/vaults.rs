@@ -4,12 +4,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use murmurvault_client::types::{ApiTeamVault, ApiVault, TeamCan, VaultKind, VaultRef};
 use murmurvault_client::Session;
+use murmurvault_vault::keyring::Changes;
 use murmurvault_vault::sync::Change;
-use murmurvault_vault::{ApiRemote, Cache, SyncError, Syncer};
+use murmurvault_vault::{ApiRemote, Cache, Keyring, LockReason, SyncError, Syncer};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
@@ -24,9 +25,25 @@ const FOCUS_REFRESH_SECS: i64 = 60;
 
 pub struct Vaults {
     pub syncer: Arc<Syncer<ApiRemote>>,
-    session: Arc<Session>,
+    /// Resident keys of unlocked vaults (see `crate::unlock`).
+    pub keyring: Arc<Keyring>,
+    pub(crate) session: Arc<Session>,
     store: Arc<CacheStore>,
     last_focus_refresh: AtomicI64,
+    /// Locks made by the sign-out wiper under the session lock, announced
+    /// once it is released ([`crate::unlock::on_session_change`]).
+    held_locks: Arc<Mutex<Changes>>,
+}
+
+impl Vaults {
+    pub(crate) fn take_held_locks(&self) -> Changes {
+        std::mem::take(
+            &mut *self
+                .held_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }
 
 impl From<SyncError> for CommandError {
@@ -91,20 +108,48 @@ impl CacheStore {
     }
 }
 
-/// Delete the cache file and its `-wal` / `-shm` companions. Ok only when
-/// none is left.
+/// Delete the cache file and its `-wal` / `-shm` companions, then its
+/// denial file and quarantine marker. Ok only when none is left. The
+/// markers go only once the data is confirmed gone (and, on Unix, its
+/// removal durable): a file Windows keeps open for a moment must not
+/// outlive the denials that hide its revoked vaults.
 fn remove_cache_files(path: &Path) -> Result<(), ()> {
-    let mut ok = true;
-    for suffix in ["", "-wal", "-shm"] {
+    let gone = |p: PathBuf| match std::fs::remove_file(&p) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let with = |suffix: &str| {
         let mut p = path.as_os_str().to_owned();
         p.push(suffix);
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => ok = false,
-        }
+        PathBuf::from(p)
+    };
+    // The database first, and nothing else while it stays: its `-wal` may
+    // hold a committed revocation the database file alone doesn't have.
+    if !gone(with("")) {
+        return Err(());
     }
-    ok.then_some(()).ok_or(())
+    // Every sidecar is tried (arrays map eagerly), then judged.
+    let data = ["-wal", "-shm"].map(|s| gone(with(s)));
+    if !data.iter().all(|&ok| ok) || !durable_dir(path) {
+        return Err(());
+    }
+    let markers = [Cache::denied_path_of(path), Cache::quarantine_path_of(path)].map(gone);
+    markers.iter().all(|&ok| ok).then_some(()).ok_or(())
+}
+
+/// Make removals in `file`'s directory durable (Unix; elsewhere the
+/// directory entry needs no sync).
+fn durable_dir(file: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        file.parent()
+            .is_some_and(|dir| std::fs::File::open(dir).and_then(|d| d.sync_all()).is_ok())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        true
+    }
 }
 
 /// The cache file for this server, owner-only. A file that won't open
@@ -127,7 +172,16 @@ fn open_cache(dir: &Path, path: &Path) -> CacheStore {
     if let Ok(cache) = Cache::open(path) {
         return persistent(cache);
     }
-    let _ = remove_cache_files(path);
+    // Cleanup that didn't finish leaves files a later start could read
+    // without what protects them: run in memory instead, and quarantine
+    // what's left, since this run's revocations and new passphrases only
+    // reach memory. If even the marker can't be made durable, a later
+    // offline start may read the old file until a list settles it (the
+    // case of a denial that can't be saved).
+    if remove_cache_files(path).is_err() {
+        let _ = Cache::mark_quarantined(path);
+        return in_memory();
+    }
     match Cache::open(path) {
         Ok(cache) => persistent(cache),
         Err(_) => in_memory(),
@@ -149,24 +203,44 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         .join("cache");
     let store = Arc::new(open_cache(&dir, &dir.join(format!("vaults@{slot}.sqlite"))));
 
+    let keyring = Arc::new(Keyring::new());
+    crate::unlock::forward_events(app, &keyring);
+    // Sign-out, 401: every key goes with the account data. Keys first (the
+    // wipers run in order), so they go at once and lock as `signedOut`.
+    let wipe = keyring.clone();
+    let held_locks: Arc<Mutex<Changes>> = Arc::default();
+    let held = held_locks.clone();
+    session.add_wiper("keyring", move || {
+        let changes = wipe.lock_all_quiet(LockReason::SignedOut);
+        held.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(changes);
+        Ok(())
+    });
     let wipe = store.clone();
     session.add_wiper("cache", move || wipe.wipe());
 
-    let syncer = Arc::new(Syncer::new(
-        session.clone(),
-        store.cache.clone(),
-        ApiRemote(session.clone()),
-    ));
+    let cache = store.cache.clone();
+    let syncer = Arc::new(Syncer::new(session.clone(), cache.clone(), ApiRemote(session.clone())));
+    // Removals lock their vault in the cache commit itself (below), not in
+    // a hook after it: a hook running late could lock a fresh unlock of a
+    // vault that came back meanwhile.
+    // Every commit brings the unlocked vaults up to date under the cache
+    // lock, before the UI hears of it.
+    cache.attach_keyring(keyring.clone());
     let handle = app.clone();
     syncer.set_on_change(move |change: Change| {
         let _ = handle.emit(VAULTS_EVENT, change);
     });
     app.manage(Vaults {
+        keyring,
         syncer,
         session,
         store,
         last_focus_refresh: AtomicI64::new(0),
+        held_locks,
     });
+    crate::unlock::start_timers(app);
     Ok(())
 }
 
@@ -208,7 +282,8 @@ pub fn refresh_in_background<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-/// Window focus: refresh the lists, at most once a minute.
+/// Window focus: refresh the lists and sync unlocked vaults, at most once
+/// a minute.
 pub fn on_focus<R: Runtime>(app: &AppHandle<R>) {
     let Some(vaults) = app.try_state::<Vaults>() else {
         return;
@@ -223,6 +298,7 @@ pub fn on_focus<R: Runtime>(app: &AppHandle<R>) {
     }
     vaults.last_focus_refresh.store(now, Ordering::Relaxed);
     refresh_in_background(app);
+    crate::unlock::sync_unlocked(app);
 }
 
 fn unix_now() -> i64 {

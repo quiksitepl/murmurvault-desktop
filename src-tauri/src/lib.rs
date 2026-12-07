@@ -6,11 +6,13 @@
 mod account;
 mod commands;
 mod hotkeys;
+mod lock_triggers;
 mod native;
 #[cfg(feature = "probe")]
 mod platform;
 mod probe_log;
 mod selftest;
+mod unlock;
 mod updates;
 mod vaults;
 
@@ -58,7 +60,23 @@ fn instance_lock<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::fs
     Some(file)
 }
 
+/// macOS: no core dumps (plan Q18). A crash must not write unlocked keys
+/// or decrypted metadata to `/cores`. Hard and soft limit, so nothing in
+/// the process can raise it again.
+fn disable_core_dumps() {
+    #[cfg(target_os = "macos")]
+    {
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a valid rlimit struct; no other preconditions.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
+    }
+}
+
 pub fn run() {
+    disable_core_dumps();
     let builder = tauri::Builder::default()
         .plugin(hotkeys::plugin())
         .manage(AppState::default());
@@ -93,6 +111,13 @@ pub fn run() {
         vaults::vaults_list,
         vaults::vaults_refresh,
         vaults::vault_sync,
+        unlock::vault_unlock_passphrase,
+        unlock::vault_lock,
+        unlock::vault_lock_all,
+        unlock::vault_touch,
+        unlock::vaults_unlocked,
+        unlock::vault_items,
+        unlock::vault_search,
     ]);
     #[cfg(not(feature = "probe"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -112,6 +137,13 @@ pub fn run() {
         vaults::vaults_list,
         vaults::vaults_refresh,
         vaults::vault_sync,
+        unlock::vault_unlock_passphrase,
+        unlock::vault_lock,
+        unlock::vault_lock_all,
+        unlock::vault_touch,
+        unlock::vaults_unlocked,
+        unlock::vault_items,
+        unlock::vault_search,
     ]);
 
     builder
@@ -139,6 +171,7 @@ pub fn run() {
             vaults::init(app.handle()).map_err(|e| format!("vault cache init failed: {}", e.code))?;
             account::boot(app.handle());
             vaults::after_boot(app.handle());
+            lock_triggers::start(app.handle());
             hotkeys::register_defaults(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());
@@ -237,6 +270,12 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running MurmurVault");
+        .build(tauri::generate_context!())
+        .expect("error while building MurmurVault")
+        .run(|app, event| {
+            // Quit locks every vault before the process goes (plan Q17).
+            if let tauri::RunEvent::Exit = event {
+                unlock::lock_all(app, murmurvault_vault::LockReason::Quit);
+            }
+        });
 }

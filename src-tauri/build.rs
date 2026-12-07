@@ -39,6 +39,13 @@ fn main() {
         "vaults_list",
         "vaults_refresh",
         "vault_sync",
+        "vault_unlock_passphrase",
+        "vault_lock",
+        "vault_lock_all",
+        "vault_touch",
+        "vaults_unlocked",
+        "vault_items",
+        "vault_search",
     ])))
     .expect("Tauri build configuration failed");
 }

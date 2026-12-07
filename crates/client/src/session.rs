@@ -96,7 +96,11 @@ type OnChange = Box<dyn Fn(&Status) + Send + Sync>;
 ///   keychain or Credential Manager outlives the app's data) and is wiped
 ///   instead of restored;
 /// - optionally the **revoke flag**: a sign-out whose server revoke isn't
-///   confirmed yet, so the warning survives a quit.
+///   confirmed yet, so the warning survives a quit;
+/// - optionally the **restrictions**: a freeze (423) recorded for the
+///   stored token, and the app version a 426 refused, so a restart (offline
+///   included) keeps vault access shut until they are lifted (the profile
+///   loads again; an update, or a sign-in the server accepts).
 ///
 /// Every write is durable (file and directory entry synced) before it
 /// counts.
@@ -104,6 +108,8 @@ pub struct WipeMarker {
     path: PathBuf,
     record: Option<PathBuf>,
     revoke: Option<PathBuf>,
+    freeze: Option<PathBuf>,
+    upgrade: Option<PathBuf>,
 }
 
 impl WipeMarker {
@@ -112,6 +118,8 @@ impl WipeMarker {
             path,
             record: None,
             revoke: None,
+            freeze: None,
+            upgrade: None,
         }
     }
 
@@ -124,6 +132,13 @@ impl WipeMarker {
     /// Persist unconfirmed revokes (see the type docs).
     pub fn with_revoke_flag(mut self, path: PathBuf) -> Self {
         self.revoke = Some(path);
+        self
+    }
+
+    /// Persist freezes and refused versions (see the type docs).
+    pub fn with_restrictions(mut self, freeze: PathBuf, upgrade: PathBuf) -> Self {
+        self.freeze = Some(freeze);
+        self.upgrade = Some(upgrade);
         self
     }
 
@@ -185,6 +200,55 @@ impl WipeMarker {
     fn revoke_pending(&self) -> bool {
         self.revoke.as_deref().is_some_and(|p| p.try_exists().unwrap_or(false))
     }
+
+    /// The account of `token` is frozen until `until` (423).
+    fn set_frozen(&self, token: &Bearer, until: &str) -> std::io::Result<()> {
+        self.freeze.as_deref().map_or(Ok(()), |p| {
+            durable_replace(p, format!("{}\n{until}", token.fingerprint()).as_bytes())
+        })
+    }
+    /// The freeze recorded for `token`, if any. A freeze recorded for
+    /// another token (an earlier session) doesn't count. Err when the file
+    /// can't be read: the caller counts that as frozen.
+    fn frozen(&self, token: &Bearer) -> std::io::Result<Option<String>> {
+        let Some(path) = &self.freeze else {
+            return Ok(None);
+        };
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(text
+                .split_once('\n')
+                .filter(|(fingerprint, _)| *fingerprint == token.fingerprint())
+                .map(|(_, until)| until.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn clear_frozen(&self) -> std::io::Result<()> {
+        self.freeze.as_deref().map_or(Ok(()), durable_remove)
+    }
+
+    /// The server refused app `version` (426).
+    fn set_upgrade_required(&self, version: &str) -> std::io::Result<()> {
+        self.upgrade
+            .as_deref()
+            .map_or(Ok(()), |p| durable_replace(p, version.as_bytes()))
+    }
+    /// Whether the server refused this very `version`: an update clears it
+    /// by being another version. Err when the file can't be read: the
+    /// caller counts that as refused.
+    fn upgrade_required(&self, version: &str) -> std::io::Result<bool> {
+        let Some(path) = &self.upgrade else {
+            return Ok(false);
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(bytes == version.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    fn clear_upgrade_required(&self) -> std::io::Result<()> {
+        self.upgrade.as_deref().map_or(Ok(()), durable_remove)
+    }
 }
 
 /// Write `bytes` to `path` and sync the file and its directory entry.
@@ -196,8 +260,23 @@ fn durable_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    sync_dir(path);
-    Ok(())
+    sync_dir_checked(path)
+}
+
+/// Replace `path` with `bytes` in one step: a crash leaves the old file or
+/// the new one, never a torn one. Written beside it, synced, renamed over
+/// it, and the directory entry synced.
+fn durable_replace(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    durable_write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Not durable until the directory entry is: an error here counts.
+    sync_dir_checked(path)
 }
 
 /// Remove `path` (gone already is fine) and sync its directory entry.
@@ -206,22 +285,21 @@ fn durable_remove(path: &std::path::Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    sync_dir(path);
-    Ok(())
+    sync_dir_checked(path)
 }
 
-/// Flush the directory holding `path`, so a created or removed entry
-/// survives power loss. Unix: fsync on the directory. Windows: a directory
-/// handle (backup semantics) flushed with FlushFileBuffers, best effort.
-fn sync_dir(path: &std::path::Path) {
+/// Flush the directory holding `path`, so a created, renamed or removed
+/// entry survives power loss: until then the write doesn't count, so the
+/// Unix fsync's error is returned. Windows: a directory handle (backup
+/// semantics) flushed with FlushFileBuffers, best effort (not every volume
+/// flushes a directory handle), reported as success.
+fn sync_dir_checked(path: &std::path::Path) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
-        return;
+        return Ok(());
     };
     #[cfg(unix)]
     {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        std::fs::File::open(dir)?.sync_all()
     }
     #[cfg(windows)]
     {
@@ -234,9 +312,13 @@ fn sync_dir(path: &std::path::Path) {
         {
             let _ = d.sync_all();
         }
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = dir;
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 struct Inner {
@@ -248,6 +330,9 @@ struct Inner {
     /// The OS store failed to read at launch: signed out, nothing wiped,
     /// read again before the next sign-in.
     store_unreadable: bool,
+    /// Bumped by every recorded 423: a `GET me` that started before the
+    /// latest one can't lift the freeze.
+    freezes: u64,
 }
 
 impl Inner {
@@ -311,6 +396,7 @@ impl Session {
                 generation: 0,
                 bearer: None,
                 store_unreadable: false,
+                freezes: 0,
             }),
             on_change: Mutex::new(None),
             sign_in: Mutex::new(None),
@@ -376,6 +462,19 @@ impl Session {
         (inner.generation == generation && inner.status.state == State::SignedIn).then(write)
     }
 
+    /// [`Session::with_generation`] for access to decrypted vault data:
+    /// also refused while the account is frozen (423, pending deletion) or
+    /// this app version must be updated (426). Those flags are set under
+    /// the same lock, so nothing reads or unlocks after either lands.
+    pub fn with_access<T>(&self, generation: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let inner = self.lock();
+        let open = inner.generation == generation
+            && inner.status.state == State::SignedIn
+            && inner.status.frozen_until.is_none()
+            && !inner.status.upgrade_required;
+        open.then(f)
+    }
+
     pub fn status(&self) -> Status {
         self.lock().status.clone()
     }
@@ -392,21 +491,6 @@ impl Session {
                 }
             }
         }
-    }
-
-    /// Apply `f` (only at `generation`, if given) and emit on change.
-    fn update(&self, generation: Option<u64>, f: impl FnOnce(&mut Status)) -> bool {
-        let changed = {
-            let mut inner = self.lock();
-            if generation.is_some_and(|g| g != inner.generation) {
-                return false;
-            }
-            let before = inner.status.clone();
-            f(&mut inner.status);
-            (inner.status != before).then(|| inner.publish())
-        };
-        self.emit(changed);
-        true
     }
 
     /// Launch: finish an interrupted wipe, then load the token. Offline
@@ -447,11 +531,18 @@ impl Session {
                 _ => token,
             };
             let signed_in = token.is_some();
+            // Restrictions the server set before this launch stand until it
+            // lifts them, offline included: restored before anything can
+            // unlock. A file that can't be read counts as a restriction.
+            let frozen_until = token.as_ref().and_then(|t| self.saved_freeze(t));
+            let upgrade_required = self.saved_upgrade_required();
             inner.bearer = token;
             inner.store_unreadable = unreadable;
             inner.generation += 1;
             let s = &mut inner.status;
             s.state = if signed_in { State::SignedIn } else { State::SignedOut };
+            s.frozen_until = frozen_until;
+            s.upgrade_required |= upgrade_required;
             s.wipe_pending = !wipe_ok;
             if unreadable {
                 s.signed_out_reason = Some(SignedOutReason::TokenStoreUnavailable);
@@ -493,26 +584,101 @@ impl Session {
         match e.code {
             ErrorCode::AccountPendingDeletion => {
                 let until = e.deletion_scheduled_at().map(str::to_string).unwrap_or_default();
-                self.update(Some(generation), |s| s.frozen_until = Some(until));
+                let changed = {
+                    let mut inner = self.lock();
+                    if inner.generation != generation {
+                        return;
+                    }
+                    inner.freezes += 1;
+                    // Kept for the next launch (see `WipeMarker`). If it
+                    // can't be, this process still holds the freeze and the
+                    // next launch must not restore the session offline.
+                    if let Some(bearer) = &inner.bearer {
+                        if self.marker.set_frozen(bearer, &until).is_err() {
+                            self.forfeit_restore();
+                        }
+                    }
+                    let before = inner.status.clone();
+                    inner.status.frozen_until = Some(until);
+                    (inner.status != before).then(|| inner.publish())
+                };
+                self.emit(changed);
             }
             // About this app version, not the account: applies to any session.
-            ErrorCode::UpgradeRequired => {
-                self.update(None, |s| s.upgrade_required = true);
-            }
+            ErrorCode::UpgradeRequired => self.note_upgrade_required(),
             _ => {}
+        }
+    }
+
+    /// A 426: this version is refused, for this session and the next
+    /// launches of the same version (an update is another version; a
+    /// sign-in the server accepts lifts it).
+    fn note_upgrade_required(&self) {
+        let changed = {
+            let mut inner = self.lock();
+            // If it can't be written, this process still holds the flag
+            // and the next launch must not restore the session offline.
+            if self.marker.set_upgrade_required(self.api.env().app_version()).is_err() {
+                self.forfeit_restore();
+            }
+            let before = inner.status.clone();
+            inner.status.upgrade_required = true;
+            (inner.status != before).then(|| inner.publish())
+        };
+        self.emit(changed);
+    }
+
+    /// The freeze saved for `token` (a file that can't be read counts as
+    /// one, date unknown). Every restore of a stored token reads it under
+    /// the session lock before `SignedIn` is published.
+    fn saved_freeze(&self, token: &Bearer) -> Option<String> {
+        self.marker.frozen(token).unwrap_or_else(|_| Some(String::new()))
+    }
+
+    /// Whether a 426 refused this very version (a file that can't be read
+    /// counts as refused).
+    fn saved_upgrade_required(&self) -> bool {
+        self.marker
+            .upgrade_required(self.api.env().app_version())
+            .unwrap_or(true)
+    }
+
+    /// A restriction couldn't be kept on disk: the next launch must not
+    /// restore this session (offline it would open the vaults the
+    /// restriction shut). The token record goes, so a launch wipes the
+    /// stored token instead of restoring it; if the record can't be
+    /// removed, the stored token itself. This run keeps its session, with
+    /// the restriction in memory. Caller holds the session lock.
+    fn forfeit_restore(&self) {
+        if self.marker.clear_record().is_err() {
+            let _ = self.store.delete();
         }
     }
 
     pub async fn refresh_me(&self) -> Result<Me> {
         let (generation, bearer) = self.credential().ok_or(ApiError::new(ErrorCode::SignedOut))?;
+        // Read before the request goes out: a 423 answered after this
+        // point may be newer than our answer.
+        let freezes = self.lock().freezes;
         let result = self.api.get_data::<Me>(&bearer, "me", &[]).await;
         match &result {
             Ok(me) => {
-                let me = me.clone();
-                self.update(Some(generation), |s| {
-                    s.me = Some(me);
-                    s.frozen_until = None;
-                });
+                let changed = {
+                    let mut inner = self.lock();
+                    if inner.generation != generation {
+                        return result;
+                    }
+                    let before = inner.status.clone();
+                    inner.status.me = Some(me.clone());
+                    // Only lift a freeze no newer 423 confirmed meanwhile, on
+                    // disk too. If the file can't be removed, keep the flag:
+                    // the next launch would bring it back anyway.
+                    if inner.freezes == freezes && self.marker.clear_frozen().is_ok() {
+                        inner.status.frozen_until = None;
+                    }
+                    (inner.status != before).then(|| inner.publish())
+                };
+                self.emit(changed);
             }
             Err(e) => self.on_error(generation, e),
         }
@@ -542,7 +708,7 @@ impl Session {
         self.finish_attempt(id);
         if let Err(e) = &result {
             if e.code == ErrorCode::UpgradeRequired {
-                self.update(None, |s| s.upgrade_required = true);
+                self.note_upgrade_required();
             }
         }
         result.map(|_| self.status())
@@ -598,8 +764,12 @@ impl Session {
             }
             match loaded {
                 Ok(Some(token)) if owned => {
-                    // The keychain is back and still holds the session.
+                    // The keychain is back and still holds the session. Its
+                    // restrictions come back with it, as at launch, before
+                    // anything can unlock.
                     inner.store_unreadable = false;
+                    inner.status.frozen_until = self.saved_freeze(&token);
+                    inner.status.upgrade_required |= self.saved_upgrade_required();
                     inner.bearer = Some(token);
                     inner.generation += 1;
                     inner.status.state = State::SignedIn;
@@ -747,6 +917,10 @@ impl Session {
                 // A new session: an older unconfirmed revoke is no longer
                 // this device's concern to show.
                 let _ = self.marker.clear_revoke_pending();
+                // The server issued a token to this version; a freeze
+                // recorded for another token never applies to this one.
+                let _ = self.marker.clear_upgrade_required();
+                let _ = self.marker.clear_frozen();
                 inner.bearer = Some(bearer.clone());
                 inner.generation += 1;
                 let s = &mut inner.status;
@@ -910,6 +1084,8 @@ impl Session {
         let record_ok = self.marker.clear_record().is_ok();
         let token_ok = self.store.delete().is_ok();
         let wipers_ok = self.run_wipers().is_ok();
+        // Bound to the token being wiped: harmless if left behind.
+        let _ = self.marker.clear_frozen();
         if marker_ok && record_ok && token_ok && wipers_ok && self.marker.clear().is_ok() {
             Ok(())
         } else {
@@ -1079,13 +1255,35 @@ mod tests {
         let (s, _) = session(&server);
         s.store.save("t").unwrap();
         s.boot();
+        let generation = s.generation();
+        assert_eq!(s.with_access(generation, || 1), Some(1));
         s.refresh_me().await.unwrap_err();
         assert_eq!(s.status().frozen_until.as_deref(), Some("2027-01-02T00:00:00Z"));
+        assert_eq!(s.with_access(generation, || 1), None, "frozen: no vault access");
+        assert_eq!(s.with_generation(generation, || 1), Some(1));
         s.refresh_me().await.unwrap_err();
         assert!(s.status().upgrade_required);
         s.refresh_me().await.unwrap();
         assert!(s.status().frozen_until.is_none());
         assert_eq!(s.status().state, State::SignedIn);
+        assert_eq!(s.with_access(generation, || 1), None, "outdated app: no vault access");
+    }
+
+    #[tokio::test]
+    async fn a_profile_asked_before_a_freeze_does_not_lift_it() {
+        let server = MockServer::start(vec![(200, "", me_json())]).await;
+        let (s, _) = session(&server);
+        s.store.save("t").unwrap();
+        s.boot();
+        let generation = s.generation();
+        // The profile request goes out; a 423 to another request lands
+        // before its answer.
+        let (me, ()) = tokio::join!(s.refresh_me(), async {
+            s.on_error(generation, &ApiError::new(ErrorCode::AccountPendingDeletion));
+        });
+        me.unwrap();
+        assert!(s.status().frozen_until.is_some(), "the freeze stands");
+        assert_eq!(s.with_access(generation, || ()), None);
     }
 
     #[tokio::test]
@@ -1107,9 +1305,28 @@ mod tests {
         let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let held = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let h = held.clone();
+        // Signalled once the revoke request has fully arrived.
+        let (arrived, mut revoke_in) = tokio::sync::mpsc::unbounded_channel::<()>();
         tokio::spawn(async move {
-            while let Ok((sock, _)) = listener.accept().await {
+            use tokio::io::AsyncReadExt;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                let whole = loop {
+                    if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break true;
+                    }
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break false,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                };
+                // Only the revoke itself, headers whole, counts as arrived.
+                let revoke = seen.to_ascii_lowercase().starts_with(b"delete /api/v1/auth/token ");
                 h.lock().await.push(sock);
+                if whole && revoke {
+                    let _ = arrived.send(());
+                }
             }
         });
         let server = MockServer {
@@ -1128,9 +1345,12 @@ mod tests {
         let s = Arc::new(s);
         let s2 = s.clone();
         let run = tokio::spawn(async move { s2.sign_out().await });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        // The request is still out (as if the app quit now), yet nothing of
-        // the account is left on the device.
+        tokio::time::timeout(Duration::from_secs(10), revoke_in.recv())
+            .await
+            .expect("the revoke request arrives")
+            .expect("the server runs");
+        // The request is still out, held unanswered (as if the app quit
+        // now), yet nothing of the account is left on the device.
         assert!(!run.is_finished());
         assert_eq!(held.lock().await.len(), 1);
         let st = s.status();
@@ -1240,7 +1460,8 @@ mod tests {
         }
         let files = WipeMarker::new(dir.join("wipe-pending"))
             .with_token_record(dir.join("token-record"))
-            .with_revoke_flag(dir.join("revoke-pending"));
+            .with_revoke_flag(dir.join("revoke-pending"))
+            .with_restrictions(dir.join("frozen"), dir.join("upgrade-required"));
         Session::new(Arc::new(server.client()), Box::new(Shared(store.clone())), files)
     }
 
@@ -1248,6 +1469,185 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mv-install-{}-{}", std::process::id(), pkce::new_state()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn token_json() -> String {
+        json!({"data": {"token": "mvt_new", "token_type": "Bearer", "device": {"id": 9, "name": "Mac", "platform": "macos"}}})
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_freeze_survives_an_offline_restart_until_the_profile_loads() {
+        let frozen = json!({"error": "account_pending_deletion", "deletion_scheduled_at": "2027-01-02T00:00:00Z"});
+        let server = MockServer::start(vec![
+            (201, "", token_json()),
+            (423, "", frozen.to_string()),
+            (200, "", me_json()),
+        ])
+        .await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = installed(&server, &dir, &store);
+        s.boot();
+        s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        assert!(s.status().frozen_until.is_some());
+
+        // A restart, before any request answers: the freeze is back before
+        // anything can unlock.
+        let relaunched = installed(&server, &dir, &store);
+        let st = relaunched.boot();
+        assert_eq!(st.state, State::SignedIn);
+        assert_eq!(st.frozen_until.as_deref(), Some("2027-01-02T00:00:00Z"));
+        assert_eq!(relaunched.with_access(relaunched.generation(), || ()), None);
+
+        // The server lets the account through again: lifted, on disk too.
+        relaunched.refresh_me().await.unwrap();
+        assert!(relaunched.status().frozen_until.is_none());
+        let again = installed(&server, &dir, &store);
+        assert!(again.boot().frozen_until.is_none());
+        assert_eq!(again.with_access(again.generation(), || 1), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_freeze_that_cannot_be_read_back_counts_as_frozen() {
+        let server = MockServer::start(vec![(201, "", token_json()), (200, "", me_json())]).await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = installed(&server, &dir, &store);
+        s.boot();
+        s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        // Unreadable as a file.
+        std::fs::create_dir(dir.join("frozen")).unwrap();
+        let relaunched = installed(&server, &dir, &store);
+        assert_eq!(relaunched.boot().frozen_until.as_deref(), Some(""));
+        assert_eq!(relaunched.with_access(relaunched.generation(), || ()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_version_stays_refused_after_a_restart() {
+        let server = MockServer::start(vec![
+            (201, "", token_json()),
+            (426, "", json!({"error": "upgrade_required"}).to_string()),
+        ])
+        .await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = installed(&server, &dir, &store);
+        s.boot();
+        s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        assert!(s.status().upgrade_required);
+
+        let relaunched = installed(&server, &dir, &store);
+        let st = relaunched.boot();
+        assert_eq!(st.state, State::SignedIn);
+        assert!(st.upgrade_required);
+        assert_eq!(relaunched.with_access(relaunched.generation(), || ()), None);
+        // Bound to the refused version: an update is another one.
+        let files = WipeMarker::new(dir.join("wipe-pending"))
+            .with_restrictions(dir.join("frozen"), dir.join("upgrade-required"));
+        let version = server.client().env().app_version().to_string();
+        assert!(files.upgrade_required(&version).unwrap());
+        assert!(!files.upgrade_required("99.0.0").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_freeze_that_cannot_be_saved_forfeits_the_next_restore() {
+        let frozen = json!({"error": "account_pending_deletion", "deletion_scheduled_at": "2027-01-02T00:00:00Z"});
+        let server = MockServer::start(vec![(201, "", token_json()), (423, "", frozen.to_string())]).await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = installed(&server, &dir, &store);
+        s.boot();
+        // The freeze file can't be written (a directory stands in its way).
+        std::fs::create_dir(dir.join("frozen")).unwrap();
+        std::fs::write(dir.join("frozen").join("x"), b"").unwrap();
+        s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        // This run holds the freeze in memory.
+        assert!(s.status().frozen_until.is_some());
+        assert_eq!(s.with_access(s.generation(), || ()), None);
+        assert!(!dir.join("token-record").exists(), "the record went instead");
+        // An offline restart can't restore the session at all.
+        let relaunched = installed(&server, &dir, &store);
+        assert_eq!(relaunched.boot().state, State::SignedOut);
+        assert!(store.load().unwrap().is_none(), "the orphaned token is wiped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_store_that_comes_back_restores_the_freeze_with_the_token() {
+        let frozen = json!({"error": "account_pending_deletion", "deletion_scheduled_at": "2027-01-02T00:00:00Z"});
+        let server = MockServer::start(vec![
+            (201, "", token_json()),
+            (423, "", frozen.to_string()),
+            (503, "", "{}".into()),
+        ])
+        .await;
+        let dir = temp_dir();
+        let store = Arc::new(MemoryStore::default());
+        let s = installed(&server, &dir, &store);
+        s.boot();
+        s.sign_in(Pages::default(), "Mac", browser("code=c")).await.unwrap();
+        assert!(s.status().frozen_until.is_some());
+
+        /// Unreadable at launch, readable afterwards.
+        struct Flaky(Arc<MemoryStore>, std::sync::atomic::AtomicBool);
+        impl TokenStore for Flaky {
+            fn load(&self) -> Result<Option<Zeroizing<String>>> {
+                if self.1.swap(false, Ordering::SeqCst) {
+                    return Err(ApiError::new(ErrorCode::TokenStore));
+                }
+                self.0.load()
+            }
+            fn save(&self, t: &str) -> Result<()> {
+                self.0.save(t)
+            }
+            fn delete(&self) -> Result<()> {
+                self.0.delete()
+            }
+        }
+        let files = WipeMarker::new(dir.join("wipe-pending"))
+            .with_token_record(dir.join("token-record"))
+            .with_revoke_flag(dir.join("revoke-pending"))
+            .with_restrictions(dir.join("frozen"), dir.join("upgrade-required"));
+        let flaky = Flaky(store.clone(), std::sync::atomic::AtomicBool::new(true));
+        let relaunched = Session::new(Arc::new(server.client()), Box::new(flaky), files);
+        assert_eq!(relaunched.boot().state, State::SignedOut);
+        // Signing in reads the store again and restores the session; the
+        // profile can't load (offline). The freeze is back with the token.
+        let st = relaunched
+            .sign_in(Pages::default(), "Mac", browser("code=c"))
+            .await
+            .unwrap();
+        assert_eq!(st.state, State::SignedIn);
+        assert_eq!(st.frozen_until.as_deref(), Some("2027-01-02T00:00:00Z"));
+        assert_eq!(relaunched.with_access(relaunched.generation(), || ()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_freeze_recorded_for_another_token_does_not_apply() {
+        let dir = temp_dir();
+        let files = WipeMarker::new(dir.join("wipe-pending"))
+            .with_restrictions(dir.join("frozen"), dir.join("upgrade-required"));
+        files
+            .set_frozen(&Bearer::new(Zeroizing::new("mvt_old".into())), "2027-01-02")
+            .unwrap();
+        assert_eq!(
+            files
+                .frozen(&Bearer::new(Zeroizing::new("mvt_old".into())))
+                .unwrap()
+                .as_deref(),
+            Some("2027-01-02")
+        );
+        assert_eq!(
+            files.frozen(&Bearer::new(Zeroizing::new("mvt_new".into()))).unwrap(),
+            None
+        );
+        assert!(!dir.join("frozen.tmp").exists(), "written by rename");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1681,7 +2081,7 @@ mod tests {
         s.set_on_change(move |st| log.lock().unwrap().push(st.revision));
         s.store.save("t").unwrap();
         s.boot();
-        s.update(None, |st| st.upgrade_required = true);
+        s.note_upgrade_required();
         s.sign_out().await;
         let revs = seen.lock().unwrap().clone();
         assert!(revs.len() >= 3);
