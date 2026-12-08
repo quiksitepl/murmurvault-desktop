@@ -48,8 +48,10 @@ jobs:
         run: cargo test --workspace --all-features --locked
 
   frontend:
+    # Node only: Linux runners are plentiful, while hosted macOS arm64
+    # runners sometimes can't be acquired at all (the job is cancelled).
     name: Frontend
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
