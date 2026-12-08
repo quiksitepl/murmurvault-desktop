@@ -505,7 +505,7 @@ fn type_candidate(
     options: Options,
     kinds: Kinds,
 ) -> Result<autotype::Report, Notice> {
-    let typed = crate::entries::typed_values(vaults, c.vault, c.id, &c.revision, c.unlock)?;
+    let (typed, top) = crate::entries::typed_values(vaults, c.vault, c.id, &c.revision, c.unlock)?;
     let steps = match &typed {
         Typed::Login(username, password) => sequence(username.expose(), password.expose())?,
         // In-app V on another type: its value, no Enter.
@@ -515,7 +515,7 @@ fn type_candidate(
     // A top entry stops too once its reveal ends (window over, Hide).
     let may_go_on = || {
         vaults.keyring.unlocked_at(c.vault, c.unlock)
-            && (c.tier != Tier::Top || crate::top::still_revealed(c.vault, c.unlock, c.id, &c.revision))
+            && (!top || crate::top::still_revealed(c.vault, c.unlock, c.id, &c.revision))
     };
     let report = autotype::type_sequence(target, &steps, options, &may_go_on);
     drop(steps);

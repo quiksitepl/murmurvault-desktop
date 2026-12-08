@@ -276,9 +276,7 @@ pub async fn vault_reveal_verify(
     .await
     .map_err(CommandError::from)?;
     let ends = unix_seconds(&window.window_expires_at);
-    // A slow answer may have used it all up already.
-    let until = window_until(asked, state.top_window_seconds.into(), ends, date)
-        .filter(|until| *until > Instant::now())
+    let until = window_until(asked, Instant::now(), state.top_window_seconds.into(), ends, date)
         .ok_or_else(|| self::code("E_REVEAL_WINDOW_CLOSED"))?;
     // Still the unlock the code was entered under: a lock meanwhile ends it.
     if !open_until(vault, unlock, until, || vaults.keyring.unlocked_at(vault, unlock)) {
@@ -293,7 +291,8 @@ pub async fn vault_reveal_verify(
 }
 
 /// When a window just opened ends here, never after the server's; `None`
-/// when it has (nearly) ended already.
+/// when it has (nearly) ended already, or is over by `now` (a slow answer
+/// used it all up).
 ///
 /// Everything counts from `asked`, before the code was sent: the server
 /// opened its window after that, and its time then was before its answer's
@@ -304,7 +303,13 @@ pub async fn vault_reveal_verify(
 /// (not UTC, a proxy dropped the header), the shortest window the server
 /// allows ([`SHORTEST`]) stands in: the cached setting may be older than a
 /// shorter one set since.
-fn window_until(asked: Instant, setting_secs: u64, ends: Option<u64>, date: Option<u64>) -> Option<Instant> {
+fn window_until(
+    asked: Instant,
+    now: Instant,
+    setting_secs: u64,
+    ends: Option<u64>,
+    date: Option<u64>,
+) -> Option<Instant> {
     let left = match (ends, date) {
         (Some(ends), Some(date)) => Duration::from_secs(ends.checked_sub(date)?.checked_sub(1)?),
         _ => SHORTEST,
@@ -313,14 +318,14 @@ fn window_until(asked: Instant, setting_secs: u64, ends: Option<u64>, date: Opti
         .min(Duration::from_secs(setting_secs))
         .checked_sub(MARGIN)
         .filter(|d| !d.is_zero())?;
-    Some(asked + length)
+    Some(asked + length).filter(|until| *until > now)
 }
 
 /// Open the window of `vault` under `unlock` until `until`, if `unlock` is
 /// still the vault's (`current`, asked under the store's lock: a lock or
 /// another unlock either came first and nothing opens, or comes after and
 /// its keyring hook, [`clear_from`], closes this window). A second code
-/// while one is open: the same window, longer. One that has ended (the
+/// while one is open: the same window, its end set anew. One that has ended (the
 /// sweeper not yet run) or belongs to another unlock starts over, and what
 /// it revealed goes: the sweeper tells the webview.
 fn open_until(vault: VaultRef, unlock: u64, until: Instant, current: impl FnOnce() -> bool) -> bool {
@@ -559,39 +564,68 @@ mod tests {
         let secs = |until: Option<Instant>| until.map(|u| u.duration_since(asked).as_secs());
         // The server answered at 1000 on its clock, its window ending at
         // 1180: 179 s from before the code was sent, less the margin.
-        assert_eq!(secs(window_until(asked, 180, Some(1_180), Some(1_000))), Some(176));
         assert_eq!(
-            secs(window_until(asked, 40, Some(1_180), Some(1_000))),
+            secs(window_until(asked, asked, 180, Some(1_180), Some(1_000))),
+            Some(176)
+        );
+        assert_eq!(
+            secs(window_until(asked, asked, 40, Some(1_180), Some(1_000))),
             Some(37),
             "the setting is sooner"
         );
         // A setting cut from 900 to 30 since the last sync: the server's
         // end decides, on its own clock.
-        assert_eq!(secs(window_until(asked, 900, Some(1_030), Some(1_000))), Some(26));
-        // Over, or too close to it: nothing opens.
-        assert_eq!(secs(window_until(asked, 180, Some(1_000), Some(1_000))), None, "ended");
-        assert_eq!(secs(window_until(asked, 180, Some(900), Some(1_000))), None, "past");
         assert_eq!(
-            secs(window_until(asked, 180, Some(1_004), Some(1_000))),
+            secs(window_until(asked, asked, 900, Some(1_030), Some(1_000))),
+            Some(26)
+        );
+        // Over, or too close to it: nothing opens.
+        assert_eq!(
+            secs(window_until(asked, asked, 180, Some(1_000), Some(1_000))),
+            None,
+            "ended"
+        );
+        assert_eq!(
+            secs(window_until(asked, asked, 180, Some(900), Some(1_000))),
+            None,
+            "past"
+        );
+        assert_eq!(
+            secs(window_until(asked, asked, 180, Some(1_004), Some(1_000))),
             None,
             "within the margin"
         );
         // No readable end or no Date: the shortest window the server allows.
         assert_eq!(
-            secs(window_until(asked, 900, None, Some(1_000))),
+            secs(window_until(asked, asked, 900, None, Some(1_000))),
             Some(27),
             "unreadable end"
         );
-        assert_eq!(secs(window_until(asked, 900, Some(1_900), None)), Some(27), "no Date");
         assert_eq!(
-            secs(window_until(asked, 2, Some(1_060), Some(1_000))),
+            secs(window_until(asked, asked, 900, Some(1_900), None)),
+            Some(27),
+            "no Date"
+        );
+        assert_eq!(
+            secs(window_until(asked, asked, 2, Some(1_060), Some(1_000))),
             None,
             "below the margin"
+        );
+        // A slow answer: by the time it came, the window was over here.
+        let late = asked + Duration::from_secs(30);
+        assert_eq!(
+            secs(window_until(asked, late, 180, Some(1_030), Some(1_000))),
+            None,
+            "used up"
+        );
+        assert_eq!(
+            secs(window_until(asked, late, 180, Some(1_180), Some(1_000))),
+            Some(176)
         );
     }
 
     #[test]
-    fn a_new_code_extends_an_open_window_and_replaces_an_ended_one() {
+    fn a_new_code_resets_an_open_window_and_replaces_an_ended_one() {
         let vault = VaultRef::private(103);
         opened(vault, 7, Duration::from_secs(60));
         let first = open_window(vault, 7, |w| w.id).unwrap();

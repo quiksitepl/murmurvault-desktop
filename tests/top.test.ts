@@ -245,6 +245,21 @@ describe("EntryDetail of a top entry", () => {
     expect(w.find("[data-test=top-reveal]").exists()).toBe(true);
   });
 
+  it("hides at once, while Rust is still forgetting", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "vault_entry") return revealed;
+      if (cmd === "vault_entry_hide_top") return new Promise(() => {});
+      if (cmd === "vault_top_status") return status();
+      return null;
+    });
+    const w = mount(EntryDetail, { props: { vault, item, vaultName: "Personal", updated: null } });
+    await flushPromises();
+    await w.get("[data-test=top-hide]").trigger("click");
+    await flushPromises();
+    expect(w.find("[data-test=field-username]").exists()).toBe(false);
+    expect(w.find("[data-test=top-revealed]").exists()).toBe(false);
+  });
+
   it("stops showing revealed values when reading again fails", async () => {
     let read: () => Entry = () => revealed;
     invoke.mockImplementation(async (cmd: string) => {

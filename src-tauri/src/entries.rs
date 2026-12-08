@@ -277,15 +277,18 @@ pub(crate) enum Typed {
 /// gives its username and password (empty fields come back empty); another
 /// type its main value, which must be one non-empty line (several lines,
 /// like recovery codes or a note, are copied, not typed). The values never
-/// leave Rust and are wiped when dropped.
+/// leave Rust and are wiped when dropped. Also says whether the row is a
+/// top one (read from the cached row, not the caller's word): typing it
+/// stops when its reveal ends.
 pub(crate) fn typed_values(
     vaults: &Vaults,
     vault: VaultRef,
     id: u64,
     revision: &str,
     unlock: u64,
-) -> Result<Typed, CommandError> {
-    with_record(vaults, vault, id, revision, |record, now| {
+) -> Result<(Typed, bool), CommandError> {
+    read_record(vaults, vault, id, revision, |record, now, revealed_for| {
+        let top = revealed_for.is_some();
         if now != unlock {
             return Err(CommandError::from(UnlockError::Superseded));
         }
@@ -294,7 +297,7 @@ pub(crate) fn typed_values(
             Ok(value.cloned().unwrap_or_else(|| SecretString::new(String::new())))
         };
         if record.kind == "login" {
-            return Ok(Typed::Login(value("username")?, value("password")?));
+            return Ok((Typed::Login(value("username")?, value("password")?), top));
         }
         let (main, _) = fields_of(&record.kind)
             .iter()
@@ -307,7 +310,7 @@ pub(crate) fn typed_values(
         if main.expose().contains(['\n', '\r']) {
             return Err(error("E_MULTILINE"));
         }
-        Ok(Typed::Value(main))
+        Ok((Typed::Value(main), top))
     })
 }
 
@@ -383,7 +386,9 @@ pub fn vault_entry_autotype<R: Runtime>(
             unlock,
             id,
             revision,
-            // Not used to decide anything: a top row types only what its reveal opened.
+            // Not used to decide anything: the row itself says whether it
+            // is a top one (`typed_values`), and a top row types only what
+            // its reveal opened.
             tier: Tier::Soft,
         },
     )
