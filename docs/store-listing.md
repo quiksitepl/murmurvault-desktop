@@ -122,8 +122,8 @@ English:
 > odczytać Twoich sekretów, nie odczyta ich też nikt, kto go przejmie.
 >
 > To aplikacja na komputer do Twojego konta MurmurVault. Zaloguj się
-> przez przeglądarkę, odblokuj sejf frazą dostępu, kluczem dostępu lub Windows
-> Hello, a Twoje sekrety będą o jeden skrót klawiszowy od Ciebie:
+> przez przeglądarkę, odblokuj sejf frazą dostępu, kluczem dostępu lub
+> Windows Hello, a Twoje sekrety będą o jeden skrót klawiszowy od Ciebie:
 >
 > • Autowpisywanie: naciśnij Ctrl+Win+A w formularzu logowania, a
 >   MurmurVault wpisze pasującą nazwę użytkownika i hasło. W przeglądarkach
@@ -136,7 +136,7 @@ English:
 > • Sejfy prywatne i zespołowe, kilka odblokowanych naraz. Każdy blokuje
 >   się po swoim czasie bezczynności i zawsze, gdy zablokujesz komputer.
 > • Działa offline z sejfami, które są już na tym komputerze.
-> • Sekrety top wymagają kodu e-mail i klucza dostępu do odsłonięcia.
+> • Odsłonięcie sekretu top wymaga kodu z e-maila i klucza dostępu.
 > • Okna są ukryte przed zrzutami ekranu i udostępnianiem ekranu.
 >
 > Klucze nigdy nie opuszczają rdzenia aplikacji i nigdy nie są zapisywane
@@ -190,7 +190,7 @@ English:
 > API-Schlüssel und Notizen in Tresoren auf, die auf deinem Gerät
 > verschlüsselt werden, bevor irgendetwas gesendet wird. Der Server
 > speichert nur Chiffretext: Er kann deine Geheimnisse nicht lesen, und
-> auch niemand, der ihn in die Hände bekommt.
+> auch sonst niemand, der ihn in die Hände bekommt.
 >
 > Das ist die Desktop-App für dein MurmurVault-Konto. Melde dich über
 > deinen Browser an, entsperre einen Tresor mit seiner Passphrase, einem

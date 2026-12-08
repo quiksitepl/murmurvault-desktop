@@ -30,14 +30,17 @@ Tags after each item say where it applies.
 ## 1. Packages from the release run
 
 - [ ] Both jobs passed and were approved. The run's commit is on `main`.
-- [ ] GitHub release: DMG, `MurmurVault.app.tar.gz`, `.sig`, and
-      `latest.json` with `darwin-aarch64` and `darwin-x86_64`. *(mac)*
+- [ ] GitHub release: the versioned DMG, `MurmurVault.dmg`,
+      `MurmurVault.app.tar.gz`, `.sig`, and `latest.json` with
+      `darwin-aarch64` and `darwin-x86_64`. *(mac)*
 - [ ] `https://github.com/quiksitepl/murmurvault-desktop/releases/latest/download/latest.json`
-      shows the new version (stable only). *(mac)*
+      shows the new version, and `…/releases/latest/download/MurmurVault.dmg`
+      downloads it (stable only). *(mac)*
 - [ ] Sentry → murmurvault-desktop → Debug Files lists this release's two
       dSYMs plus the exe and PDB for x64 and ARM64.
 - [ ] The `murmurvault-msix-<version>` artifact is there, not
-      `…-sideload-only` (stable only). *(w11, w10)*
+      `…-sideload-only` (stable 1.0.0 or later; `0.x` and pre-releases get
+      `…-sideload-only`). *(w11, w10)*
 
 ## 2. Install
 
@@ -69,9 +72,9 @@ Tags after each item say where it applies.
 - [ ] **426:** set the staging minimum version above the build's
       (web config `mobile.min_version.macos` / `.windows`, env
       `MOBILE_MIN_VERSION_MACOS` / `MOBILE_MIN_VERSION_WINDOWS`), with a
-      staging build or a local override. The notice blocks vault use and offers the update
-      (mac) or the Store page (Windows). Raise the minimum back afterwards.
-      *(all)*
+      staging build or a local override. The notice blocks vault use and
+      offers the update (mac) or the Store page (Windows). Raise the
+      minimum back afterwards. *(all)*
 
 ## 4. Sign-in and session
 
@@ -129,8 +132,8 @@ Tags after each item say where it applies.
 - [ ] First run on mac: the Accessibility prompt appears, and auto-type
       works after the grant. *(mac)*
 - [ ] A shortcut taken by another app shows the warning. Rebinding works,
-      and a chord that types a character (Ctrl+Alt on Windows, ⌥ or ⇧⌥ alone on
-      mac) is refused. *(all)*
+      and a chord that types a character (Ctrl+Alt on Windows, ⌥ or ⇧⌥
+      alone on mac) is refused. *(all)*
 
 ## 8. Privacy and crash reports
 
