@@ -44,6 +44,8 @@
   "MurmurVault could not check whether it may type into that window.": "MurmurVault konnte nicht prüfen, ob es in dieses Fenster tippen darf.",
   "MurmurVault needs the Accessibility permission to type. Allow it in System Settings, then press the shortcut again.": "MurmurVault benötigt die Berechtigung für Bedienungshilfen, um zu tippen. Erlaube sie in den Systemeinstellungen und drücke das Tastenkürzel erneut.",
   "No login matches this window. Search for one, then press Enter to type it.": "Kein Login passt zu diesem Fenster. Suche eines und drücke die Eingabetaste, um es einzugeben.",
+  "MurmurVault couldn't read this page's address. Check that you're on the right site, then choose the login to type.": "MurmurVault konnte die Adresse dieser Seite nicht lesen. Prüfe, ob du auf der richtigen Website bist, und wähle dann das Login zum Eingeben.",
+  "MurmurVault couldn't confirm that the page is still on the site this login matched, so nothing was typed. Press the shortcut again.": "MurmurVault konnte nicht bestätigen, dass die Seite noch auf der Website ist, zu der dieses Login passte, daher wurde nichts eingegeben. Drücke das Tastenkürzel erneut.",
   "No window is in front to type into.": "Im Vordergrund ist kein Fenster, in das getippt werden kann.",
   "Not active: another app or the system uses it.": "Nicht aktiv: Eine andere App oder das System verwendet es.",
   "The default is used by another app or the system, so this shortcut was kept.": "Die Standardkombination verwendet eine andere App oder das System, daher wurde diese beibehalten.",

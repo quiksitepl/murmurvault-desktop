@@ -7,16 +7,27 @@
 //! 1. takes the single-flight slot (`BUSY` otherwise) and captures the
 //!    focused app, window, field and window title on the hotkey thread,
 //!    before anything else (logging, the palette) can move focus;
-//! 2. on a worker, matches the title against every unlocked vault's index
-//!    (a login's name or its URL's registrable domain; locked vaults are
-//!    skipped, never unlocked);
-//! 3. one match: types it. Two or more: the palette opens as a picker of
-//!    those entries near the cursor, holding the capture and the slot until
-//!    it closes. None: the palette opens with the title as its query.
+//! 2. on a worker, matches every unlocked vault's index (locked vaults are
+//!    skipped, never unlocked) against what the target shows ([`Matching`]):
+//!    outside a browser, the window title (a login's name or its URL's
+//!    registrable domain); in a known browser, the page's address read
+//!    through accessibility (the login's registrable domain must be the
+//!    page's), never the title, which the page sets itself. A browser page
+//!    whose address can't be read falls back to the title, confirmed in the
+//!    picker;
+//! 3. one match: types it. Two or more, or any match that must be
+//!    confirmed: the palette opens as a picker of those entries near the
+//!    cursor, holding the capture and the slot until it closes. None: the
+//!    palette opens with the title (in a browser, the page's domain) as its
+//!    query.
 //!    Nothing unlocked: the palette asks for an unlock (passphrase, passkey,
 //!    Touch ID / Windows Hello), holding the capture and the slot; once a
-//!    vault unlocks there, the title is matched again and the run goes on
-//!    as above ([`resume`]). Signed out: the palette says so.
+//!    vault unlocks there, the target is matched again
+//!    ([`Matching::after_unlock`]) and the run goes on as above
+//!    ([`resume`]). Signed out: the palette says so.
+//! 4. a match made for a site is typed after the palette closed (after an
+//!    unlock, or chosen in the picker) only while the page is still on
+//!    that site ([`still_on_site`]).
 //!
 //! Values are read under the locks for the unlock the entry was matched
 //! under (`entries::login_credentials`), typed with the M0 safety model
@@ -35,6 +46,7 @@ use murmurvault_input::focus::Frontmost;
 use murmurvault_vault::index::{self, Tier};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
+use zeroize::Zeroizing;
 
 use crate::account::CommandError;
 use crate::entries::Typed;
@@ -98,30 +110,131 @@ impl From<CommandError> for Notice {
     }
 }
 
-/// What the chord does once the title is matched.
+/// What the logins are matched against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Matching {
+    /// Not a known browser: the window title.
+    Title,
+    /// A browser on an http(s) page: the page's registrable domain only.
+    /// The title is ignored: the page sets it, and a phishing page can call
+    /// itself "github.com — Sign in".
+    Site(Zeroizing<String>),
+    /// A browser whose page address could not be read (the address bar has
+    /// the focus, an `about:` page, no accessibility answer): the title,
+    /// but nothing is typed without the person choosing it in the picker.
+    TitleConfirmed,
+}
+
+impl Matching {
+    /// `browser`: the target is a known browser; `url`: the address of the
+    /// page that holds the field, when it could be read.
+    pub fn of(browser: bool, url: Option<&str>) -> Self {
+        if !browser {
+            return Self::Title;
+        }
+        match url.and_then(web_domain) {
+            Some(domain) => Self::Site(domain),
+            None => Self::TitleConfirmed,
+        }
+    }
+
+    /// Every match goes through the picker, even a single one.
+    pub fn confirm(&self) -> bool {
+        matches!(self, Self::TitleConfirmed)
+    }
+
+    /// The site matches were made for, checked again before typing once
+    /// the palette has handed focus back ([`still_on_site`]).
+    fn site(&self) -> Option<Zeroizing<String>> {
+        match self {
+            Self::Site(domain) => Some(domain.clone()),
+            Self::Title | Self::TitleConfirmed => None,
+        }
+    }
+
+    /// After an unlock in the palette: what the page shows now, with two
+    /// exceptions. A site read at the chord stands when no site can be
+    /// read now (Windows reads it through the focused element, which is
+    /// the palette's while it is in front); it is checked again before
+    /// typing, once the page has the focus back. And a target seen as a
+    /// browser at the chord never drops to plain title matching. Another
+    /// site read now wins: the page may have changed during the unlock.
+    pub fn after_unlock(at_chord: &Self, now: Self) -> Self {
+        match (at_chord, now) {
+            (Self::Site(domain), Self::TitleConfirmed | Self::Title) => Self::Site(domain.clone()),
+            (Self::TitleConfirmed, Self::Title) => Self::TitleConfirmed,
+            (_, now) => now,
+        }
+    }
+
+    /// The search the palette opens with when nothing matches.
+    fn query(&self, title: Option<&str>) -> Option<String> {
+        match self {
+            Self::Site(domain) => Some(domain.to_string()),
+            Self::Title | Self::TitleConfirmed => title.map(str::to_string),
+        }
+    }
+}
+
+/// The registrable domain of an `http:` or `https:` address (any case),
+/// also inside a `blob:` address (`blob:https://site/…` has that site's
+/// origin). Any other scheme (`about:`, `file:`, `chrome:`, `data:`) or an
+/// address without a host has none: those pages are not a site a login
+/// belongs to.
+fn web_domain(url: &str) -> Option<Zeroizing<String>> {
+    let url = url.trim();
+    let url = match url.get(..5) {
+        Some(blob) if blob.eq_ignore_ascii_case("blob:") => &url[5..],
+        _ => url,
+    };
+    let (scheme, _) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let host = index::host_of(url)?;
+    let domain = index::registrable_domain(host.expose())?;
+    Some(Zeroizing::new(domain.expose().to_string()))
+}
+
+/// What the chord does once the target is matched.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     /// Nothing unlocked: the palette asks for an unlock first.
     Unlock,
-    /// No match: the palette, the title as its query.
+    /// No match: the palette, with [`Matching::query`] as its query.
     Search,
     Type(Candidate),
     Pick(Vec<Candidate>),
+    /// Matches that must be chosen in the picker, even a single one: the
+    /// page's address could not be read ([`Matching::TitleConfirmed`]).
+    Confirm(Vec<Candidate>),
 }
 
-pub fn decide(any_unlocked: bool, mut candidates: Vec<Candidate>) -> Decision {
+/// `confirm`: never type without the picker ([`Matching::confirm`]).
+pub fn decide(any_unlocked: bool, mut candidates: Vec<Candidate>, confirm: bool) -> Decision {
     match candidates.len() {
         _ if !any_unlocked => Decision::Unlock,
         0 => Decision::Search,
+        _ if confirm => Decision::Confirm(candidates),
         1 => Decision::Type(candidates.remove(0)),
         _ => Decision::Pick(candidates),
     }
 }
 
-/// Logins of every unlocked vault matching `title`, with whether anything
-/// is unlocked. `None` when signed out.
-fn candidates(vaults: &Vaults, title: Option<&str>) -> Option<(bool, Vec<Candidate>)> {
+/// The notice the picker shows for matches that must be confirmed.
+const URL_UNKNOWN: &str = "URL_UNKNOWN";
+/// The page is no longer on the site a login was matched for.
+const PAGE_CHANGED: &str = "PAGE_CHANGED";
+
+/// Logins of every unlocked vault matching the target (`matching`, and
+/// `title` for the title modes), with whether anything is unlocked. `None`
+/// when signed out.
+fn candidates(vaults: &Vaults, matching: &Matching, title: Option<&str>) -> Option<(bool, Vec<Candidate>)> {
     let folded = murmurvault_core::record::SecretString::new(index::fold(title.unwrap_or_default()));
+    let matches = |i: &index::Item| match matching {
+        Matching::Site(domain) => i.matches_site(domain),
+        Matching::Title | Matching::TitleConfirmed => i.matches_title(folded.expose()),
+    };
     crate::unlock::decrypted_read(vaults, |keyring| {
         let refs = keyring.unlocked();
         let mut found = Vec::new();
@@ -130,18 +243,13 @@ fn candidates(vaults: &Vaults, title: Option<&str>) -> Option<(bool, Vec<Candida
                 continue;
             };
             keyring.with_index(*r, |idx| {
-                found.extend(
-                    idx.items
-                        .iter()
-                        .filter(|i| i.matches_title(folded.expose()))
-                        .map(|i| Candidate {
-                            vault: *r,
-                            unlock,
-                            id: i.id,
-                            revision: i.revision.clone(),
-                            tier: i.tier,
-                        }),
-                );
+                found.extend(idx.items.iter().filter(|i| matches(i)).map(|i| Candidate {
+                    vault: *r,
+                    unlock,
+                    id: i.id,
+                    revision: i.revision.clone(),
+                    tier: i.tier,
+                }));
             });
         }
         (!refs.is_empty(), found)
@@ -228,41 +336,51 @@ fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Tar
     let Some(vaults) = app.try_state::<Vaults>() else {
         return crate::palette::open_notice(app, Notice::code("E_LOCKED"));
     };
-    let Some((any, found)) = candidates(&vaults, target.title()) else {
+    // Read here, on the worker: it asks the app over accessibility.
+    let matching = {
+        let page = target.page_now();
+        Matching::of(page.browser, page.url.as_deref().map(String::as_str))
+    };
+    let Some((any, found)) = candidates(&vaults, &matching, target.title()) else {
         // Signed out (or the screen is locked): the palette says so.
         return crate::palette::open_with(app, None);
     };
-    match decide(any, found) {
-        Decision::Unlock => crate::palette::open_unlock(app, Waiting { target, slot }),
+    match decide(any, found, matching.confirm()) {
+        Decision::Unlock => crate::palette::open_unlock(app, Waiting { target, slot, matching }),
         // The title stays in Rust and the palette's own webview.
-        Decision::Search => {
-            crate::palette::open_search(app, target.title().map(str::to_string), Notice::code("NO_MATCH"))
-        }
+        Decision::Search => crate::palette::open_search(app, matching.query(target.title()), Notice::code("NO_MATCH")),
         Decision::Type(c) => {
             if let Err(n) = type_candidate(&vaults, &target, &c, Options::default(), Kinds::Logins) {
                 crate::palette::open_notice(app, n);
             }
         }
-        Decision::Pick(cs) => crate::palette::open_picker(app, Picker::new(target, slot, cs)),
+        Decision::Pick(cs) => crate::palette::open_picker(app, Picker::new(target, slot, cs, matching.site()), None),
+        Decision::Confirm(cs) => crate::palette::open_picker(
+            app,
+            Picker::new(target, slot, cs, None),
+            Some(Notice::code(URL_UNKNOWN)),
+        ),
     }
 }
 
 /// The capture and the single-flight slot, held while the palette asks for
 /// an unlock (nothing was unlocked when the chord was pressed); dropped
 /// (slot freed) when it closes. Once a vault unlocks there, [`resume`]
-/// matches the title and goes on as the chord does.
+/// matches the target again and goes on as the chord does.
 pub struct Waiting {
     target: Target,
     slot: FlightGuard,
+    /// What the chord matched by ([`Matching::after_unlock`]).
+    matching: Matching,
 }
 
 /// An unlock in the palette succeeded (`palette_resume`). When the palette,
 /// still at opening `generation`, holds a chord's capture waiting for it,
 /// the run goes on as the chord's: one match is typed, several are offered
-/// in the picker, none opens the search with the title.
+/// in the picker, none opens the search ([`Matching::query`]).
 ///
-/// The captured window's title is read again for this: an unlock may take
-/// a while, and the page may have changed meanwhile. The palette's focus is
+/// The captured window's title and page are read again for this: an
+/// unlock may take a while, and the page may have changed meanwhile. The palette's focus is
 /// waited for first (an OS prompt just had it): only a palette in front
 /// hands focus back to the captured app, and the typing waits for that
 /// app's field to be in front again ([`type_picked`]). Still nothing
@@ -277,25 +395,28 @@ pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
     let decided = tauri::async_runtime::spawn_blocking(move || {
         crate::palette::wait_for_focus(&handle, generation);
         let title = waiting.target.title_now();
+        let title = title.as_deref().map(String::as_str);
+        let now = {
+            let page = waiting.target.page_now();
+            Matching::of(page.browser, page.url.as_deref().map(String::as_str))
+        };
+        let matching = Matching::after_unlock(&waiting.matching, now);
         let found = handle
             .try_state::<Vaults>()
-            .and_then(|vaults| candidates(&vaults, title.as_deref().map(String::as_str)));
+            .and_then(|vaults| candidates(&vaults, &matching, title));
         let decision = match found {
-            Some((any, found)) => decide(any, found),
+            Some((any, found)) => decide(any, found, matching.confirm()),
             None => Decision::Unlock,
         };
-        (waiting, title, decision)
+        (waiting, matching.query(title), matching.site(), decision)
     })
     .await;
-    let Ok((waiting, title, decision)) = decided else {
+    let Ok((waiting, query, site, decision)) = decided else {
         return;
     };
     match decision {
         Decision::Unlock => crate::palette::put_back(app, generation, waiting),
-        Decision::Search => {
-            let title = title.as_deref().cloned();
-            crate::palette::search_as(app, generation, title, Notice::code("NO_MATCH"));
-        }
+        Decision::Search => crate::palette::search_as(app, generation, query, Notice::code("NO_MATCH")),
         Decision::Type(c) => {
             // Closed or reopened meanwhile: nothing is typed.
             if !crate::palette::close_as(app, generation, true) {
@@ -303,8 +424,10 @@ pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
             }
             let handle = app.clone();
             let spawned = std::thread::Builder::new().name("autotype".into()).spawn(move || {
-                let Waiting { target, slot: _slot } = waiting;
-                if let Err(n) = type_picked(&handle, &target, &c) {
+                let Waiting {
+                    target, slot: _slot, ..
+                } = waiting;
+                if let Err(n) = type_picked(&handle, &target, &c, site.as_deref().map(String::as_str)) {
                     crate::palette::open_notice(&handle, n);
                 }
             });
@@ -313,7 +436,12 @@ pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
             }
         }
         Decision::Pick(cs) => {
-            crate::palette::picker_as(app, generation, Picker::new(waiting.target, waiting.slot, cs));
+            let picker = Picker::new(waiting.target, waiting.slot, cs, site);
+            crate::palette::picker_as(app, generation, picker, None);
+        }
+        Decision::Confirm(cs) => {
+            let picker = Picker::new(waiting.target, waiting.slot, cs, None);
+            crate::palette::picker_as(app, generation, picker, Some(Notice::code(URL_UNKNOWN)));
         }
     }
 }
@@ -328,14 +456,18 @@ pub struct Picker {
     target: Target,
     _slot: FlightGuard,
     candidates: Vec<Candidate>,
+    /// The site the candidates were matched for: the page must still be
+    /// on it when the chosen one is typed.
+    site: Option<Zeroizing<String>>,
 }
 
 impl Picker {
-    pub fn new(target: Target, slot: FlightGuard, candidates: Vec<Candidate>) -> Self {
+    pub fn new(target: Target, slot: FlightGuard, candidates: Vec<Candidate>, site: Option<Zeroizing<String>>) -> Self {
         Self {
             target,
             _slot: slot,
             candidates,
+            site,
         }
     }
 
@@ -426,10 +558,16 @@ pub fn from_palette<R: Runtime>(app: &AppHandle<R>, run: PaletteRun, c: Candidat
         let result = match run {
             PaletteRun::Picked(picker) => match picker.candidate(c.vault, c.id) {
                 // Typed as matched, under the unlock it was matched under.
-                Some(matched) => type_picked(&handle, &picker.target, matched),
+                Some(matched) => {
+                    let site = picker.site.as_deref().map(String::as_str);
+                    type_picked(&handle, &picker.target, matched, site)
+                }
                 None => Err(Notice::code("E_VALIDATION")),
             },
-            PaletteRun::Captured(Waiting { target, slot: _slot }) => type_picked(&handle, &target, &c),
+            // Chosen in a search: by the person, not by a match.
+            PaletteRun::Captured(Waiting {
+                target, slot: _slot, ..
+            }) => type_picked(&handle, &target, &c, None),
             PaletteRun::Over(previous) => match flight.try_begin() {
                 None => Err(Notice::from(&AutoTypeError::Busy)),
                 Some(_slot) => type_over(&handle, previous, &c),
@@ -444,13 +582,48 @@ pub fn from_palette<R: Runtime>(app: &AppHandle<R>, run: PaletteRun, c: Candidat
     }
 }
 
-fn type_picked<R: Runtime>(app: &AppHandle<R>, target: &Target, c: &Candidate) -> Result<(), Notice> {
+/// Type `c` into `target` once the palette has handed focus back. `site`:
+/// `c` was matched for that site; the page must still be on it.
+fn type_picked<R: Runtime>(
+    app: &AppHandle<R>,
+    target: &Target,
+    c: &Candidate,
+    site: Option<&str>,
+) -> Result<(), Notice> {
     let vaults = app.try_state::<Vaults>().ok_or_else(|| Notice::code("E_LOCKED"))?;
+    if let Some(site) = site {
+        still_on_site(target, site)?;
+    }
     let options = Options {
         focus_wait: FOCUS_BACK,
         ..Options::default()
     };
     type_candidate(&vaults, target, c, options, Kinds::Logins).map(|_| ())
+}
+
+/// The captured browser's page is still on `site`, read once the app is in
+/// front again (up to [`FOCUS_BACK`]; Windows reads the page through the
+/// focused element). The picker or an unlock may have been open a while,
+/// and on Windows the captured window stays the same across navigations.
+/// Another site, or no readable address in time (the app never came back
+/// to the front, or its page can't be read): `PAGE_CHANGED`, nothing
+/// typed. Typing still checks the field before every key.
+fn still_on_site(target: &Target, site: &str) -> Result<(), Notice> {
+    let start = std::time::Instant::now();
+    loop {
+        if murmurvault_input::focus::frontmost().is_some_and(|f| f.pid == target.info.pid) {
+            let page = target.page_now();
+            match Matching::of(page.browser, page.url.as_deref().map(String::as_str)) {
+                Matching::Site(now) if now.as_str() == site => return Ok(()),
+                Matching::Site(_) => return Err(Notice::code(PAGE_CHANGED)),
+                Matching::Title | Matching::TitleConfirmed => {}
+            }
+        }
+        if start.elapsed() >= FOCUS_BACK {
+            return Err(Notice::code(PAGE_CHANGED));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Wait for `previous` to be in front again, capture its focused field and
@@ -559,10 +732,135 @@ mod tests {
 
     #[test]
     fn one_match_types_several_pick_none_searches() {
-        assert_eq!(decide(false, vec![c(1)]), Decision::Unlock, "nothing unlocked");
-        assert_eq!(decide(true, vec![]), Decision::Search);
-        assert_eq!(decide(true, vec![c(1)]), Decision::Type(c(1)));
-        assert_eq!(decide(true, vec![c(1), c(2)]), Decision::Pick(vec![c(1), c(2)]));
+        assert_eq!(decide(false, vec![c(1)], false), Decision::Unlock, "nothing unlocked");
+        assert_eq!(decide(true, vec![], false), Decision::Search);
+        assert_eq!(decide(true, vec![c(1)], false), Decision::Type(c(1)));
+        assert_eq!(decide(true, vec![c(1), c(2)], false), Decision::Pick(vec![c(1), c(2)]));
+    }
+
+    #[test]
+    fn matches_that_need_confirming_are_never_typed_directly() {
+        assert_eq!(decide(false, vec![c(1)], true), Decision::Unlock);
+        assert_eq!(decide(true, vec![], true), Decision::Search);
+        assert_eq!(decide(true, vec![c(1)], true), Decision::Confirm(vec![c(1)]));
+        assert_eq!(
+            decide(true, vec![c(1), c(2)], true),
+            Decision::Confirm(vec![c(1), c(2)])
+        );
+    }
+
+    fn site(domain: &str) -> Matching {
+        Matching::Site(Zeroizing::new(domain.into()))
+    }
+
+    #[test]
+    fn browsers_match_by_page_address_other_apps_by_title() {
+        // Not a browser: the title, whatever the address.
+        assert_eq!(Matching::of(false, None), Matching::Title);
+        assert_eq!(Matching::of(false, Some("https://github.com/")), Matching::Title);
+        // A browser on a web page: its registrable domain.
+        assert_eq!(Matching::of(true, Some("https://github.com/login")), site("github.com"));
+        assert_eq!(
+            Matching::of(true, Some("HTTP://Accounts.Google.com:8443/x?y#z")),
+            site("google.com")
+        );
+        assert_eq!(Matching::of(true, Some("http://localhost:3000/")), site("localhost"));
+        // A blob page has its creator's origin.
+        assert_eq!(
+            Matching::of(true, Some("blob:https://evil.example/1234")),
+            site("evil.example")
+        );
+        assert_eq!(
+            Matching::of(true, Some("BLOB:https://github.com/1")),
+            site("github.com")
+        );
+        assert_eq!(Matching::of(true, Some("https://192.168.1.1/")), site("192.168.1.1"));
+        assert_eq!(
+            Matching::of(true, Some("https://github.com@evil.example/")),
+            site("evil.example"),
+            "userinfo is not the host"
+        );
+        // A browser without a readable web address: the title, confirmed.
+        for url in [
+            None,
+            Some(""),
+            Some("about:blank"),
+            Some("chrome://settings"),
+            Some("file:///Users/me/login.html"),
+            Some("blob:null/1234"),
+            Some("blob:blob:https://github.com/1234"),
+            Some("data:text/html,github.com"),
+            Some("view-source:https://github.com/"),
+            Some("javascript://github.com"),
+            Some("https://"),
+            Some("github.com"),
+        ] {
+            assert_eq!(Matching::of(true, url), Matching::TitleConfirmed, "{url:?}");
+        }
+        assert!(Matching::TitleConfirmed.confirm());
+        assert!(!Matching::Title.confirm());
+        assert!(!site("github.com").confirm());
+    }
+
+    #[test]
+    fn after_an_unlock_the_page_read_now_wins_unless_its_address_is_unreadable() {
+        // Windows: the palette has the focus, so the address can't be read
+        // now; the chord's site stands (and is checked before typing).
+        assert_eq!(
+            Matching::after_unlock(&site("github.com"), Matching::TitleConfirmed),
+            site("github.com")
+        );
+        // The page moved to another site during the unlock.
+        assert_eq!(
+            Matching::after_unlock(&site("github.com"), site("evil.example")),
+            site("evil.example")
+        );
+        // Nothing becomes a site unless a site is read now (and checked
+        // again before typing).
+        assert_eq!(
+            Matching::after_unlock(&Matching::TitleConfirmed, Matching::TitleConfirmed),
+            Matching::TitleConfirmed
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::Title, site("github.com")),
+            site("github.com")
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::TitleConfirmed, site("github.com")),
+            site("github.com")
+        );
+        // Seen as a browser at the chord: never plain title matching later.
+        assert_eq!(
+            Matching::after_unlock(&site("github.com"), Matching::Title),
+            site("github.com")
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::TitleConfirmed, Matching::Title),
+            Matching::TitleConfirmed
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::Title, Matching::Title),
+            Matching::Title
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::Title, Matching::TitleConfirmed),
+            Matching::TitleConfirmed
+        );
+        assert_eq!(
+            site("github.com").site().as_deref().map(String::as_str),
+            Some("github.com")
+        );
+        assert_eq!(Matching::TitleConfirmed.site(), None);
+        assert_eq!(Matching::Title.site(), None);
+    }
+
+    #[test]
+    fn a_search_in_a_browser_starts_from_the_page_domain_not_the_title() {
+        let title = Some("github.com — Sign in");
+        assert_eq!(site("evil.example").query(title).as_deref(), Some("evil.example"));
+        assert_eq!(Matching::Title.query(title).as_deref(), title);
+        assert_eq!(Matching::TitleConfirmed.query(title).as_deref(), title);
+        assert_eq!(Matching::Title.query(None), None);
     }
 
     #[test]

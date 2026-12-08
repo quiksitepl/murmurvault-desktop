@@ -14,6 +14,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import PaletteApp from "../src/components/PaletteApp.vue";
+import { noticeMessage } from "../src/lib/autotype";
 import { setLocale } from "../src/lib/i18n";
 import type { PaletteHit, PaletteResults } from "../src/lib/palette";
 
@@ -307,6 +308,28 @@ describe("PaletteApp", () => {
     await flushPromises();
     expect(calls("palette_autotype")).toHaveLength(1);
     expect(w.find("[data-test=palette-error]").exists()).toBe(true);
+    w.unmount();
+  });
+
+  it("shows why a single match must be chosen above the picker's list", async () => {
+    setLocale("en");
+    results = { standing: "ready", hits: [hit(1, "GitHub")] };
+    const w = mount(PaletteApp, { attachTo: document.body });
+    await flushPromises();
+    const notice = { code: "URL_UNKNOWN", reason: null, eventsPosted: null };
+    emit("palette-opened", { generation: 1, query: null, picker: true, notice });
+    await flushPromises();
+    // The notice takes the picker's place above the list; the one match is listed, not typed.
+    expect(w.get("[data-test=palette-notice]").text()).toBe(noticeMessage(notice));
+    expect(w.find("[data-test=palette-picker]").exists()).toBe(false);
+    expect(w.findAll("[data-test=palette-hit]")).toHaveLength(1);
+    const html = w.html();
+    expect(html.indexOf('data-test="palette-notice"')).toBeLessThan(html.indexOf('data-test="palette-hits"'));
+    expect(calls("palette_autotype")).toEqual([]);
+    // Enter on it types it.
+    await w.get("[data-test=palette]").trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(calls("palette_autotype")).toHaveLength(1);
     w.unmount();
   });
 

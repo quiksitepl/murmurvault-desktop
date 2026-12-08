@@ -38,8 +38,21 @@ describe("auto-type notices", () => {
     expect(needsPermission(null)).toBe(false);
   });
 
+  it("say why a browser page's match must be chosen", () => {
+    expect(noticeMessage(notice("URL_UNKNOWN"))).toBe(
+      "MurmurVault couldn't read this page's address. Check that you're on the right site, then choose the login to type.",
+    );
+    expect(needsPermission(notice("URL_UNKNOWN"))).toBe(false);
+    expect(noticeMessage(notice("PAGE_CHANGED"))).toBe(
+      "MurmurVault couldn't confirm that the page is still on the site this login matched, so nothing was typed. Press the shortcut again.",
+    );
+  });
+
   it("are translated", () => {
     setLocale("pl");
     expect(noticeMessage(notice("BUSY"))).toBe("Autowpisywanie już trwa.");
+    expect(noticeMessage(notice("URL_UNKNOWN"))).toBe(
+      "MurmurVault nie mógł odczytać adresu tej strony. Sprawdź, czy to właściwa witryna, i wybierz login do wpisania.",
+    );
   });
 });

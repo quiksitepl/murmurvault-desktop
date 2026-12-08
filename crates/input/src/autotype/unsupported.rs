@@ -1,4 +1,4 @@
-use super::{AbortReason, AutoTypeError, Event, Focus, Platform, Status};
+use super::{AbortReason, AutoTypeError, Event, Focus, Page, Platform, Status};
 
 pub fn status() -> Status {
     Status {
@@ -20,6 +20,10 @@ pub struct Captured {
 
 pub fn window_title(_: &()) -> Option<String> {
     None
+}
+
+pub fn page(_: &Captured) -> Page {
+    Page::default()
 }
 
 pub fn capture() -> Result<Captured, AutoTypeError> {

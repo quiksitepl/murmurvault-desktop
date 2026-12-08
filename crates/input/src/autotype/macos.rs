@@ -5,15 +5,21 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::time::Instant;
 
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::url::CFURL;
 use core_foundation_sys::base::{CFEqual, CFTypeRef};
+use zeroize::Zeroizing;
 
-use super::{confirm_capture, AbortReason, AutoTypeError, Event, Focus, Platform, PreFocus, Status};
+use super::{
+    confirm_capture, inherits_origin, is_browser_bundle, AbortReason, AutoTypeError, Event, Focus, Page, Platform,
+    PreFocus, Status, MAX_PARENTS, PAGE_BUDGET,
+};
 
 type AXUIElementRef = CFTypeRef;
 type CGEventRef = *mut c_void;
@@ -42,6 +48,7 @@ unsafe extern "C" {
     fn AXUIElementCopyAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: *mut CFTypeRef) -> i32;
     fn AXUIElementSetAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: CFTypeRef) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> i32;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -341,6 +348,118 @@ pub fn window_title(window: &AxRef) -> Option<String> {
     copy_attribute(window.as_ptr(), "AXTitle")
         .and_then(|t| t.0.downcast::<CFString>())
         .map(|t| t.to_string())
+}
+
+/// The element's `AXRole`, if readable.
+fn role_of(element: AXUIElementRef) -> Option<String> {
+    copy_attribute(element, "AXRole")
+        .and_then(|r| r.0.downcast::<CFString>())
+        .map(|r| r.to_string())
+}
+
+/// Whether a running app is a known browser by its bundle id. `None`: no
+/// such running app (it can't be identified). An app without a bundle id
+/// (a plain executable) is not a known browser.
+fn known_browser(pid: i32) -> Option<bool> {
+    // A worker thread has no autorelease pool of its own.
+    objc2::rc::autoreleasepool(|_| {
+        let app = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        Some(
+            app.bundleIdentifier()
+                .is_some_and(|id| is_browser_bundle(&id.to_string())),
+        )
+    })
+}
+
+/// How long one accessibility read on the way up may take.
+const STEP_TIMEOUT_SECS: f32 = 0.25;
+
+/// A web area's `AXURL` (a CFURL; some apps give a string).
+fn url_of(web_area: &AxRef) -> Option<Zeroizing<String>> {
+    let value = copy_attribute(web_area.as_ptr(), "AXURL")?;
+    let url = match value.0.downcast::<CFURL>() {
+        Some(url) => url.get_string().to_string(),
+        None => value.0.downcast::<CFString>()?.to_string(),
+    };
+    let url = Zeroizing::new(url);
+    (!url.trim().is_empty()).then_some(url)
+}
+
+/// Where the walk up from the field ended.
+enum WebArea {
+    /// Reached the captured window without passing a web area: the field
+    /// is not web content.
+    Outside,
+    /// The nearest web area with an origin of its own: its address, `None`
+    /// when unreadable.
+    Inside(Option<Zeroizing<String>>),
+    /// The walk could not finish (too deep, too slow, a read failed): it
+    /// may be web content, so it counts as such (fails closed).
+    Unknown,
+}
+
+/// Walks up from `element` (at most [`MAX_PARENTS`] steps, within
+/// [`PAGE_BUDGET`]) to the nearest `AXWebArea`, the frame that holds the
+/// field. A frame without an origin of its own ([`inherits_origin`]) gives
+/// way to the web area around it; any other frame's address, readable or
+/// not, is never replaced by an outer frame's. Only reaching the captured
+/// window itself (compared as an AX object, not by role: a page chooses
+/// the roles of its own elements) means the field is outside any page
+/// (browser chrome, such as the address bar, or a native app).
+fn web_area(element: &AxRef, window: &AxRef) -> WebArea {
+    let start = Instant::now();
+    let mut inside = false;
+    let mut current = element.clone();
+    for _ in 0..MAX_PARENTS {
+        if start.elapsed() >= PAGE_BUDGET {
+            return WebArea::Unknown;
+        }
+        if current == *window {
+            // Above every page: an `about:` frame at the top has no
+            // address to give.
+            return if inside {
+                WebArea::Inside(None)
+            } else {
+                WebArea::Outside
+            };
+        }
+        // SAFETY: live element. The timeout stays with the AX object, the
+        // captured field's included (it is only compared after this).
+        unsafe { AXUIElementSetMessagingTimeout(current.as_ptr(), STEP_TIMEOUT_SECS) };
+        match role_of(current.as_ptr()).as_deref() {
+            None => return WebArea::Unknown,
+            Some("AXWebArea") => {
+                inside = true;
+                match url_of(&current) {
+                    Some(url) if inherits_origin(&url) => {}
+                    url => return WebArea::Inside(url),
+                }
+            }
+            Some(_) => {}
+        }
+        match copy_attribute(current.as_ptr(), "AXParent") {
+            Some(parent) => current = parent,
+            None => return WebArea::Unknown,
+        }
+    }
+    WebArea::Unknown
+}
+
+/// A browser: a known one, any app whose field sits in a web area (its
+/// title is the page's) or may (the walk could not finish), or an app that
+/// can't be identified.
+pub fn page(captured: &Captured) -> Page {
+    let known = known_browser(captured.focus.pid);
+    let (web, url) = match web_area(&captured.focus.element, &captured.focus.window) {
+        WebArea::Outside => (false, None),
+        WebArea::Inside(url) => (true, url),
+        WebArea::Unknown => (true, None),
+    };
+    // An address comes only from a web area, which makes it a browser.
+    Page {
+        browser: known.unwrap_or(true) || web,
+        url,
+    }
 }
 
 pub fn capture() -> Result<Captured, AutoTypeError> {
