@@ -93,6 +93,47 @@ impl std::fmt::Debug for Bearer {
     }
 }
 
+/// Crash reports (plan Q18, opt-in): posted to the report server with the
+/// same TLS as the API (rustls, the OS verifier), HTTPS only, no redirects,
+/// no proxy-auth or cookies. Nothing else in the app talks to it.
+pub struct ReportClient {
+    http: reqwest::Client,
+}
+
+impl ReportClient {
+    pub fn new(user_agent: &str) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_config()?)
+            .https_only(true)
+            .timeout(TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(user_agent)
+            .build()
+            .map_err(|_| ApiError::new(ErrorCode::Tls))?;
+        Ok(Self { http })
+    }
+
+    /// POST `body` (`content_type`) to `url` with the `X-Sentry-Auth`
+    /// header. The answer's body is not read.
+    pub async fn post(&self, url: &str, auth: &str, content_type: &str, body: Vec<u8>) -> Result<()> {
+        let answer = self
+            .http
+            .post(url)
+            .header("X-Sentry-Auth", auth)
+            .header(CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Network))?;
+        if answer.status().is_success() {
+            Ok(())
+        } else {
+            Err(ApiError::new(ErrorCode::Network))
+        }
+    }
+}
+
 pub struct ApiClient {
     env: Environment,
     http: reqwest::Client,

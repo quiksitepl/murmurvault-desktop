@@ -1,6 +1,8 @@
-//! App settings kept on this computer (plan Q16, Q23): how long a copied
-//! value stays on the clipboard, the language picked here, and launch at
-//! login (the OS keeps that one: it is read back from it, never stored).
+//! App settings kept on this computer (plan Q16, Q18, Q23): how long a
+//! copied value stays on the clipboard, the language picked here, hiding
+//! the windows from screen capture (on by default), crash reports (off by
+//! default), and launch at login (the OS keeps that one: it is read back
+//! from it, never stored).
 //!
 //! The language is also the account's (`PUT me/locale`), so the server's
 //! emails follow it; the choice made here wins on this computer even when
@@ -9,10 +11,11 @@
 //! language.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use murmurvault_client::session::{State as SessionState, Status};
 use murmurvault_client::Session;
@@ -35,6 +38,11 @@ struct Stored {
     /// The account `locale` could not be sent to yet (offline): sent again
     /// when it is signed in here next.
     locale_unsynced_for: Option<u64>,
+    /// The windows are hidden from screenshots and screen sharing (plan
+    /// Q18).
+    capture_exclusion: bool,
+    /// The person opted in to crash reports (plan Q18).
+    crash_reports: bool,
 }
 
 impl Default for Stored {
@@ -43,6 +51,8 @@ impl Default for Stored {
             clipboard_clear_secs: CLIPBOARD_DEFAULT,
             locale: None,
             locale_unsynced_for: None,
+            capture_exclusion: true,
+            crash_reports: false,
         }
     }
 }
@@ -73,9 +83,20 @@ pub struct Settings {
     inner: Mutex<Inner>,
     /// One `PUT me/locale` at a time, so quick changes land in order.
     sending_locale: tokio::sync::Mutex<()>,
+    /// One privacy toggle at a time: what is stored and what is applied
+    /// change together.
+    toggling: tokio::sync::Mutex<()>,
+    /// The capture setting in force didn't take on every window (at
+    /// startup, or going back after a failed change): Settings says so.
+    capture_failed: AtomicBool,
 }
 
 impl Settings {
+    /// Whether the capture setting in force took on every window.
+    pub fn capture_applied(&self, ok: bool) {
+        self.capture_failed.store(!ok, Ordering::SeqCst);
+    }
+
     fn slot(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -84,6 +105,20 @@ impl Settings {
     /// (or its vault locks).
     pub fn clipboard_clear_secs(&self) -> u64 {
         self.slot().stored.clipboard_clear_secs
+    }
+
+    pub fn capture_exclusion(&self) -> bool {
+        self.slot().stored.capture_exclusion
+    }
+
+    pub fn crash_reports(&self) -> bool {
+        self.slot().stored.crash_reports
+    }
+
+    /// Whether changes reach the disk (no app-data folder: kept for this
+    /// run only).
+    fn persists(&self) -> bool {
+        self.slot().file.is_some()
     }
 
     fn update(&self, f: impl FnOnce(&mut Stored)) -> Result<(), CommandError> {
@@ -133,6 +168,8 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
             file,
         }),
         sending_locale: tokio::sync::Mutex::new(()),
+        toggling: tokio::sync::Mutex::new(()),
+        capture_failed: AtomicBool::new(false),
     });
 }
 
@@ -163,29 +200,113 @@ pub struct SettingsView {
     /// The language picked here hasn't reached the account yet.
     pub locale_unsynced: bool,
     pub launch_at_login: LaunchAtLogin,
+    pub capture_exclusion: bool,
+    /// `capture_exclusion` didn't take on every window.
+    pub capture_exclusion_failed: bool,
+    /// Whether reports are on for this run.
+    pub crash_reports: bool,
+    /// What is stored differs (an opt-out that couldn't be saved): the next
+    /// run starts with the stored one.
+    pub crash_reports_unsaved: bool,
 }
 
 #[tauri::command]
-pub async fn settings_get(settings: State<'_, Settings>) -> Result<SettingsView, CommandError> {
-    let (clipboard_clear_secs, locale, locale_unsynced) = {
-        let inner = settings.slot();
-        let s = &inner.stored;
-        (
-            s.clipboard_clear_secs,
-            s.locale.clone(),
-            s.locale_unsynced_for.is_some(),
-        )
-    };
+pub async fn settings_get(
+    account: State<'_, Account>,
+    settings: State<'_, Settings>,
+) -> Result<SettingsView, CommandError> {
     let launch_at_login = tauri::async_runtime::spawn_blocking(login::state)
         .await
         .unwrap_or(LaunchAtLogin::Unsupported);
+    // After any privacy change still being applied (a view opened meanwhile
+    // gets what it led to), and all of it read at once.
+    let _one = settings.toggling.lock().await;
+    let stored = settings.slot().stored.clone();
     Ok(SettingsView {
-        clipboard_clear_secs,
+        clipboard_clear_secs: stored.clipboard_clear_secs,
         clipboard_choices: CLIPBOARD_CHOICES,
-        locale,
-        locale_unsynced,
+        // Pending for the account signed in now: another's isn't this one's.
+        locale_unsynced: stored.locale_unsynced_for.is_some()
+            && stored.locale_unsynced_for == account.session.signed_in_account().map(|(_, id)| id),
+        locale: stored.locale,
         launch_at_login,
+        capture_exclusion: stored.capture_exclusion,
+        capture_exclusion_failed: settings.capture_failed.load(Ordering::SeqCst),
+        crash_reports: crate::crash::enabled(),
+        // Off for this run, but the next run may start with them on.
+        crash_reports_unsaved: !crate::crash::enabled() && (stored.crash_reports || !settings.persists()),
     })
+}
+
+/// Hide every window from screenshots and screen sharing, or show them
+/// again: `WDA_EXCLUDEFROMCAPTURE` on Windows, `NSWindowSharingNone` on
+/// macOS (honoured by the older capture APIs; newer ones may still see
+/// the window, so best effort there). The windows start hidden
+/// (`contentProtected` in tauri.conf.json), so nothing shows before this.
+/// Whether every window took it.
+pub fn apply_capture_exclusion<R: Runtime>(app: &AppHandle<R>, on: bool) -> bool {
+    // Every window, even after one failed.
+    let failed = app
+        .webview_windows()
+        .values()
+        .filter(|window| window.set_content_protected(on).is_err())
+        .count();
+    failed == 0
+}
+
+/// Hide the windows from capture, or show them. Applied first and stored
+/// only if every window took it; on a failure the windows go back to what
+/// is stored (`E_CAPTURE_EXCLUSION`).
+#[tauri::command]
+pub async fn settings_set_capture_exclusion<R: Runtime>(
+    app: AppHandle<R>,
+    settings: State<'_, Settings>,
+    on: bool,
+) -> Result<(), CommandError> {
+    let _one = settings.toggling.lock().await;
+    let before = settings.capture_exclusion();
+    if !apply_capture_exclusion(&app, on) {
+        settings.capture_applied(apply_capture_exclusion(&app, before));
+        return Err(code("E_CAPTURE_EXCLUSION"));
+    }
+    if let Err(e) = settings.update(|s| s.capture_exclusion = on) {
+        settings.capture_applied(apply_capture_exclusion(&app, before));
+        return Err(e);
+    }
+    settings.capture_applied(true);
+    Ok(())
+}
+
+/// Crash reports on or off, one change at a time: on is applied once
+/// stored, off at once (and stays off for this run if it can't be stored).
+/// Whether it was stored: `Ok(false)` only for an off that holds but
+/// couldn't be stored. An error means nothing changed (Settings shows the
+/// state as it was, so an opt-out can be tried again).
+#[tauri::command]
+pub async fn settings_set_crash_reports<R: Runtime>(
+    app: AppHandle<R>,
+    settings: State<'_, Settings>,
+    on: bool,
+) -> Result<bool, CommandError> {
+    let _one = settings.toggling.lock().await;
+    // Waits for a report being sent to be cancelled: off the async threads.
+    // Then every window hears of the new consent, to report under it.
+    let apply = || async {
+        tauri::async_runtime::spawn_blocking(move || crate::crash::set_enabled(on))
+            .await
+            .map_err(|_| code("E_CRASH_REPORTS"))?;
+        let _ = app.emit(crate::crash::CONSENT_EVENT, crate::crash::crash_consent());
+        Ok::<(), CommandError>(())
+    };
+    // Off takes effect even if it can't be stored (it fails closed for this
+    // run); on only once stored.
+    if !on {
+        apply().await?;
+        return Ok(settings.update(|s| s.crash_reports = false).is_ok() && settings.persists());
+    }
+    settings.update(|s| s.crash_reports = true)?;
+    apply().await?;
+    Ok(true)
 }
 
 /// How long a copied value stays on the clipboard (one of
@@ -461,6 +582,13 @@ mod tests {
         let kept = load(Some(r#"{"clipboardClearSecs": 0, "locale": "pl", "newer": true}"#));
         assert_eq!(kept.clipboard_clear_secs, 0);
         assert_eq!(kept.locale.as_deref(), Some("pl"));
+        // Hidden from capture unless turned off; no crash reports unless
+        // turned on.
+        assert!(kept.capture_exclusion);
+        assert!(!kept.crash_reports);
+        let changed = load(Some(r#"{"captureExclusion": false, "crashReports": true}"#));
+        assert!(!changed.capture_exclusion);
+        assert!(changed.crash_reports);
     }
 
     #[test]
@@ -473,6 +601,8 @@ mod tests {
                 file: Some(file.clone()),
             }),
             sending_locale: tokio::sync::Mutex::new(()),
+            toggling: tokio::sync::Mutex::new(()),
+            capture_failed: AtomicBool::new(false),
         };
         settings.update(|s| s.clipboard_clear_secs = 120).unwrap();
         settings.update(|s| s.locale = Some("de".into())).unwrap();

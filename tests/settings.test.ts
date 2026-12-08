@@ -227,6 +227,10 @@ const settings = (over: Record<string, unknown> = {}) => ({
   locale: null,
   localeUnsynced: false,
   launchAtLogin: "off",
+  captureExclusion: true,
+  captureExclusionFailed: false,
+  crashReports: false,
+  crashReportsUnsaved: false,
   ...over,
 });
 
@@ -290,6 +294,153 @@ describe("settings", () => {
     const other = mount(SettingsView, { props: { me, shell: shell() } });
     await flushPromises();
     expect(other.find('[data-test="settings-launch"]').exists()).toBe(false);
+  });
+
+  it("hides the windows from capture by default and sends crash reports only when asked", async () => {
+    let failCrash = false;
+    let stored = true;
+    let crashOn = false;
+    invoke.mockImplementation(async (cmd: string, args?: { on: boolean }) => {
+      if (cmd === "settings_get") return settings({ crashReports: crashOn, crashReportsUnsaved: !stored });
+      if (cmd === "settings_set_crash_reports") {
+        if (failCrash) throw fail("E_CRASH_REPORTS");
+        crashOn = args!.on;
+        return stored;
+      }
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    const capture = w.find<HTMLInputElement>('[data-test="capture-exclusion"]');
+    const crash = w.find<HTMLInputElement>('[data-test="crash-reports"]');
+    expect(capture.element.checked).toBe(true);
+    expect(crash.element.checked).toBe(false);
+    await capture.trigger("change");
+    await crash.trigger("change");
+    await flushPromises();
+    expect(calls("settings_set_capture_exclusion")).toEqual([{ on: false }]);
+    expect(calls("settings_set_crash_reports")).toEqual([{ on: true }]);
+    expect(crash.element.checked).toBe(true);
+    // Failed (Rust changed nothing): shown as it is, on, so the opt-out can be tried again.
+    failCrash = true;
+    await crash.trigger("change");
+    await flushPromises();
+    expect(crash.element.checked).toBe(true);
+    expect(w.find('[data-test="settings-error"]').exists()).toBe(true);
+    expect(w.find('[data-test="crash-reports-unsaved"]').exists()).toBe(false);
+    // Off for this run but not saved (Rust says so): shown off, and said.
+    failCrash = false;
+    stored = false;
+    await crash.trigger("change");
+    await flushPromises();
+    expect(calls("settings_set_crash_reports").at(-1)).toEqual({ on: false });
+    expect(crash.element.checked).toBe(false);
+    expect(w.find('[data-test="crash-reports-unsaved"]').exists()).toBe(true);
+  });
+
+  it("says when going back after a failed capture change didn't take either", async () => {
+    let failed = false;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings({ captureExclusionFailed: failed });
+      if (cmd === "settings_set_capture_exclusion") {
+        failed = true;
+        throw fail("E_CAPTURE_EXCLUSION");
+      }
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(false);
+    await w.find('[data-test="capture-exclusion"]').trigger("change");
+    await flushPromises();
+    expect(w.find<HTMLInputElement>('[data-test="capture-exclusion"]').element.checked).toBe(true);
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
+  });
+
+  it("warns when what holds after a failed privacy change can't be read back", async () => {
+    let loaded = false;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") {
+        if (loaded) throw fail("E_IO");
+        loaded = true;
+        return settings({ crashReports: true });
+      }
+      if (cmd.startsWith("settings_set_")) throw fail("E_SETTINGS_SAVE");
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    await w.find('[data-test="capture-exclusion"]').trigger("change");
+    await flushPromises();
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
+    // An opt-out that failed before Rust could confirm it: not shown as off.
+    await w.find('[data-test="crash-reports"]').trigger("change");
+    await flushPromises();
+    expect(w.find<HTMLInputElement>('[data-test="crash-reports"]').element.checked).toBe(true);
+    expect(w.find('[data-test="crash-reports-unsaved"]').exists()).toBe(false);
+    expect(w.find('[data-test="settings-error"]').exists()).toBe(true);
+  });
+
+  it("shows a privacy change only once Rust confirms it", async () => {
+    let answer: (saved: boolean) => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings({ crashReports: true });
+      if (cmd === "settings_set_crash_reports") return new Promise<boolean>((resolve) => (answer = resolve));
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    const crash = w.find<HTMLInputElement>('[data-test="crash-reports"]');
+    await crash.setValue(false);
+    await flushPromises();
+    expect(calls("settings_set_crash_reports")).toEqual([{ on: false }]);
+    // Pending: neither on nor off.
+    expect(crash.element.indeterminate).toBe(true);
+    expect(crash.element.checked).toBe(true);
+    answer(true);
+    await flushPromises();
+    expect(crash.element.indeterminate).toBe(false);
+    expect(crash.element.checked).toBe(false);
+  });
+
+  it("shows protection from capture as neither on nor off while it changes", async () => {
+    let answer: () => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings();
+      if (cmd === "settings_set_capture_exclusion") return new Promise<void>((resolve) => (answer = resolve));
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    const capture = w.find<HTMLInputElement>('[data-test="capture-exclusion"]');
+    await capture.setValue(false);
+    await flushPromises();
+    expect(capture.element.indeterminate).toBe(true);
+    expect(capture.attributes("aria-busy")).toBe("true");
+    answer();
+    await flushPromises();
+    expect(capture.element.indeterminate).toBe(false);
+    expect(capture.element.checked).toBe(false);
+  });
+
+  it("shows crash reports off for this run when the opt-out couldn't be saved, on a later visit too", async () => {
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === "settings_get" ? settings({ crashReports: false, crashReportsUnsaved: true }) : undefined,
+    );
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    expect(w.find<HTMLInputElement>('[data-test="crash-reports"]').element.checked).toBe(false);
+    expect(w.find('[data-test="crash-reports-unsaved"]').exists()).toBe(true);
+  });
+
+  it("says when hiding from capture didn't take, and goes back on a failed change", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings({ captureExclusionFailed: true });
+      if (cmd === "settings_set_capture_exclusion") throw fail("E_CAPTURE_EXCLUSION");
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
+    const capture = w.find<HTMLInputElement>('[data-test="capture-exclusion"]');
+    await capture.trigger("change");
+    await flushPromises();
+    expect(capture.element.checked).toBe(true);
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
   });
 
   it("turns quick unlock on only from an unlocked vault, and off from any", async () => {

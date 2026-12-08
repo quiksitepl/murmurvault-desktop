@@ -9,6 +9,8 @@ import {
   pickedLocale,
   settingsGet,
   settingsOpenLoginItems,
+  settingsSetCaptureExclusion,
+  settingsSetCrashReports,
   settingsSetClipboard,
   settingsSetLaunchAtLogin,
 } from "../lib/settings";
@@ -42,7 +44,10 @@ const guard = async (fn: () => Promise<unknown>) => {
 // Language: switched here at once; the account gets it too (the server's emails follow).
 const LOCALE_NAMES: Record<Locale, string> = { en: "English", pl: "Polski", de: "Deutsch" };
 const localeNotSynced = ref(false);
+/** A language was picked in this view: it reports for itself, not what Settings loaded. */
+let chose = false;
 const chooseLocale = async (l: Locale) => {
+  chose = true;
   pickedLocale.value = l;
   setLocale(l);
   localeNotSynced.value = false;
@@ -86,6 +91,79 @@ const chooseClipboard = (secs: number) =>
     }
   });
 
+// Privacy (plan Q18): hidden from capture by default; crash reports only if opted in.
+const captureExclusion = ref<boolean | null>(null);
+const crashReports = ref<boolean | null>(null);
+/** The capture setting didn't take on every window. */
+const captureFailed = ref(false);
+/** Crash reports are off for this run, but that couldn't be saved. */
+const crashUnsaved = ref(false);
+/**
+ * The privacy change Rust is applying: its box shows neither on nor off (Rust may have changed it
+ * already, or not yet). One at a time: a quick second click waits for the first to land.
+ */
+const pending = ref<"capture" | "crash" | null>(null);
+const privacyBusy = computed(() => pending.value !== null);
+/**
+ * Shows only what Rust confirmed: the box stays as it was until Rust answers (a click alone changes
+ * nothing). A failed change leaves it as it was (Rust changed nothing), then shows what Rust says
+ * holds.
+ */
+const toggle = (
+  which: "capture" | "crash",
+  ev: Event,
+  state: typeof captureExclusion,
+  save: (on: boolean) => Promise<void>,
+  { saved = () => {}, failed = async () => {} }: { saved?: () => void; failed?: () => Promise<void> } = {},
+) =>
+  guard(async () => {
+    const box = ev.target as HTMLInputElement;
+    if (state.value === null) return;
+    const before = state.value;
+    // The click ticked the box already: back until Rust says.
+    box.checked = before;
+    if (privacyBusy.value) return;
+    pending.value = which;
+    try {
+      await save(!before);
+      state.value = !before;
+      saved();
+    } catch (e) {
+      await failed();
+      throw e;
+    } finally {
+      pending.value = null;
+    }
+  });
+/**
+ * After a failed change: what holds now, as Rust has it. If even that can't be read, the warning
+ * shows (`unknown`): what holds can't be known, so it isn't shown as fine.
+ */
+const reloadPrivacy = (unknown: () => void) => reread().catch(unknown);
+const reread = async () => {
+  const s = await settingsGet();
+  captureExclusion.value = s.captureExclusion;
+  captureFailed.value = s.captureExclusionFailed;
+  crashReports.value = s.crashReports;
+  crashUnsaved.value = s.crashReportsUnsaved;
+};
+const toggleCapture = (ev: Event) =>
+  toggle("capture", ev, captureExclusion, settingsSetCaptureExclusion, {
+    saved: () => (captureFailed.value = false),
+    failed: () => reloadPrivacy(() => (captureFailed.value = true)),
+  });
+const toggleCrashReports = (ev: Event) =>
+  toggle(
+    "crash",
+    ev,
+    crashReports,
+    // An opt-out that holds for this run but couldn't be saved: shown off, and said.
+    async (on) => {
+      crashUnsaved.value = !(await settingsSetCrashReports(on));
+    },
+    { failed: () => reloadPrivacy(() => {}) },
+  );
+
 // Launch at login (default off).
 const launch = ref<LaunchAtLogin | null>(null);
 const launchBusy = ref(false);
@@ -104,8 +182,12 @@ onMounted(() =>
     clipboardSecs.value = s.clipboardClearSecs;
     clipboardChoices.value = s.clipboardChoices;
     launch.value = s.launchAtLogin;
+    captureExclusion.value = s.captureExclusion;
+    captureFailed.value = s.captureExclusionFailed;
+    crashUnsaved.value = s.crashReportsUnsaved;
+    crashReports.value = s.crashReports;
     // Still on its way since an earlier visit.
-    if (s.localeUnsynced) localeNotSynced.value = true;
+    if (s.localeUnsynced && !chose) localeNotSynced.value = true;
   }),
 );
 
@@ -278,6 +360,51 @@ const doSignOut = async () => {
       <p v-if="launch === 'blocked'" class="text-sm text-muted-foreground">
         {{ t("Turned off in Task Manager → Startup apps. Turn it on there.") }}
       </p>
+    </section>
+
+    <!-- Privacy -->
+    <section v-if="captureExclusion !== null" class="space-y-3" data-test="settings-privacy">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Privacy") }}</h2>
+      <div class="space-y-1">
+        <label class="flex items-center gap-3 text-sm">
+          <input
+            type="checkbox"
+            data-test="capture-exclusion"
+            :checked="captureExclusion"
+            :indeterminate="pending === 'capture'"
+            :aria-busy="pending === 'capture'"
+            :disabled="privacyBusy"
+            @change="toggleCapture"
+          />
+          {{ t("Hide MurmurVault from screenshots and screen sharing") }}
+        </label>
+        <p class="pl-7 text-xs text-muted-foreground">
+          {{ t("Some screen recorders on macOS can still see it.") }}
+        </p>
+        <p v-if="captureFailed" class="pl-7 text-xs text-destructive" role="alert" data-test="capture-exclusion-failed">
+          {{ t("This didn't take on every window. Turn it off and on to try again.") }}
+        </p>
+      </div>
+      <div class="space-y-1">
+        <label class="flex items-center gap-3 text-sm">
+          <input
+            type="checkbox"
+            data-test="crash-reports"
+            :checked="crashReports ?? false"
+            :indeterminate="pending === 'crash'"
+            :aria-busy="pending === 'crash'"
+            :disabled="privacyBusy"
+            @change="toggleCrashReports"
+          />
+          {{ t("Send crash reports") }}
+        </label>
+        <p class="pl-7 text-xs text-muted-foreground">
+          {{ t("Only error codes, where in the app they happened, the app version and the OS. Never your vaults, entries, names or email.") }}
+        </p>
+        <p v-if="crashUnsaved" class="pl-7 text-xs text-destructive" role="alert" data-test="crash-reports-unsaved">
+          {{ t("Off until MurmurVault restarts. This couldn't be saved.") }}
+        </p>
+      </div>
     </section>
 
     <!-- On the web -->

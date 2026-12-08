@@ -8,6 +8,7 @@ mod activity;
 mod auto_type;
 mod clipboard;
 mod commands;
+mod crash;
 mod entries;
 mod hotkeys;
 mod lock_triggers;
@@ -155,6 +156,10 @@ pub fn run() {
         settings::settings_get,
         settings::settings_set_clipboard,
         settings::settings_set_launch_at_login,
+        settings::settings_set_capture_exclusion,
+        settings::settings_set_crash_reports,
+        crash::crash_report,
+        crash::crash_consent,
         settings::settings_open_login_items,
         settings::account_set_locale,
         activity::security_activity_confirm,
@@ -220,6 +225,10 @@ pub fn run() {
         settings::settings_get,
         settings::settings_set_clipboard,
         settings::settings_set_launch_at_login,
+        settings::settings_set_capture_exclusion,
+        settings::settings_set_crash_reports,
+        crash::crash_report,
+        crash::crash_consent,
         settings::settings_open_login_items,
         settings::account_set_locale,
         activity::security_activity_confirm,
@@ -271,6 +280,14 @@ pub fn run() {
             // Settings and the activity gate before the session: its first
             // status (boot's profile refresh) already finds them.
             settings::init(app.handle());
+            let settings = app.state::<settings::Settings>();
+            crash::init(settings.crash_reports());
+            // The windows start hidden; shown only if the person turned it
+            // off. If a window didn't take it, Settings says so.
+            settings.capture_applied(settings::apply_capture_exclusion(
+                app.handle(),
+                settings.capture_exclusion(),
+            ));
             app.manage(activity::ActivityGate::default());
             // Session first, then every store that registers a wiper, and
             // only then boot: a wipe left pending by the last run must reach

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "palette",
-  "description": "Palette window, every build: its open state, search unlocked vaults, copy from a hit or auto-type it (values never enter the webview), unlock a vault in place (passphrase, passkey, Touch ID / Windows Hello: the main window's unlock commands) and go on with the auto-type that waited for it, the macOS Accessibility prompt, close, open the main window, and the session status for its language. Nothing else: no vault management, no reveal, no quick-unlock setup, no probes.",
+  "description": "Palette window, every build: its open state, search unlocked vaults, copy from a hit or auto-type it (values never enter the webview), unlock a vault in place (passphrase, passkey, Touch ID / Windows Hello: the main window's unlock commands) and go on with the auto-type that waited for it, the macOS Accessibility prompt, close, open the main window, and the session status for its language, and an error code for an opted-in crash report (with the consent it was caught under). Nothing else: no vault management, no reveal, no quick-unlock setup, no probes.",
   "windows": [
     "palette"
   ],
@@ -21,6 +21,8 @@
     "allow-vault-unlock-passphrase",
     "allow-vault-unlock-passkey",
     "allow-vault-unlock-quick",
-    "allow-quick-unlock-status"
+    "allow-quick-unlock-status",
+    "allow-crash-report",
+    "allow-crash-consent"
   ]
 }

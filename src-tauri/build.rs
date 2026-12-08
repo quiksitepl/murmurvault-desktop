@@ -1,4 +1,65 @@
+/// Every error code written in the app's sources (`"E_…"` literals in Rust,
+/// TypeScript and Vue): the only text a crash report may carry (crash.rs).
+/// Generated, so the list can't fall behind the code.
+fn error_codes() {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "ts" | "vue")) {
+                out.push(path);
+            }
+        }
+    }
+
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![root.join("src"), root.join("../src")];
+    if let Ok(crates) = std::fs::read_dir(root.join("../crates")) {
+        dirs.extend(crates.flatten().map(|c| c.path().join("src")));
+    }
+    let mut files = Vec::new();
+    for dir in &dirs {
+        println!("cargo:rerun-if-changed={}", dir.display());
+        walk(dir, &mut files);
+    }
+    let mut codes = BTreeSet::new();
+    for file in files {
+        // Each file too: an edit inside a directory doesn't always change it.
+        println!("cargo:rerun-if-changed={}", file.display());
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        // In any quotes TS allows: "E_…", 'E_…' and `E_…`.
+        for quote in ['"', '\'', '`'] {
+            for (i, _) in text.match_indices(&format!("{quote}E_")) {
+                let rest = &text[i + 1..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(rest.len());
+                if rest[end..].starts_with(quote) && end > 2 {
+                    codes.insert(rest[..end].to_string());
+                }
+            }
+        }
+    }
+    let list: Vec<String> = codes.iter().map(|c| format!("{c:?}")).collect();
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("error_codes.rs");
+    std::fs::write(
+        out,
+        format!("pub const KNOWN_CODES: &[&str] = &[{}];\n", list.join(", ")),
+    )
+    .expect("error_codes.rs");
+}
+
 fn main() {
+    error_codes();
     let mut attributes = tauri_build::Attributes::new();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // Tauri embeds its Common Controls v6 manifest only in the app binary.
@@ -70,6 +131,10 @@ fn main() {
         "settings_get",
         "settings_set_clipboard",
         "settings_set_launch_at_login",
+        "settings_set_capture_exclusion",
+        "settings_set_crash_reports",
+        "crash_report",
+        "crash_consent",
         "settings_open_login_items",
         "account_set_locale",
         "security_activity_confirm",

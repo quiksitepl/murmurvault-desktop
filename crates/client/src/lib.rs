@@ -21,5 +21,5 @@ pub mod types;
 
 pub use env::Environment;
 pub use error::{ApiError, ErrorCode, Result};
-pub use http::{ApiClient, Bearer};
+pub use http::{ApiClient, Bearer, ReportClient};
 pub use session::Session;
