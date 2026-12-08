@@ -529,8 +529,8 @@ fn type_candidate(
         ) => *events_posted,
         Err(_) => 0,
     };
-    if posted > 0 && top.is_some() {
-        crate::top::forget(c.vault, c.id);
+    if let Some(ticket) = top.filter(|_| posted > 0) {
+        crate::top::typed(c.vault, c.id, ticket);
     }
     let report = report.map_err(|e| Notice::from(&e))?;
     vaults.keyring.touch(c.vault);

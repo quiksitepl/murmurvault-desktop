@@ -132,9 +132,11 @@ fn remove(w: &mut Windows, vault: VaultRef) -> bool {
     true
 }
 
-/// Close the window of `vault` (and drop what it revealed).
-fn close(vault: VaultRef) -> bool {
-    all(|w| remove(w, vault))
+/// Close the window of `vault` (and drop what it revealed), if it is still
+/// `window`: the server's answer to a request sent in an earlier window
+/// says nothing of a newer one.
+fn close(vault: VaultRef, window: u64) -> bool {
+    all(|w| w.open.get(&vault).is_some_and(|open| open.id == window) && remove(w, vault))
 }
 
 /// Entry `id` at `revision` is still revealed under `unlock` by the same
@@ -469,7 +471,7 @@ pub async fn vault_entry_reveal_top<R: Runtime>(
         Ok(Some(value)) => value,
         Ok(None) => return Err(code("E_REVEAL_NO_VALUE")),
         Err(e) if e.code == ErrorCode::RevealWindowClosed => {
-            close(vault);
+            close(vault, opened);
             return Err(e.into());
         }
         // A team entry whose top key the owner hasn't shared with this member.
@@ -506,7 +508,10 @@ fn keep(vault: VaultRef, unlock: u64, opened: u64, id: u64, shown: Shown, curren
     open_window(vault, unlock, |w| {
         let hidden_since = w.hidden.get(&id).is_some_and(|&at| at > shown.ticket);
         let same = w.id == opened && !hidden_since && current();
-        if same {
+        // Two reveals of one entry at once: the later one stays, whichever
+        // answer lands last (a run typing it goes on).
+        let newer = w.values.get(&id).is_some_and(|s| s.ticket > shown.ticket);
+        if same && !newer {
             w.values.insert(id, shown);
         }
         same
@@ -514,10 +519,24 @@ fn keep(vault: VaultRef, unlock: u64, opened: u64, id: u64, shown: Shown, curren
     .unwrap_or(false)
 }
 
-/// Drop what was revealed of entry `id` (after auto-type typed it, plan
-/// Q12; Hide). The window stays open.
-/// A reveal of it still on its way is dropped too.
-pub(crate) fn forget(vault: VaultRef, id: u64) {
+/// Drop what auto-type typed (plan Q12: reveal, type, zero): entry `id`'s
+/// values if they are still those of the reveal it typed (`ticket`). A
+/// newer reveal of it, already kept or on its way, stays.
+pub(crate) fn typed(vault: VaultRef, id: u64, ticket: u64) {
+    all(|w| {
+        let Some(open) = w.open.get_mut(&vault) else {
+            return;
+        };
+        if open.values.get(&id).is_some_and(|s| s.ticket == ticket) {
+            open.values.remove(&id);
+            w.changed.push(vault);
+        }
+    });
+}
+
+/// Hide entry `id`: drop what was revealed of it, and a reveal of it still
+/// on its way. The window stays open.
+fn forget(vault: VaultRef, id: u64) {
     all(|w| {
         let Some(open) = w.open.get_mut(&vault) else {
             return;
@@ -719,6 +738,7 @@ mod tests {
     fn a_reveal_still_on_its_way_when_hidden_is_dropped() {
         let vault = VaultRef::private(109);
         opened(vault, 4, Duration::from_secs(60));
+        // Hidden before a reveal began: that reveal is kept (below).
         forget(vault, 9);
         // A reveal began (its window and ticket taken), then Hide, then the
         // server's answer: not kept.
@@ -752,7 +772,11 @@ mod tests {
         assert!(!still_revealed(vault, 2, 9, "r8", 1), "another revision");
         assert!(!still_revealed(vault, 3, 9, "r9", 1), "another unlock");
         assert!(!still_revealed(vault, 2, 9, "r9", 2), "another reveal");
-        assert!(close(vault));
+        // Refused for a request sent in an earlier window: this one stays.
+        let id = open_window(vault, 2, |w| w.id).unwrap();
+        assert!(!close(vault, id + 1_000_000));
+        assert!(still_revealed(vault, 2, 9, "r9", 1));
+        assert!(close(vault, id));
         assert!(!still_revealed(vault, 2, 9, "r9", 1));
         assert!(all(|w| w.changed.contains(&vault)), "the webview hears it");
 
@@ -764,9 +788,13 @@ mod tests {
         // Hidden and revealed again before the next key: still stops (the
         // run types what the first reveal opened, not the second).
         let again = open_window(hidden, 2, |w| w.id).unwrap();
-        assert!(keep(hidden, 2, again, 9, shown(ticket()), || true));
+        let (older, newer) = (ticket(), ticket());
+        assert!(keep(hidden, 2, again, 9, shown(newer), || true));
         assert!(revealed(hidden, 2, 9, "r9").is_some());
         assert!(!still_revealed(hidden, 2, 9, "r9", 1));
+        // An older reveal's answer landing last doesn't replace it.
+        assert!(keep(hidden, 2, again, 9, shown(older), || true));
+        assert!(still_revealed(hidden, 2, 9, "r9", newer));
 
         // Over before the sweeper ran: dropped on the next look, and said.
         let over = VaultRef::private(107);
@@ -780,7 +808,10 @@ mod tests {
         let vault = VaultRef::private(102);
         opened(vault, 5, Duration::from_secs(60));
         assert!(!clear_from(vault, |unlock| unlock == 5), "still unlocked");
-        forget(vault, 9);
+        // Typed under another reveal: what is there now stays.
+        typed(vault, 9, 2);
+        assert!(revealed(vault, 5, 9, "r9").is_some());
+        typed(vault, 9, 1);
         assert!(revealed(vault, 5, 9, "r9").is_none());
         assert!(all(|w| w.changed.contains(&vault)), "the webview hears it");
         assert!(open_window(vault, 5, |_| ()).is_some(), "the window stays");
