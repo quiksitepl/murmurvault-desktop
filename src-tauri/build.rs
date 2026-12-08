@@ -65,6 +65,7 @@ fn main() {
         "palette_autotype",
         "palette_copy",
         "palette_hide",
+        "palette_resume",
         "palette_open_main",
     ])))
     .expect("Tauri build configuration failed");

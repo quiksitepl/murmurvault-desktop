@@ -2,12 +2,14 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
-const listeners = new Map<string, (e: { payload: unknown }) => void>();
+const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (name: string, cb: (e: { payload: unknown }) => void) => {
-    listeners.set(name, cb);
-    return () => listeners.delete(name);
+    const set = listeners.get(name) ?? new Set();
+    set.add(cb);
+    listeners.set(name, set);
+    return () => set.delete(cb);
   }),
 }));
 
@@ -24,7 +26,7 @@ const hit = (id: number, name: string, type = "login", tier: "soft" | "top" = "s
 
 let results: PaletteResults;
 const calls = (cmd: string) => invoke.mock.calls.filter(([c]) => c === cmd).map(([, a]) => a);
-const emit = (name: string, payload: unknown = null) => listeners.get(name)?.({ payload });
+const emit = (name: string, payload: unknown = null) => listeners.get(name)?.forEach((cb) => cb({ payload }));
 const mac = navigator.userAgent;
 
 beforeEach(() => {
@@ -124,6 +126,10 @@ describe("PaletteApp", () => {
     emit("session-changed", {});
     await flushPromises();
     expect(calls("palette_search").length).toBe(before + 3);
+    // Signed out: the main window is where to sign in.
+    results = { standing: "signedOut", hits: [] };
+    emit("session-changed", {});
+    await flushPromises();
     await w.get("[data-test=palette-open-main]").trigger("click");
     expect(calls("palette_open_main")).toHaveLength(1);
     w.unmount();
@@ -341,6 +347,239 @@ describe("PaletteApp", () => {
     const w = await mountOpen();
     await w.get("[data-test=palette]").trigger("keydown", { key: "Escape" });
     expect(calls("palette_hide")).toHaveLength(1);
+    w.unmount();
+  });
+});
+
+describe("PaletteApp unlock", () => {
+  const vault = (kind: "private" | "team", id: number, name: string, passkeys = 0, status = "active") => ({
+    kind,
+    id,
+    name,
+    position: id,
+    secretsTotal: 0,
+    topEnabled: false,
+    autoLockMinutes: 10,
+    passkeys,
+    syncedAt: null,
+    team: kind === "team" ? { ownerName: "O", role: "member", permission: "read", status, rekeyRequired: false, can: null } : null,
+  });
+  let lists: unknown;
+  let quick: unknown;
+  let unlock: (cmd: string, args: unknown) => Promise<unknown>;
+  let resume: () => Promise<unknown>;
+
+  beforeEach(() => {
+    setLocale("en");
+    results = { standing: "locked", hits: [] };
+    lists = {
+      vaults: [vault("private", 1, "Personal"), vault("private", 2, "Work", 1)],
+      teamVaults: [vault("team", 7, "Team"), vault("team", 8, "Invited", 0, "pending")],
+      teamAvailable: true,
+    };
+    quick = { method: "touchId", available: true, enrolled: [{ kind: "private", id: 2 }] };
+    unlock = async () => {
+      results = { standing: "ready", hits: [hit(1, "GitHub")] };
+      return null;
+    };
+    resume = async () => null;
+    invoke.mockImplementation(async (cmd: string, args: unknown) => {
+      switch (cmd) {
+        case "palette_search":
+          return results;
+        case "vaults_list":
+          return lists;
+        case "quick_unlock_status":
+          return quick;
+        case "vault_unlock_passphrase":
+        case "vault_unlock_passkey":
+        case "vault_unlock_quick":
+          return unlock(cmd, args);
+        case "palette_resume":
+          return resume();
+        default:
+          return null;
+      }
+    });
+  });
+
+  const open = async (view: { waiting?: boolean } = {}) => {
+    const w = mount(PaletteApp, { attachTo: document.body });
+    await flushPromises();
+    emit("palette-opened", { generation: 1, query: null, picker: false, waiting: false, notice: null, ...view });
+    await flushPromises();
+    return w;
+  };
+
+  it("offers the unlockable vaults with their methods, quick unlock first", async () => {
+    const w = await open();
+    // No search field while there is nothing to search.
+    expect(w.find("[data-test=palette-query]").exists()).toBe(false);
+    expect(w.get("[data-test=palette-standing]").text()).toBe("Unlock a vault to search it.");
+    const options = w.findAll("[data-test=palette-unlock-vault] option").map((o) => o.text());
+    // A pending invitation can't be unlocked.
+    expect(options).toEqual(["Personal", "Work", "Team"]);
+    // The vault with quick unlock on is chosen, its button focused.
+    expect((w.get("[data-test=palette-unlock-vault]").element as HTMLSelectElement).value).toBe("private:2");
+    expect(document.activeElement).toBe(w.get("[data-test=palette-unlock-quick]").element);
+    expect(w.get("[data-test=palette-unlock-quick]").text()).toContain("Touch ID");
+    expect(w.find("[data-test=palette-unlock-passkey]").exists()).toBe(true);
+    // Another vault: only its own methods, the passphrase focused.
+    await w.get("[data-test=palette-unlock-vault]").setValue("private:1");
+    await flushPromises();
+    expect(w.find("[data-test=palette-unlock-quick]").exists()).toBe(false);
+    expect(w.find("[data-test=palette-unlock-passkey]").exists()).toBe(false);
+    expect(document.activeElement).toBe(w.get("[data-test=palette-unlock-passphrase]").element);
+    // Team vaults switched off on the server: not offered.
+    lists = { ...(lists as object), teamAvailable: false };
+    emit("vaults-changed", { what: "lists" });
+    await flushPromises();
+    expect(w.findAll("[data-test=palette-unlock-vault] option").map((o) => o.text())).toEqual(["Personal", "Work"]);
+    w.unmount();
+  });
+
+  it("unlocks with the passphrase, then searches; Enter submits the form, never types", async () => {
+    quick = { method: "touchId", available: false, enrolled: [] };
+    const w = await open();
+    const field = w.get("[data-test=palette-unlock-passphrase]");
+    await field.setValue("correct horse");
+    // Enter in the field: the form's, not the palette's auto-type.
+    await field.trigger("keydown", { key: "Enter" });
+    expect(calls("palette_autotype")).toEqual([]);
+    await w.get("[data-test=palette-unlock-form]").trigger("submit");
+    await flushPromises();
+    expect(calls("vault_unlock_passphrase")).toEqual([{ vault: { kind: "private", id: 1 }, passphrase: "correct horse" }]);
+    expect(calls("palette_resume")).toEqual([{ generation: 1 }]);
+    // Unlocked: the search is back with what can now be found.
+    expect(w.find("[data-test=palette-unlock]").exists()).toBe(false);
+    expect(names(w)[0]).toContain("GitHub");
+    w.unmount();
+  });
+
+  it("unlocks with Touch ID or a passkey, and shows why one failed", async () => {
+    unlock = async (cmd) => {
+      if (cmd === "vault_unlock_passkey") throw { code: "E_BUSY", status: 0, message: null };
+      throw { code: "E_QUICK_CANCELLED", status: 0, message: null };
+    };
+    const w = await open();
+    await w.get("[data-test=palette-unlock-quick]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_unlock_quick")).toEqual([{ vault: { kind: "private", id: 2 }, prompt: "unlock the vault “Work”" }]);
+    // Asked again: a stale enrolment is dropped in Rust.
+    expect(calls("quick_unlock_status")).toHaveLength(2);
+    expect(w.get("[data-test=palette-unlock-error]").text()).toBe("Quick unlock was cancelled.");
+    await w.get("[data-test=palette-unlock-passkey]").trigger("click");
+    await flushPromises();
+    expect(calls("vault_unlock_passkey")).toEqual([{ vault: { kind: "private", id: 2 } }]);
+    expect(w.get("[data-test=palette-unlock-error]").text()).toContain("Another unlock prompt");
+    // Nothing unlocked: auto-type isn't asked to go on.
+    expect(calls("palette_resume")).toEqual([]);
+    w.unmount();
+  });
+
+  it("keeps the unlock on screen while auto-type goes on, then takes the new opening", async () => {
+    let decided: (v: unknown) => void = () => {};
+    resume = () => new Promise((r) => (decided = r));
+    const w = await open({ waiting: true });
+    expect(w.get("[data-test=palette-standing]").text()).toBe("Unlock a vault to fill this window.");
+    await w.get("[data-test=palette-unlock-quick]").trigger("click");
+    await flushPromises();
+    expect(calls("palette_resume")).toEqual([{ generation: 1 }]);
+    // The keyring event lists what unlocked, but no hit can be typed while Rust decides.
+    emit("keyring-changed", { what: "unlocked", vault: { kind: "private", id: 2 } });
+    await flushPromises();
+    expect(w.find("[data-test=palette-resuming]").exists()).toBe(true);
+    expect(w.find("[data-test=palette-hit]").exists()).toBe(false);
+    await w.get("[data-test=palette]").trigger("keydown", { key: "Enter" });
+    expect(calls("palette_autotype")).toEqual([]);
+    // Rust found several logins: the picker replaces the unlock.
+    emit("palette-opened", { generation: 2, query: null, picker: true, waiting: false, notice: null });
+    decided(null);
+    await flushPromises();
+    expect(w.find("[data-test=palette-resuming]").exists()).toBe(false);
+    expect(w.find("[data-test=palette-picker]").exists()).toBe(true);
+    expect(names(w)[0]).toContain("GitHub");
+    w.unmount();
+  });
+
+  it("keeps the keys working: focus goes to the search after an unlock, to the palette while resuming", async () => {
+    quick = { method: "touchId", available: false, enrolled: [] };
+    const w = await open();
+    await w.get("[data-test=palette-unlock-passphrase]").setValue("pw");
+    await w.get("[data-test=palette-unlock-form]").trigger("submit");
+    await flushPromises();
+    expect(document.activeElement).toBe(w.get("[data-test=palette-query]").element);
+    w.unmount();
+
+    let decided: (v: unknown) => void = () => {};
+    resume = () => new Promise((r) => (decided = r));
+    results = { standing: "locked", hits: [] };
+    const v = await open({ waiting: true });
+    await v.get("[data-test=palette-unlock-passphrase]").setValue("pw");
+    await v.get("[data-test=palette-unlock-form]").trigger("submit");
+    await flushPromises();
+    expect(v.find("[data-test=palette-resuming]").exists()).toBe(true);
+    expect(document.activeElement).toBe(v.get("[data-test=palette]").element);
+    // Escape still closes.
+    await v.get("[data-test=palette]").trigger("keydown", { key: "Escape" });
+    expect(calls("palette_hide")).toHaveLength(1);
+    decided(null);
+    await flushPromises();
+    v.unmount();
+  });
+
+  it("resumes auto-type even when the keyring event's search lands before the unlock answers", async () => {
+    let answer: () => void = () => {};
+    unlock = () => new Promise((r) => (answer = () => r(null)));
+    quick = { method: "touchId", available: false, enrolled: [] };
+    const w = await open({ waiting: true });
+    await w.get("[data-test=palette-unlock-passphrase]").setValue("pw");
+    await w.get("[data-test=palette-unlock-form]").trigger("submit");
+    await flushPromises();
+    // Rust announces the unlock first; the search now finds entries.
+    results = { standing: "ready", hits: [hit(1, "GitHub")] };
+    emit("keyring-changed", { what: "unlocked", vault: { kind: "private", id: 1 } });
+    await flushPromises();
+    // No hit to type yet: the unlock is still waiting for its answer.
+    expect(w.find("[data-test=palette-hit]").exists()).toBe(false);
+    expect(w.find("[data-test=palette-unlock]").exists()).toBe(true);
+    // Enter (a repeat in the field) types nothing meanwhile.
+    await w.get("[data-test=palette]").trigger("keydown", { key: "Enter" });
+    expect(calls("palette_autotype")).toEqual([]);
+    answer();
+    await flushPromises();
+    expect(calls("palette_resume")).toEqual([{ generation: 1 }]);
+    w.unmount();
+  });
+
+  it("forgets an unlock answer from an earlier opening", async () => {
+    let finish: () => void = () => {};
+    unlock = () =>
+      new Promise((r) => {
+        finish = () => {
+          results = { standing: "ready", hits: [] };
+          r(null);
+        };
+      });
+    quick = { method: "touchId", available: false, enrolled: [] };
+    const w = await open({ waiting: true });
+    await w.get("[data-test=palette-unlock-passphrase]").setValue("pw");
+    await w.get("[data-test=palette-unlock-form]").trigger("submit");
+    emit("palette-closed", { generation: 2 });
+    await flushPromises();
+    finish();
+    await flushPromises();
+    // The palette closed meanwhile: no other opening's auto-type goes on.
+    expect(calls("palette_resume")).toEqual([]);
+    w.unmount();
+  });
+
+  it("says when there is no vault to unlock", async () => {
+    lists = { vaults: [], teamVaults: [vault("team", 8, "Invited", 0, "pending")], teamAvailable: true };
+    const w = await open();
+    expect(w.find("[data-test=palette-unlock-none]").exists()).toBe(true);
+    await w.get("[data-test=palette-open-main]").trigger("click");
+    expect(calls("palette_open_main")).toHaveLength(1);
     w.unmount();
   });
 });

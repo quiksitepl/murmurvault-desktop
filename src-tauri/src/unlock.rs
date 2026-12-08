@@ -375,8 +375,9 @@ fn passkey_error(e: AuthError) -> CommandError {
 /// Unlock with a passkey linked to the vault (plan Q6): one native
 /// assertion over every linked passkey with the vault's PRF salt (web
 /// rule), the PRF output unwraps the key. AuthenticationServices on macOS,
-/// webauthn.dll on Windows; the prompt is over `window`. One prompt at a
-/// time (`E_BUSY`). A lock while the prompt is up supersedes the unlock:
+/// webauthn.dll on Windows; the prompt is over `window` (the main window or
+/// the palette, which the prompt's focus then doesn't close). One prompt at
+/// a time (`E_BUSY`). A lock while the prompt is up supersedes the unlock:
 /// the answer is dropped.
 #[tauri::command]
 pub async fn vault_unlock_passkey<R: Runtime>(
@@ -394,11 +395,13 @@ pub async fn vault_unlock_passkey<R: Runtime>(
         return Err(UnlockError::BadState.into());
     }
     let rp_id = vaults.session.api().env().host().to_string();
+    let prompting = crate::palette::prompt(&window);
     let assertion =
         tauri::async_runtime::spawn_blocking(move || crate::native_auth::passkey_assert(&window, &rp_id, &salt, &ids))
             .await
             .map_err(|_| code("E_PASSKEY_FAILED"))?
             .map_err(passkey_error)?;
+    drop(prompting);
     if !vaults.keyring.is_current(admitted.ticket) {
         return Err(locked());
     }

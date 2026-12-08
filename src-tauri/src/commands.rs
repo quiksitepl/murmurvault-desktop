@@ -248,8 +248,10 @@ mod tests {
         );
     }
 
-    /// The palette window gets its own commands and the session status (for
-    /// its language), nothing else: no reveal, no entry reads, no probes.
+    /// The palette window gets its own commands, the session status (for its
+    /// language), the vault list and the unlock commands (to unlock in
+    /// place), nothing else: no reveal, no entry reads, no quick-unlock
+    /// setup, no probes.
     #[test]
     fn palette_capability_is_minimal() {
         let palette = json(include_str!("../capabilities/palette.json"));
@@ -273,6 +275,12 @@ mod tests {
                 "allow-palette-copy",
                 "allow-palette-hide",
                 "allow-palette-open-main",
+                "allow-palette-resume",
+                "allow-vaults-list",
+                "allow-vault-unlock-passphrase",
+                "allow-vault-unlock-passkey",
+                "allow-vault-unlock-quick",
+                "allow-quick-unlock-status",
             ]
         );
         for capability in [

@@ -16,6 +16,13 @@
 //! Enter on a plain search types the entry into the app the palette was
 //! opened over.
 //!
+//! With nothing unlocked it unlocks in place, with the unlock commands of
+//! the main window (`crate::unlock`, `crate::quick_unlock`): passphrase,
+//! passkey, Touch ID / Windows Hello. An auto-type chord pressed then holds
+//! its capture in the palette ([`Held::Unlock`]) and goes on once a vault
+//! unlocks (`auto_type::resume`). An OS prompt started here takes focus
+//! from the palette without closing it ([`prompt`]).
+//!
 //! The palette's webview gets what the main list shows (entry name, type,
 //! tier, vault name), never field values, and forgets it when it closes
 //! (`palette-closed`).
@@ -27,11 +34,11 @@ use murmurvault_client::types::VaultRef;
 use murmurvault_core::record::SoftRecord;
 use murmurvault_input::focus::{self, Frontmost};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Runtime, State};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Runtime, State, WebviewWindow};
 use zeroize::Zeroizing;
 
 use crate::account::CommandError;
-use crate::auto_type::{self, Candidate, ChordOver, Notice, PaletteRun, Picker};
+use crate::auto_type::{self, Candidate, ChordOver, Notice, PaletteRun, Picker, Waiting};
 use crate::entries::{self, Copied};
 use crate::unlock::{decrypted_read, ItemView};
 use crate::vaults::Vaults;
@@ -40,7 +47,7 @@ use crate::vaults::Vaults;
 pub const LABEL: &str = "palette";
 /// Sent to the palette when it opens: [`View`] (the opening's generation; a
 /// query to start with, e.g. a window title from auto-type; whether it is a
-/// picker; a notice).
+/// picker, or holds a capture waiting for an unlock; a notice).
 pub const OPENED_EVENT: &str = "palette-opened";
 /// Sent to the palette when it closes, `{ generation }`: it drops its query
 /// and results.
@@ -71,8 +78,35 @@ struct Inner {
     focused: bool,
     /// Why auto-type stopped, shown instead of results.
     notice: Option<Notice>,
-    /// Auto-type's capture and matches while it offers several entries.
-    picker: Option<Picker>,
+    /// Auto-type's capture, held while the palette offers several matches
+    /// or asks for an unlock.
+    held: Option<Held>,
+    /// An OS unlock prompt (passkey, Touch ID, Windows Hello) started from
+    /// the palette is up. It takes the focus, which then closes nothing.
+    prompting: Option<u64>,
+    /// Prompts started from the palette so far: each one's token.
+    prompts: u64,
+    /// `auto_type::resume` took the capture out to decide what to do with
+    /// it: the chords treat the palette as still holding one.
+    deciding: bool,
+}
+
+/// What auto-type left with the palette: its capture and single-flight
+/// slot, freed when the palette closes.
+enum Held {
+    /// Several logins match: only those are offered.
+    Pick(Picker),
+    /// Nothing was unlocked: matched once a vault unlocks here.
+    Unlock(Waiting),
+}
+
+impl Held {
+    fn picker(&self) -> Option<&Picker> {
+        match self {
+            Held::Pick(p) => Some(p),
+            Held::Unlock(_) => None,
+        }
+    }
 }
 
 /// How a close ended: where focus may go back to, and whether the palette
@@ -104,7 +138,10 @@ impl Inner {
         self.query = None;
         self.notice = None;
         // The capture goes, and with it auto-type's single-flight slot.
-        self.picker = None;
+        self.held = None;
+        // A prompt still up belongs to an opening that is over.
+        self.prompting = None;
+        self.deciding = false;
         // A hidden window is not in front, even if its blur event never comes.
         let in_front = std::mem::take(&mut self.focused);
         Some(Closed {
@@ -118,7 +155,8 @@ impl Inner {
         View {
             generation: self.generation,
             query: self.query.as_deref().cloned(),
-            picker: self.picker.is_some(),
+            picker: matches!(self.held, Some(Held::Pick(_))),
+            waiting: matches!(self.held, Some(Held::Unlock(_))),
             notice: self.notice.clone(),
         }
     }
@@ -126,6 +164,19 @@ impl Inner {
     /// Still the opening `generation`.
     fn is_open_as(&self, generation: u64) -> bool {
         self.open && self.generation == generation
+    }
+
+    /// The window's focus changed; whether that closes the palette (focus
+    /// lost, and not to an OS prompt started here).
+    fn focus(&mut self, focused: bool) -> bool {
+        self.focused = focused;
+        !focused && self.prompting.is_none()
+    }
+
+    /// Opening `generation` is open without the focus, and no OS prompt
+    /// started here has it: the focus watchdog closes it.
+    fn stranded_as(&self, generation: u64) -> bool {
+        self.is_open_as(generation) && !self.focused && self.prompting.is_none()
     }
 }
 
@@ -149,8 +200,9 @@ pub fn focus_changed<R: Runtime>(app: &AppHandle<R>, focused: bool) {
     let Some(state) = app.try_state::<Palette>() else {
         return;
     };
-    state.slot().focused = focused;
-    if !focused {
+    // An OS unlock prompt started here has the focus: the palette stays.
+    let lost = state.slot().focus(focused);
+    if lost {
         close(app, false);
     }
 }
@@ -163,10 +215,15 @@ pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
     let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return;
     };
-    let (open, focused) = {
+    let (open, focused, prompting) = {
         let inner = state.slot();
-        (inner.open, inner.focused)
+        (inner.open, inner.focused, inner.prompting.is_some())
     };
+    // An OS prompt started here is up: bringing the palette forward would
+    // cover it.
+    if prompting {
+        return;
+    }
     if !open {
         show(app, None, None, None);
     } else if focused {
@@ -177,22 +234,34 @@ pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// The auto-type chord was pressed (see `auto_type::on_hotkey`): the picker
-/// comes to the front; a search or notice closes, handing focus back.
+/// The auto-type chord was pressed (see `auto_type::on_hotkey`): a palette
+/// holding auto-type's capture (picker, unlock) comes to the front, or
+/// stays behind an OS unlock prompt; a search or notice closes, handing
+/// focus back.
 pub fn chord_pressed<R: Runtime>(app: &AppHandle<R>) -> ChordOver {
     let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return ChordOver::Nothing;
     };
-    let (open, focused, picking, previous) = {
+    let (open, focused, holding, prompting, previous) = {
         let inner = state.slot();
-        (inner.open, inner.focused, inner.picker.is_some(), inner.previous)
+        (
+            inner.open,
+            inner.focused,
+            inner.held.is_some() || inner.deciding,
+            inner.prompting.is_some(),
+            inner.previous,
+        )
     };
     if !open {
         ChordOver::Nothing
-    } else if picking {
+    } else if prompting {
+        // An OS prompt started here is up (and has the focus): a capture now
+        // would capture the prompt, and the palette must not cover it.
+        ChordOver::Held
+    } else if holding {
         let _ = window.show();
         let _ = window.set_focus();
-        ChordOver::Picker
+        ChordOver::Held
     } else if !focused {
         // Left open without focus (no blur came to close it): the chord was
         // pressed in another app, which is captured right away as usual.
@@ -216,6 +285,8 @@ pub struct View {
     pub query: Option<String>,
     /// Auto-type offers only its matches; Enter types into its capture.
     pub picker: bool,
+    /// Auto-type holds a capture until a vault is unlocked here.
+    pub waiting: bool,
     pub notice: Option<Notice>,
 }
 
@@ -237,49 +308,226 @@ pub fn open_search<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice
 
 /// Open the palette as auto-type's picker, near the cursor.
 pub fn open_picker<R: Runtime>(app: &AppHandle<R>, picker: Picker) {
-    show(app, None, None, Some(picker));
+    show(app, None, None, Some(Held::Pick(picker)));
+}
+
+/// Open the palette near the cursor to unlock a vault, holding auto-type's
+/// capture (nothing was unlocked when the chord was pressed).
+pub fn open_unlock<R: Runtime>(app: &AppHandle<R>, waiting: Waiting) {
+    show(app, None, None, Some(Held::Unlock(waiting)));
+}
+
+/// While the palette is still at opening `generation`: the picker in place
+/// of an unlock it held (`auto_type::resume`).
+pub fn picker_as<R: Runtime>(app: &AppHandle<R>, generation: u64, picker: Picker) {
+    show_as(app, Some(generation), None, None, Some(Held::Pick(picker)));
+}
+
+/// While the palette is still at opening `generation`: a search with
+/// `query` and a notice (`auto_type::resume` found no match).
+pub fn search_as<R: Runtime>(app: &AppHandle<R>, generation: u64, query: Option<String>, notice: Notice) {
+    show_as(app, Some(generation), query, Some(notice), None);
+}
+
+/// Give back a capture taken with [`take_waiting`] (still nothing to type
+/// with), while the palette is still at opening `generation` and holds
+/// nothing else; otherwise it is dropped and its slot freed.
+pub fn put_back<R: Runtime>(app: &AppHandle<R>, generation: u64, waiting: Waiting) {
+    let Some(state) = app.try_state::<Palette>() else {
+        return;
+    };
+    let mut inner = state.slot();
+    if inner.is_open_as(generation) {
+        inner.deciding = false;
+        if inner.held.is_none() {
+            inner.held = Some(Held::Unlock(waiting));
+        }
+    }
+}
+
+/// Take the capture the palette holds for an unlock, while it is still at
+/// opening `generation`.
+pub fn take_waiting<R: Runtime>(app: &AppHandle<R>, generation: u64) -> Option<Waiting> {
+    let state = app.try_state::<Palette>()?;
+    let mut inner = state.slot();
+    if !inner.is_open_as(generation) || !matches!(inner.held, Some(Held::Unlock(_))) {
+        return None;
+    }
+    match inner.held.take() {
+        Some(Held::Unlock(waiting)) => {
+            inner.deciding = true;
+            Some(waiting)
+        }
+        _ => None,
+    }
+}
+
+/// Wait (up to [`PICKER_FOCUS`]) for the palette, still at opening
+/// `generation`, to have the focus back after an OS prompt. A palette that
+/// never gets it is closed meanwhile ([`close_unless_focused`]).
+pub fn wait_for_focus<R: Runtime>(app: &AppHandle<R>, generation: u64) {
+    let Some(state) = app.try_state::<Palette>() else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    while start.elapsed() < PICKER_FOCUS {
+        {
+            let inner = state.slot();
+            if !inner.is_open_as(generation) || inner.focused {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Show the palette. The app in front is read first, before the palette
 /// takes focus; when the palette is already open (a notice over a search)
-/// the app it was opened over stays the one focus goes back to.
-fn show<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice: Option<Notice>, picker: Option<Picker>) {
+/// the app it was opened over stays the one focus goes back to, and the
+/// window stays where it is.
+fn show<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice: Option<Notice>, held: Option<Held>) {
+    show_as(app, None, query, notice, held);
+}
+
+/// [`show`]; with `only`, nothing happens unless the palette is still at
+/// that opening (whatever `held` carries is then dropped).
+fn show_as<R: Runtime>(
+    app: &AppHandle<R>,
+    only: Option<u64>,
+    query: Option<String>,
+    notice: Option<Notice>,
+    held: Option<Held>,
+) {
     let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return;
     };
-    let frontmost = focus::frontmost().filter(|f| !f.is_own());
-    let picking = picker.is_some();
-    let (view, generation, _replaced) = {
+    let frontmost = if only.is_none() {
+        focus::frontmost().filter(|f| !f.is_own())
+    } else {
+        None
+    };
+    let holding = held.is_some();
+    let (view, generation, was_open, _replaced) = {
         let mut inner = state.slot();
+        if only.is_some_and(|g| !inner.is_open_as(g)) {
+            return;
+        }
         let was_open = inner.open;
         let previous = if was_open { inner.previous } else { frontmost };
         let generation = inner.opened(previous, query);
         inner.notice = notice;
-        // An open picker stays through a notice (a palette run that found
-        // the slot busy): only closing the palette drops it.
-        let replaced = if picker.is_some() || !was_open {
-            std::mem::replace(&mut inner.picker, picker)
+        inner.deciding = false;
+        // A held capture stays through a notice (a palette run that found
+        // the slot busy): only closing the palette, or another capture,
+        // drops it.
+        let replaced = if held.is_some() || !was_open {
+            std::mem::replace(&mut inner.held, held)
         } else {
             None
         };
-        (inner.view(), generation, replaced)
+        (inner.view(), generation, was_open, replaced)
     };
-    if picking {
-        place_at_cursor(app, &window);
-    } else {
-        place_under_cursor(app, &window);
+    if !was_open {
+        if holding {
+            place_at_cursor(app, &window);
+        } else {
+            place_under_cursor(app, &window);
+        }
     }
     let _ = window.show();
     let _ = window.set_focus();
     let _ = app.emit_to(LABEL, OPENED_EVENT, view);
-    if picking {
+    if holding {
         close_unless_focused(app, generation);
     }
 }
 
-/// How long a picker may wait for focus. One that never gets it (the OS
-/// refused `set_focus`) would never see a blur, and would hold auto-type's
-/// capture and slot until clicked: it closes instead.
+/// Held while an OS unlock prompt started from the palette is up
+/// ([`prompt`]). Dropped, it brings the palette back to the front; one that
+/// can't get the focus back closes.
+pub struct Prompting<R: Runtime> {
+    app: AppHandle<R>,
+    /// This prompt's token: a later prompt's flag is never cleared by it.
+    token: u64,
+}
+
+/// An unlock command is about to show an OS prompt (passkey, Touch ID,
+/// Windows Hello) for `window`. From the open palette, the prompt takes the
+/// focus without closing it, and the chords leave it alone, until the
+/// returned guard is dropped. `None` for any other window.
+pub fn prompt<R: Runtime>(window: &WebviewWindow<R>) -> Option<Prompting<R>> {
+    if window.label() != LABEL {
+        return None;
+    }
+    let app = window.app_handle();
+    let state = app.try_state::<Palette>()?;
+    let mut inner = state.slot();
+    if !inner.open {
+        return None;
+    }
+    inner.prompts += 1;
+    let token = inner.prompts;
+    inner.prompting = Some(token);
+    Some(Prompting {
+        app: app.clone(),
+        token,
+    })
+}
+
+impl<R: Runtime> Drop for Prompting<R> {
+    /// On the main thread, after the window events already queued: a blur
+    /// the prompt caused but that arrives after the prompt ended (one that
+    /// failed at once) still finds the prompt flag set.
+    fn drop(&mut self) {
+        let (app, token) = (self.app.clone(), self.token);
+        if self
+            .app
+            .run_on_main_thread(move || prompt_ended(&app, token, true))
+            .is_err()
+        {
+            // The event loop is gone (shutdown): only the flag.
+            prompt_ended(&self.app, token, false);
+        }
+    }
+}
+
+/// Prompt `token` is over: the palette comes back to the front (`refocus`,
+/// on the main thread), then its flag goes and the watchdog is armed for
+/// the opening as it is now (a resume may have changed the view meanwhile).
+fn prompt_ended<R: Runtime>(app: &AppHandle<R>, token: u64, refocus: bool) {
+    let Some(state) = app.try_state::<Palette>() else {
+        return;
+    };
+    {
+        let inner = state.slot();
+        // Closed meanwhile (`closed` cleared it), or another prompt's.
+        if !(inner.open && inner.prompting == Some(token)) {
+            return;
+        }
+    }
+    if refocus {
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+    let generation = {
+        let mut inner = state.slot();
+        if !(inner.open && inner.prompting == Some(token)) {
+            return;
+        }
+        inner.prompting = None;
+        inner.generation
+    };
+    if refocus {
+        close_unless_focused(app, generation);
+    }
+}
+
+/// How long a palette holding auto-type's capture (or back from an OS
+/// prompt) may wait for focus. One that never gets it (the OS refused
+/// `set_focus`) would never see a blur, and would hold auto-type's capture
+/// and slot until clicked: it closes instead.
 const PICKER_FOCUS: Duration = Duration::from_millis(1500);
 
 fn close_unless_focused<R: Runtime>(app: &AppHandle<R>, generation: u64) {
@@ -289,10 +537,8 @@ fn close_unless_focused<R: Runtime>(app: &AppHandle<R>, generation: u64) {
         let Some(state) = handle.try_state::<Palette>() else {
             return;
         };
-        let unfocused = {
-            let inner = state.slot();
-            inner.is_open_as(generation) && !inner.focused
-        };
+        // An OS prompt has the focus: its end checks again.
+        let unfocused = state.slot().stranded_as(generation);
         if unfocused {
             close(&handle, false);
         }
@@ -341,11 +587,28 @@ fn place_under_cursor<R: Runtime>(app: &AppHandle<R>, window: &tauri::WebviewWin
 /// hand the foreground on. Without, focus stays wherever the person put it
 /// (the palette lost focus).
 pub fn close<R: Runtime>(app: &AppHandle<R>, restore: bool) {
+    close_if(app, restore, None);
+}
+
+/// [`close`], only while the palette is still at opening `generation`.
+/// Whether it closed it.
+pub fn close_as<R: Runtime>(app: &AppHandle<R>, generation: u64, restore: bool) -> bool {
+    close_if(app, restore, Some(generation))
+}
+
+fn close_if<R: Runtime>(app: &AppHandle<R>, restore: bool, only: Option<u64>) -> bool {
     let Some(state) = app.try_state::<Palette>() else {
-        return;
+        return false;
     };
-    let Some(closed) = state.slot().closed() else {
-        return;
+    let closed = {
+        let mut inner = state.slot();
+        if only.is_some_and(|g| !inner.is_open_as(g)) {
+            return false;
+        }
+        inner.closed()
+    };
+    let Some(closed) = closed else {
+        return false;
     };
     let _ = app.emit_to(
         LABEL,
@@ -377,6 +640,7 @@ pub fn close<R: Runtime>(app: &AppHandle<R>, restore: bool) {
         #[cfg(not(target_os = "macos"))]
         let _ = restored;
     });
+    true
 }
 
 /// Whether the palette is open, and what it shows: for a webview that
@@ -432,7 +696,8 @@ pub struct PaletteResults {
 pub fn palette_search(vaults: State<'_, Vaults>, palette: State<'_, Palette>, query: String) -> PaletteResults {
     let query = clip(&query);
     // The picker offers only auto-type's matches (all of them).
-    let offered: Option<Vec<(VaultRef, u64)>> = palette.slot().picker.as_ref().map(Picker::offered);
+    let offered: Option<Vec<(VaultRef, u64)>> =
+        palette.slot().held.as_ref().and_then(Held::picker).map(Picker::offered);
     let limit = if offered.is_some() { usize::MAX } else { LIMIT };
     let found = decrypted_read(&vaults, |keyring| {
         let unlocked = keyring.unlocked();
@@ -575,12 +840,13 @@ pub fn palette_autotype<R: Runtime>(
         if !inner.open {
             return Err(error(crate::clipboard::E_SUPERSEDED));
         }
-        match inner.picker.take() {
-            Some(picker) if picker.offers(vault, id) => PaletteRun::Picked(picker),
-            Some(picker) => {
-                inner.picker = Some(picker);
+        match inner.held.take() {
+            Some(Held::Pick(picker)) if picker.offers(vault, id) => PaletteRun::Picked(picker),
+            Some(Held::Pick(picker)) => {
+                inner.held = Some(Held::Pick(picker));
                 return Err(error("E_VALIDATION"));
             }
+            Some(Held::Unlock(waiting)) => PaletteRun::Captured(waiting),
             None => PaletteRun::Over(inner.previous.ok_or(error("E_NO_TARGET"))?),
         }
     };
@@ -594,6 +860,16 @@ pub fn palette_autotype<R: Runtime>(
         tier: murmurvault_vault::index::Tier::Soft,
     };
     auto_type::from_palette(&app, run, c);
+    Ok(())
+}
+
+/// A vault was unlocked in the palette at opening `generation` (what the
+/// page last saw): a chord's capture waiting for it goes on
+/// (`auto_type::resume`). Returns once that is decided; nothing to do
+/// otherwise (the palette was opened to search: its search updates).
+#[tauri::command]
+pub async fn palette_resume<R: Runtime>(app: AppHandle<R>, generation: u64) -> Result<(), CommandError> {
+    auto_type::resume(&app, generation).await;
     Ok(())
 }
 
@@ -666,6 +942,33 @@ mod tests {
         let closed = inner.closed().unwrap();
         assert_eq!(closed.previous, None);
         assert!(!closed.in_front, "not in front: focus is not handed on");
+    }
+
+    #[test]
+    fn an_os_prompt_started_here_keeps_the_palette_open() {
+        let mut inner = Inner::default();
+        let g = inner.opened(None, None);
+        assert!(!inner.focus(true));
+        assert!(!inner.stranded_as(g));
+        // The prompt takes the focus: no close, no watchdog close.
+        inner.prompting = Some(1);
+        assert!(!inner.focus(false), "the prompt's focus doesn't close it");
+        assert!(!inner.stranded_as(g));
+        // Prompt over, focus not back: the blur closes it, as does the watchdog.
+        inner.prompting = None;
+        assert!(inner.stranded_as(g));
+        assert!(inner.focus(false));
+        // Closing ends whatever prompt state the opening had.
+        inner.prompting = Some(2);
+        inner.deciding = true;
+        inner.closed().unwrap();
+        assert!(inner.prompting.is_none() && !inner.deciding);
+        let next = inner.opened(None, None);
+        assert!(inner.focus(false) && inner.stranded_as(next));
+        assert!(
+            !inner.stranded_as(g),
+            "an older opening is never closed by its watchdog"
+        );
     }
 
     #[test]

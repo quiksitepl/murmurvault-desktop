@@ -23,7 +23,7 @@ use murmurvault_vault::quick::{self, Enrolment, QuickStore};
 use murmurvault_vault::sync::Change;
 use murmurvault_vault::UnlockError;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State, WebviewWindow};
 use zeroize::Zeroizing;
 
 use crate::account::{Account, CommandError};
@@ -284,9 +284,11 @@ pub async fn vault_quick_unlock_disable<R: Runtime>(
 /// a blocking worker; the rest is [`crate::unlock::install`]. An enrolment
 /// that can't open the vault any more is dropped (`E_QUICK_INVALIDATED`,
 /// `E_QUICK_STALE`): the person unlocks another way and turns it on again.
+/// Asked from the palette (`window`), the prompt's focus doesn't close it.
 #[tauri::command]
 pub async fn vault_unlock_quick<R: Runtime>(
     app: AppHandle<R>,
+    window: WebviewWindow<R>,
     vaults: State<'_, Vaults>,
     quick: State<'_, QuickUnlock>,
     vault: VaultRef,
@@ -310,6 +312,7 @@ pub async fn vault_unlock_quick<R: Runtime>(
     };
     let snap = snapshot_for(&vaults, admitted.generation, &owner, vault)?;
     let (a, n, why) = (app.clone(), enrolment.key_name.clone(), reason(&prompt));
+    let prompting = crate::palette::prompt(&window);
     let secret: Zeroizing<Vec<u8>> =
         match tauri::async_runtime::spawn_blocking(move || native_auth::quick_secret(&a, &n, &material, &why))
             .await
@@ -322,6 +325,7 @@ pub async fn vault_unlock_quick<R: Runtime>(
             }
             Err(e) => return Err(quick_error(e)),
         };
+    drop(prompting);
     if !vaults.keyring.is_current(admitted.ticket) {
         return Err(locked());
     }

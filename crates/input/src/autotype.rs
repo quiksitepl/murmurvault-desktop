@@ -495,6 +495,16 @@ impl Target {
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref().map(String::as_str)
     }
+
+    /// The captured window's title read again now (`None`: unreadable,
+    /// empty, or the window is gone). For a capture held a while (an
+    /// unlock in between): the page may have changed since. Same rules as
+    /// [`Target::title`]; it may block briefly on a slow app.
+    pub fn title_now(&self) -> Option<Zeroizing<String>> {
+        imp::window_title(&self.inner.focus.window)
+            .map(Zeroizing::new)
+            .filter(|t| !t.trim().is_empty())
+    }
 }
 
 /// Environment checks for the debug screen.
