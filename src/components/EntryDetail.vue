@@ -66,8 +66,15 @@ const load = async () => {
     revealedUntil.value = answer.revealedFor === null ? null : Date.now() + answer.revealedFor * 1000;
     now.value = Date.now();
   } catch (e) {
+    if (!alive || mine !== reads) return;
+    // A top entry's values may be gone in Rust (window over, a lock): don't keep showing them.
+    if (props.item.tier === "top") {
+      revealed.value = {};
+      revealedUntil.value = null;
+      if (entry.value) entry.value = { ...entry.value, fields: [], unlock: null, revealedFor: null };
+    }
     // A newer revision is on its way: the list refresh replaces this view.
-    if (alive && mine === reads && !changed(e)) error.value = errorMessage(e);
+    if (!changed(e)) error.value = errorMessage(e);
   }
 };
 void load();

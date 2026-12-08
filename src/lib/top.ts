@@ -67,13 +67,14 @@ export const passkeyMessage = (e: unknown): string | null => {
 };
 
 /** A reveal's error, in the reveal's words. */
-export const revealErrorMessage = (e: unknown): string | null => {
+export const revealErrorMessage = (e: unknown, askingForCode = false): string | null => {
   const passkey = passkeyMessage(e);
   if (passkey) return passkey;
   switch (isCommandError(e) ? e.code : null) {
     // Codes: 3 per 10 minutes for the whole account.
     case "E_RATE_LIMITED":
-      return t("Too many codes were asked for. Wait a few minutes and try again.");
+      if (askingForCode) return t("Too many codes were asked for. Wait a few minutes and try again.");
+      break;
     case "E_CHANGED":
       return t("This entry changed. Try again.");
   }

@@ -249,15 +249,13 @@ pub async fn vault_reveal_verify(
     .map_err(CommandError::from)?;
     // The vault's setting as cached, or the server's end if that is sooner
     // (a setting changed since the last sync). A clock that disagrees with
-    // the server only ever shortens it.
+    // the server only ever shortens it; an end already past leaves the
+    // minimum. An end that can not be read (not UTC, malformed) leaves the
+    // cached setting.
     let mut length = Duration::from_secs(state.top_window_seconds.into());
-    if let Some(ends) = window
-        .as_ref()
-        .and_then(|w| unix_seconds(&w.window_expires_at))
-        .and_then(|ends| ends.checked_sub(asked_at.duration_since(UNIX_EPOCH).ok()?.as_secs()))
-        .filter(|&secs| secs > 0)
-    {
-        length = length.min(Duration::from_secs(ends));
+    let now = asked_at.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if let Some(ends) = window.as_ref().and_then(|w| unix_seconds(&w.window_expires_at)) {
+        length = length.min(Duration::from_secs(ends.saturating_sub(now)));
     }
     let length = length.saturating_sub(MARGIN).max(Duration::from_secs(1));
     // Still the unlock the code was entered under: a lock meanwhile ends it.
@@ -265,11 +263,13 @@ pub async fn vault_reveal_verify(
         return Err(locked());
     }
     let until = asked + length;
-    windows(|all| match all.get_mut(&vault) {
-        // A second code while one is open: the same window, longer.
-        Some(w) if w.unlock == unlock => w.until = until,
+    all(|w| match w.open.get_mut(&vault) {
+        // A second code while one is open: the same window, longer. One
+        // that has ended (the sweeper not yet run) starts over, and what it
+        // revealed goes: the sweeper tells the webview.
+        Some(open) if open.unlock == unlock && open.until > Instant::now() => open.until = until,
         _ => {
-            all.insert(
+            let old = w.open.insert(
                 vault,
                 Window {
                     unlock,
@@ -277,10 +277,16 @@ pub async fn vault_reveal_verify(
                     values: HashMap::new(),
                 },
             );
+            if old.is_some_and(|old| !old.values.is_empty()) {
+                w.changed.push(vault);
+            }
         }
     });
     Ok(WindowView {
-        seconds: until.saturating_duration_since(Instant::now()).as_secs(),
+        seconds: until
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .div_ceil(1000) as u64,
     })
 }
 

@@ -199,6 +199,26 @@ describe("EntryDetail of a top entry", () => {
     expect(calls("vault_entry_hide_top")).toEqual([{ vault, id: 9 }]);
     expect(w.find("[data-test=top-reveal]").exists()).toBe(true);
   });
+
+  it("stops showing revealed values when reading again fails", async () => {
+    let read: () => Entry = () => revealed;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "vault_entry") return read();
+      if (cmd === "vault_top_status") return status();
+      return null;
+    });
+    const w = mount(EntryDetail, { props: { vault, item, vaultName: "Personal", updated: null } });
+    await flushPromises();
+    expect(w.get("[data-test=field-username]").text()).toContain("ada");
+    read = () => {
+      throw fail("E_NETWORK");
+    };
+    listeners.get("top-reveal-changed")?.({ payload: vault });
+    await flushPromises();
+    expect(w.find("[data-test=field-username]").exists()).toBe(false);
+    expect(w.find("[data-test=top-revealed]").exists()).toBe(false);
+    expect(w.find("[data-test=top-reveal]").exists()).toBe(true);
+  });
 });
 
 describe("EntryEditor top create", () => {

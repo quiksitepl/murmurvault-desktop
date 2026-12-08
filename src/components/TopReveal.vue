@@ -63,30 +63,26 @@ const load = async () => {
 };
 void load();
 
-const run = async (fn: () => Promise<void>) => {
+const run = async (fn: () => Promise<void>, askingForCode = false) => {
   if (busy.value) return;
   busy.value = true;
   error.value = null;
   try {
     await fn();
   } catch (e) {
+    const code = isCommandError(e) ? e.code : null;
+    // The server closed the window, or the code can't be used any more:
+    // start over from a new code (remembered even if this view went).
+    const unusable =
+      code === "E_REVEAL_WINDOW_CLOSED" || code === "E_REVEAL_CODE_EXPIRED" || code === "E_REVEAL_CODE_ATTEMPTS";
+    if (unusable) markCodeSent(props.vault, false);
     if (!alive) return;
-    // The server closed the window: start over from the code.
-    if (isCommandError(e) && e.code === "E_REVEAL_WINDOW_CLOSED") {
-      until.value = null;
-      setSent(false);
-    }
-    // A code that can't be used any more: ask for a new one.
-    if (isCommandError(e) && (e.code === "E_REVEAL_CODE_EXPIRED" || e.code === "E_REVEAL_CODE_ATTEMPTS")) setSent(false);
-    error.value = revealErrorMessage(e);
+    if (unusable) codeSent.value = false;
+    if (code === "E_REVEAL_WINDOW_CLOSED") until.value = null;
+    error.value = revealErrorMessage(e, askingForCode);
   } finally {
     if (alive) busy.value = false;
   }
-};
-
-const setSent = (sent: boolean) => {
-  markCodeSent(props.vault, sent);
-  codeSent.value = sent;
 };
 
 const sendCode = () =>
@@ -96,7 +92,7 @@ const sendCode = () =>
     if (!alive) return;
     codeSent.value = true;
     code.value = "";
-  });
+  }, true);
 
 const verify = () =>
   run(async () => {
