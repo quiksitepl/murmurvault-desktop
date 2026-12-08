@@ -82,10 +82,13 @@ struct Window {
     /// The vault unlock it was opened under: another unlock ends it.
     unlock: u64,
     until: Instant,
+    /// The code that last opened or renewed it (a ticket): the server's
+    /// refusal of a request sent before then says nothing of it.
+    verified: u64,
     /// Revealed entries by id.
     values: HashMap<u64, Shown>,
-    /// When each entry was last hidden (a ticket): a reveal begun before
-    /// that is not kept.
+    /// When each entry was last hidden, or a reveal of it typed (a
+    /// ticket): a reveal begun before that is not kept.
     hidden: HashMap<u64, u64>,
 }
 
@@ -93,7 +96,7 @@ struct Window {
 struct Windows {
     open: HashMap<VaultRef, Window>,
     /// Vaults whose revealed values went without the webview hearing it
-    /// yet ([`forget`] from auto-type): the sweeper says so.
+    /// yet ([`typed`] from auto-type): the sweeper says so.
     changed: Vec<VaultRef>,
 }
 
@@ -132,11 +135,11 @@ fn remove(w: &mut Windows, vault: VaultRef) -> bool {
     true
 }
 
-/// Close the window of `vault` (and drop what it revealed), if it is still
-/// `window`: the server's answer to a request sent in an earlier window
-/// says nothing of a newer one.
-fn close(vault: VaultRef, window: u64) -> bool {
-    all(|w| w.open.get(&vault).is_some_and(|open| open.id == window) && remove(w, vault))
+/// Close the window of `vault` (and drop what it revealed), if no code
+/// opened or renewed it since `verified`: the server's refusal of a
+/// request sent before then says nothing of the window now.
+fn close(vault: VaultRef, verified: u64) -> bool {
+    all(|w| w.open.get(&vault).is_some_and(|open| open.verified == verified) && remove(w, vault))
 }
 
 /// Entry `id` at `revision` is still revealed under `unlock` by the same
@@ -369,7 +372,10 @@ fn open_until(vault: VaultRef, unlock: u64, until: Instant, current: impl FnOnce
         match w.open.get_mut(&vault) {
             // Set, not extended: the server's latest answer is its window
             // now (a setting shortened since ends it sooner).
-            Some(open) if open.unlock == unlock && open.until > Instant::now() => open.until = until,
+            Some(open) if open.unlock == unlock && open.until > Instant::now() => {
+                open.until = until;
+                open.verified = ticket();
+            }
             _ => {
                 let old = w.open.insert(
                     vault,
@@ -377,6 +383,7 @@ fn open_until(vault: VaultRef, unlock: u64, until: Instant, current: impl FnOnce
                         id: NEXT_WINDOW.fetch_add(1, Ordering::Relaxed),
                         unlock,
                         until,
+                        verified: ticket(),
                         values: HashMap::new(),
                         hidden: HashMap::new(),
                     },
@@ -454,8 +461,8 @@ pub async fn vault_entry_reveal_top<R: Runtime>(
     let unlock = vaults.keyring.unlock_of(vault).ok_or_else(locked)?;
     // The window this reveal runs in (what it releases is kept only there),
     // and its ticket (a Hide after this point drops it).
-    let (opened, began) =
-        open_window(vault, unlock, |w| (w.id, ticket())).ok_or_else(|| code("E_REVEAL_WINDOW_CLOSED"))?;
+    let (opened, verified, began) =
+        open_window(vault, unlock, |w| (w.id, w.verified, ticket())).ok_or_else(|| code("E_REVEAL_WINDOW_CLOSED"))?;
     let (generation, (salt, ids)) = with_vault(&vaults, vault, Some(unlock), |snap, _| {
         let row = crate::writes::row_at(snap, id, &revision)?;
         if row.tier != "top" {
@@ -471,7 +478,7 @@ pub async fn vault_entry_reveal_top<R: Runtime>(
         Ok(Some(value)) => value,
         Ok(None) => return Err(code("E_REVEAL_NO_VALUE")),
         Err(e) if e.code == ErrorCode::RevealWindowClosed => {
-            close(vault, opened);
+            close(vault, verified);
             return Err(e.into());
         }
         // A team entry whose top key the owner hasn't shared with this member.
@@ -503,7 +510,8 @@ pub async fn vault_entry_reveal_top<R: Runtime>(
 /// Keep what a reveal opened, only in the window it was released in
 /// (`opened`), if its entry wasn't hidden since the reveal began (its
 /// ticket), and under this same unlock (`current`, asked under the store's
-/// lock, as when a window opens). False: dropped.
+/// lock, as when a window opens). False: dropped. True: the entry is
+/// revealed (by this reveal, or a newer one that landed first).
 fn keep(vault: VaultRef, unlock: u64, opened: u64, id: u64, shown: Shown, current: impl FnOnce() -> bool) -> bool {
     open_window(vault, unlock, |w| {
         let hidden_since = w.hidden.get(&id).is_some_and(|&at| at > shown.ticket);
@@ -520,8 +528,9 @@ fn keep(vault: VaultRef, unlock: u64, opened: u64, id: u64, shown: Shown, curren
 }
 
 /// Drop what auto-type typed (plan Q12: reveal, type, zero): entry `id`'s
-/// values if they are still those of the reveal it typed (`ticket`). A
-/// newer reveal of it, already kept or on its way, stays.
+/// values if they are still those of the reveal it typed (`ticket`), and
+/// any reveal of it begun before that one. A newer reveal of it, already
+/// kept or on its way, stays.
 pub(crate) fn typed(vault: VaultRef, id: u64, ticket: u64) {
     all(|w| {
         let Some(open) = w.open.get_mut(&vault) else {
@@ -529,6 +538,8 @@ pub(crate) fn typed(vault: VaultRef, id: u64, ticket: u64) {
         };
         if open.values.get(&id).is_some_and(|s| s.ticket == ticket) {
             open.values.remove(&id);
+            let at = open.hidden.entry(id).or_default();
+            *at = (*at).max(ticket);
             w.changed.push(vault);
         }
     });
@@ -597,6 +608,7 @@ mod tests {
                     id: NEXT_WINDOW.fetch_add(1, Ordering::Relaxed),
                     unlock,
                     until: Instant::now() + for_,
+                    verified: ticket(),
                     values: [(9, shown(1))].into(),
                     hidden: HashMap::new(),
                 },
@@ -772,11 +784,13 @@ mod tests {
         assert!(!still_revealed(vault, 2, 9, "r8", 1), "another revision");
         assert!(!still_revealed(vault, 3, 9, "r9", 1), "another unlock");
         assert!(!still_revealed(vault, 2, 9, "r9", 2), "another reveal");
-        // Refused for a request sent in an earlier window: this one stays.
-        let id = open_window(vault, 2, |w| w.id).unwrap();
-        assert!(!close(vault, id + 1_000_000));
+        // Refused for a request sent before a code renewed it: it stays.
+        let sent = open_window(vault, 2, |w| w.verified).unwrap();
+        assert!(open_until(vault, 2, Instant::now() + Duration::from_secs(60), || true));
+        assert!(!close(vault, sent));
         assert!(still_revealed(vault, 2, 9, "r9", 1));
-        assert!(close(vault, id));
+        let sent = open_window(vault, 2, |w| w.verified).unwrap();
+        assert!(close(vault, sent));
         assert!(!still_revealed(vault, 2, 9, "r9", 1));
         assert!(all(|w| w.changed.contains(&vault)), "the webview hears it");
 
@@ -813,6 +827,12 @@ mod tests {
         assert!(revealed(vault, 5, 9, "r9").is_some());
         typed(vault, 9, 1);
         assert!(revealed(vault, 5, 9, "r9").is_none());
+        // A reveal begun before the typed one, landing after: not kept.
+        // One begun after it is.
+        let window = open_window(vault, 5, |w| w.id).unwrap();
+        assert!(!keep(vault, 5, window, 9, shown(0), || true));
+        assert!(revealed(vault, 5, 9, "r9").is_none());
+        assert!(keep(vault, 5, window, 9, shown(ticket()), || true));
         assert!(all(|w| w.changed.contains(&vault)), "the webview hears it");
         assert!(open_window(vault, 5, |_| ()).is_some(), "the window stays");
         assert!(clear_from(vault, |_| false));
