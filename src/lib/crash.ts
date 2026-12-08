@@ -35,7 +35,8 @@ export const reportError = (e: unknown) => {
   const giveBack = () => {
     sent--;
   };
-  void invoke<boolean>("crash_report", { code: errorCode(e) })
+  // When it was caught: Rust drops it if the consent changed since.
+  void invoke<boolean>("crash_report", { code: errorCode(e), takenAt: Date.now() })
     .then((taken) => {
       if (!taken) giveBack();
     })

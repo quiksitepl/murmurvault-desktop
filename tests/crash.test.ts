@@ -6,7 +6,13 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 
 import { errorCode, installCrashReports, reportError, resetCrashReportsForTests } from "../src/lib/crash";
 
-const sent = () => invoke.mock.calls.filter(([c]) => c === "crash_report").map(([, a]) => a);
+const sent = () =>
+  invoke.mock.calls
+    .filter(([c]) => c === "crash_report")
+    .map(([, a]) => {
+      expect(typeof (a as { takenAt: unknown }).takenAt).toBe("number");
+      return { code: (a as { code: string }).code };
+    });
 
 beforeEach(() => {
   invoke.mockReset();
