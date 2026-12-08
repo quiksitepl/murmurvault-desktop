@@ -247,26 +247,43 @@ pub async fn vault_reveal_verify(
     )
     .await
     .map_err(CommandError::from)?;
-    // The vault's setting as cached, or the server's end if that is sooner
-    // (a setting changed since the last sync). A clock that disagrees with
-    // the server only ever shortens it; an end already past leaves the
-    // minimum. An end that can not be read (not UTC, malformed) leaves the
-    // cached setting.
-    let mut length = Duration::from_secs(state.top_window_seconds.into());
     let now = asked_at.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    if let Some(ends) = window.as_ref().and_then(|w| unix_seconds(&w.window_expires_at)) {
-        length = length.min(Duration::from_secs(ends.saturating_sub(now)));
-    }
-    let length = length.saturating_sub(MARGIN).max(Duration::from_secs(1));
+    let ends = window.as_ref().and_then(|w| unix_seconds(&w.window_expires_at));
+    let length = window_length(state.top_window_seconds.into(), ends, now);
     // Still the unlock the code was entered under: a lock meanwhile ends it.
     if !vaults.keyring.unlocked_at(vault, unlock) {
         return Err(locked());
     }
     let until = asked + length;
+    open_until(vault, unlock, until);
+    Ok(WindowView {
+        seconds: until
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .div_ceil(1000) as u64,
+    })
+}
+
+/// How long a window just opened lasts here: the vault's setting as cached,
+/// or the server's end if that is sooner (a setting changed since the last
+/// sync), less [`MARGIN`], and at least a second. A clock that disagrees
+/// with the server only ever shortens it; an end already past leaves the
+/// minimum. An end that can not be read (not UTC, malformed) leaves the
+/// cached setting.
+fn window_length(setting_secs: u64, ends: Option<u64>, now: u64) -> Duration {
+    let mut length = Duration::from_secs(setting_secs);
+    if let Some(ends) = ends {
+        length = length.min(Duration::from_secs(ends.saturating_sub(now)));
+    }
+    length.saturating_sub(MARGIN).max(Duration::from_secs(1))
+}
+
+/// Open the window of `vault` under `unlock` until `until`. A second code
+/// while one is open: the same window, longer. One that has ended (the
+/// sweeper not yet run) or belongs to another unlock starts over, and what
+/// it revealed goes: the sweeper tells the webview.
+fn open_until(vault: VaultRef, unlock: u64, until: Instant) {
     all(|w| match w.open.get_mut(&vault) {
-        // A second code while one is open: the same window, longer. One
-        // that has ended (the sweeper not yet run) starts over, and what it
-        // revealed goes: the sweeper tells the webview.
         Some(open) if open.unlock == unlock && open.until > Instant::now() => open.until = until,
         _ => {
             let old = w.open.insert(
@@ -282,12 +299,6 @@ pub async fn vault_reveal_verify(
             }
         }
     });
-    Ok(WindowView {
-        seconds: until
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .div_ceil(1000) as u64,
-    })
 }
 
 /// Seconds since the Unix epoch of an ISO 8601 UTC time as the server
@@ -466,6 +477,53 @@ mod tests {
         opened(vault, 3, Duration::ZERO);
         assert!(revealed(vault, 3, 9, "r9").is_none());
         assert!(windows(|all| !all.contains_key(&vault)));
+    }
+
+    #[test]
+    fn a_window_lasts_the_setting_or_until_the_servers_end() {
+        let secs = |d: Duration| d.as_secs();
+        assert_eq!(
+            secs(window_length(180, None, 1_000)),
+            177,
+            "unreadable end: the setting"
+        );
+        assert_eq!(
+            secs(window_length(180, Some(1_300), 1_000)),
+            177,
+            "the setting is sooner"
+        );
+        assert_eq!(
+            secs(window_length(180, Some(1_060), 1_000)),
+            57,
+            "the server's end is sooner"
+        );
+        assert_eq!(secs(window_length(180, Some(1_000), 1_000)), 1, "ended: the minimum");
+        assert_eq!(secs(window_length(180, Some(900), 1_000)), 1, "past: the minimum");
+        assert_eq!(secs(window_length(2, None, 1_000)), 1, "shorter than the margin");
+    }
+
+    #[test]
+    fn a_new_code_extends_an_open_window_and_replaces_an_ended_one() {
+        let vault = VaultRef::private(103);
+        opened(vault, 7, Duration::from_secs(60));
+        open_until(vault, 7, Instant::now() + Duration::from_secs(120));
+        let (_, left) = revealed(vault, 7, 9, "r9").expect("extended, values kept");
+        assert!((118..=120).contains(&left));
+        assert!(all(|w| !w.changed.contains(&vault)));
+
+        // Ended, the sweeper not yet run: a new window, without the values.
+        opened(vault, 7, Duration::ZERO);
+        open_until(vault, 7, Instant::now() + Duration::from_secs(60));
+        assert!(open_window(vault, 7, |_| ()).is_some());
+        assert!(revealed(vault, 7, 9, "r9").is_none());
+        assert!(all(|w| w.changed.contains(&vault)), "the webview hears it");
+
+        // Another unlock's window starts over too.
+        let other = VaultRef::private(104);
+        opened(other, 1, Duration::from_secs(60));
+        open_until(other, 2, Instant::now() + Duration::from_secs(60));
+        assert!(revealed(other, 2, 9, "r9").is_none());
+        assert!(open_window(other, 2, |_| ()).is_some());
     }
 
     #[test]

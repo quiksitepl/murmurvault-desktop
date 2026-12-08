@@ -291,4 +291,52 @@ describe("TopReveal code form", () => {
     expect(other.find("[data-test=top-send-code]").exists()).toBe(true);
     expect(calls("vault_reveal_code")).toHaveLength(1);
   });
+
+  it("is forgotten when it can't be used, even after leaving the entry", async () => {
+    const team = { kind: "team" as const, id: 78 };
+    let verified: (e: unknown) => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "vault_top_status") return status();
+      if (cmd === "vault_reveal_verify") return new Promise((_, reject) => (verified = reject));
+      return null;
+    });
+    const first = mount(TopReveal, { props: { vault: team, item } });
+    await flushPromises();
+    await first.get("[data-test=top-send-code]").trigger("click");
+    await flushPromises();
+    await first.get("[data-test=top-code]").setValue("123456");
+    await first.get("[data-test=top-code-form]").trigger("submit");
+    await flushPromises();
+    first.unmount();
+    verified(fail("E_REVEAL_CODE_ATTEMPTS"));
+    await flushPromises();
+
+    const other = mount(TopReveal, { props: { vault: team, item: { ...item, id: 10 } } });
+    await flushPromises();
+    expect(other.find("[data-test=top-send-code]").exists()).toBe(true);
+  });
+
+  it("says too many codes only when asking for one", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "vault_top_status") return status();
+      if (cmd === "vault_reveal_code") throw fail("E_RATE_LIMITED");
+      return null;
+    });
+    const w = mount(TopReveal, { props: { vault: { kind: "team" as const, id: 79 }, item } });
+    await flushPromises();
+    await w.get("[data-test=top-send-code]").trigger("click");
+    await flushPromises();
+    expect(w.get("[data-test=top-error]").text()).toBe("Too many codes were asked for. Wait a few minutes and try again.");
+
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "vault_top_status") return status({ window: 60 });
+      if (cmd === "vault_entry_reveal_top") throw fail("E_RATE_LIMITED");
+      return null;
+    });
+    const open = mount(TopReveal, { props: { vault: { kind: "team" as const, id: 80 }, item } });
+    await flushPromises();
+    await open.get("[data-test=top-reveal-passkey]").trigger("click");
+    await flushPromises();
+    expect(open.get("[data-test=top-error]").text()).toBe("Too many attempts. Wait a minute and try again.");
+  });
 });
