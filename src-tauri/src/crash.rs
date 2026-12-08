@@ -97,10 +97,6 @@ fn may_send(made_under: u64) -> bool {
     consent() == (true, made_under)
 }
 
-fn enabled() -> bool {
-    consent().0
-}
-
 fn options() -> ClientOptions {
     let mut options = ClientOptions::default();
     options.dsn = DSN.parse().ok();
@@ -129,10 +125,13 @@ fn options() -> ClientOptions {
 }
 
 /// Nothing leaves until the person opts in; then only the allow-list,
-/// marked with the consent it was accepted under.
+/// marked with the consent it was accepted under. A report the app already
+/// took under an earlier consent ([`crash_report`]) is dropped.
 fn gate(event: Event<'static>) -> Option<Event<'static>> {
     let (on, made_under) = consent();
-    on.then(|| {
+    let taken_under = event.extra.get(MADE_UNDER).map(|v| v.as_u64());
+    let stale = taken_under.is_some_and(|taken| taken != Some(made_under));
+    (on && !stale).then(|| {
         let mut event = scrub(event);
         event.extra.insert(MADE_UNDER.into(), made_under.into());
         event
@@ -261,20 +260,7 @@ impl Reporter {
             let client = target.as_ref().and_then(|(_, _, agent)| ReportClient::new(agent).ok());
             for (made_under, body) in rx {
                 if let (Some(runtime), Some(client), Some((url, auth, _))) = (&runtime, &client, &target) {
-                    let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
-                    // Still the consent it was made under, right before it
-                    // goes and while it goes: an opt-out cancels it.
-                    if may_send(made_under) {
-                        runtime.block_on(async {
-                            let mut post =
-                                std::pin::pin!(client.post(url, auth, "application/x-sentry-envelope", body));
-                            while tokio::time::timeout(RECHECK, &mut post).await.is_err() {
-                                if !may_send(made_under) {
-                                    return;
-                                }
-                            }
-                        });
-                    }
+                    send(runtime, client, url, auth, made_under, body);
                 }
                 let (count, changed) = &*done;
                 let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,6 +273,33 @@ impl Reporter {
             waiting,
         }
     }
+}
+
+/// Send one report while the consent it was made under holds, right before
+/// it goes and while it goes: an opt-out cancels it ([`set_enabled`] waits
+/// for this). Whether it went out.
+fn send(
+    runtime: &tokio::runtime::Runtime,
+    client: &ReportClient,
+    url: &str,
+    auth: &str,
+    made_under: u64,
+    body: Vec<u8>,
+) -> bool {
+    let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if !may_send(made_under) {
+        return false;
+    }
+    runtime.block_on(async {
+        let mut post = std::pin::pin!(client.post(url, auth, "application/x-sentry-envelope", body));
+        loop {
+            match tokio::time::timeout(RECHECK, &mut post).await {
+                Ok(sent) => return sent.is_ok(),
+                Err(_) if !may_send(made_under) => return false,
+                Err(_) => {}
+            }
+        }
+    })
 }
 
 impl Transport for Reporter {
@@ -332,7 +345,9 @@ impl Transport for Reporter {
 /// Whether it was taken: not unless the person opted in and it is a code.
 #[tauri::command]
 pub fn crash_report(code: String) -> bool {
-    if !enabled() || !is_code(&code) {
+    // Taken under this consent: dropped if it changes before it is sent.
+    let (on, made_under) = consent();
+    if !on || !is_code(&code) {
         return false;
     }
     // A loop of errors is one problem, however often the webview reloads.
@@ -340,7 +355,10 @@ pub fn crash_report(code: String) -> bool {
         return false;
     }
     sentry::with_scope(
-        |scope| scope.set_tag("source", "webview"),
+        |scope| {
+            scope.set_tag("source", "webview");
+            scope.set_extra(MADE_UNDER, made_under.into());
+        },
         || sentry::capture_message(&code, Level::Error),
     );
     true
@@ -393,7 +411,44 @@ mod tests {
             !String::from_utf8_lossy(&body).contains(MADE_UNDER),
             "the mark stays here"
         );
+
+        // Taken by `crash_report` under one consent, captured after an off
+        // and on: dropped.
+        let mut taken = event();
+        taken.extra.insert(MADE_UNDER.into(), consent().1.into());
         set_enabled(false);
+        set_enabled(true);
+        assert!(gate(taken).is_none(), "taken under an earlier consent");
+        let mut taken = event();
+        taken.extra.insert(MADE_UNDER.into(), consent().1.into());
+        assert!(gate(taken).is_some(), "taken under this one");
+
+        // Being sent (to a server that never answers), then off: cancelled,
+        // and turning off returns only once it is.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "https://127.0.0.1:{}/api/1/envelope/",
+            listener.local_addr().unwrap().port()
+        );
+        let made_under = consent().1;
+        let sender = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let client = ReportClient::new("murmurvault-desktop/test").unwrap();
+            send(&runtime, &client, &url, "auth", made_under, b"{}".to_vec())
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while SENDING.try_lock().is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(SENDING.try_lock().is_err(), "the report is being sent");
+        let off = Instant::now();
+        set_enabled(false);
+        assert!(off.elapsed() < Duration::from_secs(2), "{:?}", off.elapsed());
+        assert!(!sender.join().unwrap(), "cancelled, not sent");
+        drop(listener);
 
         set_enabled(true);
         let (_, first) = consent();
