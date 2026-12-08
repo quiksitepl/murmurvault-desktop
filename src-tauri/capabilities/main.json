@@ -47,6 +47,11 @@
     "allow-vault-entry-create",
     "allow-vault-entry-update",
     "allow-vault-entry-delete",
+    "allow-vault-top-status",
+    "allow-vault-reveal-code",
+    "allow-vault-reveal-verify",
+    "allow-vault-entry-reveal-top",
+    "allow-vault-entry-hide-top",
     "allow-shortcuts-get",
     "allow-shortcuts-set",
     "allow-shortcuts-reset"

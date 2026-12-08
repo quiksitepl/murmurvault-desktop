@@ -42,8 +42,9 @@ fn error(code: &'static str) -> CommandError {
 /// Decrypt soft row `id` at `revision` with the vault's resident key and
 /// hand the record to `f`, all under the signed-in session and the keyring
 /// lock. `E_LOCKED` when the vault is locked or the session ended;
-/// `E_CHANGED` when the row is no longer at `revision`; `E_TOP_SECRET` for
-/// a top row (values need a reveal on the web for now).
+/// `E_CHANGED` when the row is no longer at `revision`. A top row gives
+/// what its reveal opened ([`crate::top`]) while the vault's reveal window
+/// is open under this unlock, else `E_TOP_SECRET`.
 fn with_record<T>(
     vaults: &Vaults,
     vault: VaultRef,
@@ -73,7 +74,15 @@ fn with_record<T>(
             return Err(error("E_CHANGED"));
         }
         if row.tier != "soft" {
-            return Err(error("E_TOP_SECRET"));
+            let unlock = vaults.keyring.unlock_of(vault).ok_or_else(locked)?;
+            let (record, _) = crate::top::revealed(vault, unlock, id, revision).ok_or_else(|| error("E_TOP_SECRET"))?;
+            // Under the keyring lock on that unlock, like a soft read.
+            let out = vaults
+                .keyring
+                .with_key_at(vault, unlock, |_| f(record, unlock))
+                .ok_or_else(locked)??;
+            vaults.keyring.touch(vault);
+            return Ok(out);
         }
         let out = vaults
             .keyring
@@ -133,8 +142,26 @@ pub struct EntryView {
     /// The unlock these fields were read under (soft entries): a copy asked
     /// from this view happens only under that same unlock.
     pub unlock: Option<u64>,
-    /// Soft entries only; a top entry's fields stay sealed.
+    /// A soft entry's, or a revealed top entry's; else empty.
     pub fields: Vec<FieldView>,
+    /// A revealed top entry: seconds left until its reveal window closes.
+    pub revealed_for: Option<u64>,
+}
+
+/// The fields of `record` as the view shows them.
+fn field_views(record: &SoftRecord) -> Vec<FieldView> {
+    fields_of(&record.kind)
+        .iter()
+        .map(|&(key, secret)| {
+            let value = record.fields.get(key).filter(|v| !v.expose().is_empty());
+            FieldView {
+                key,
+                secret,
+                empty: value.is_none(),
+                value: if secret { None } else { value.cloned() },
+            }
+        })
+        .collect()
 }
 
 /// An entry's detail at `revision`: unmasked fields with values, secret
@@ -157,31 +184,36 @@ pub fn vault_entry(
         return Err(error("E_CHANGED"));
     }
     if item.tier == Tier::Top {
-        return Ok(EntryView {
-            id,
-            tier: Tier::Top,
-            kind: item.kind.clone(),
-            name: item.name.clone(),
-            revision,
-            unlock: None,
-            fields: Vec::new(),
+        let revealed = vaults
+            .keyring
+            .unlock_of(vault)
+            .and_then(|unlock| Some((unlock, crate::top::revealed(vault, unlock, id, &revision)?)));
+        return Ok(match revealed {
+            Some((unlock, (record, left))) => EntryView {
+                id,
+                tier: Tier::Top,
+                kind: record.kind.clone(),
+                name: record.name.clone(),
+                revision,
+                unlock: Some(unlock),
+                fields: field_views(&record),
+                revealed_for: Some(left),
+            },
+            None => EntryView {
+                id,
+                tier: Tier::Top,
+                kind: item.kind.clone(),
+                name: item.name.clone(),
+                revision,
+                unlock: None,
+                fields: Vec::new(),
+                revealed_for: None,
+            },
         });
     }
     // The view is built under the vault locks: the record (masked values
     // included) is dropped, and zeroized, before a lock can finish.
     with_record(&vaults, vault, id, &revision, |record, unlock| {
-        let fields = fields_of(&record.kind)
-            .iter()
-            .map(|&(key, secret)| {
-                let value = record.fields.get(key).filter(|v| !v.expose().is_empty());
-                FieldView {
-                    key,
-                    secret,
-                    empty: value.is_none(),
-                    value: if secret { None } else { value.cloned() },
-                }
-            })
-            .collect();
         Ok(EntryView {
             id,
             tier: Tier::Soft,
@@ -189,7 +221,8 @@ pub fn vault_entry(
             name: record.name.clone(),
             revision: revision.clone(),
             unlock: Some(unlock),
-            fields,
+            fields: field_views(&record),
+            revealed_for: None,
         })
     })
 }
@@ -226,7 +259,7 @@ pub(crate) enum Typed {
 }
 
 /// An entry's values for auto-type, read under the session, cache and
-/// keyring locks like a copy: the row must still be at `revision`, soft,
+/// keyring locks like a copy: the row must still be at `revision` (a top row revealed),
 /// and under `unlock` (the unlock it was matched or shown under). A login
 /// gives its username and password (empty fields come back empty); another
 /// type its main value, which must be one non-empty line (several lines,
@@ -337,7 +370,7 @@ pub fn vault_entry_autotype<R: Runtime>(
             unlock,
             id,
             revision,
-            // A top row is refused when read (`E_TOP_SECRET`), whatever this says.
+            // Not used to decide anything: a top row types only what its reveal opened.
             tier: Tier::Soft,
         },
     )

@@ -116,13 +116,12 @@ pub struct EditForm {
     pub fields: Vec<FormField>,
 }
 
-/// `POST vaults/{vault}/secrets` and `POST team-vaults/{teamVault}/secrets`
-/// (soft tier).
+/// `POST vaults/{vault}/secrets` and `POST team-vaults/{teamVault}/secrets`.
 #[derive(Debug, Serialize)]
 pub struct StoreBody {
     pub uid: String,
     pub tier: &'static str,
-    pub payload: CipherDto,
+    pub payload: StorePayload,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_wrapped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,6 +135,16 @@ pub struct UpdateBody {
     /// Team owner's edit of a soft entry: the rotated data key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<KeyRotation>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum StorePayload {
+    /// The whole soft record.
+    Soft(CipherDto),
+    /// A Private vault's top entry: meta `{name, type}` under the MK, the
+    /// fields object under the TK, both with AAD `"{uid}:top"`.
+    Top { meta: CipherDto, value: CipherDto },
 }
 
 #[derive(Debug, Serialize)]
@@ -295,7 +304,7 @@ pub fn create_body<R: RngCore + CryptoRng>(
         Opener::Private(mk) => Ok(StoreBody {
             uid: uid.to_string(),
             tier: "soft",
-            payload: dto(private::seal_soft_json(rng, mk, uid, &json))?,
+            payload: StorePayload::Soft(dto(private::seal_soft_json(rng, mk, uid, &json))?),
             key_wrapped: None,
             key_version: None,
         }),
@@ -306,7 +315,7 @@ pub fn create_body<R: RngCore + CryptoRng>(
             Ok(StoreBody {
                 uid: uid.to_string(),
                 tier: "soft",
-                payload,
+                payload: StorePayload::Soft(payload),
                 key_wrapped: Some(team::wrap_data_key(
                     rng,
                     vault_key,
@@ -319,6 +328,46 @@ pub fn create_body<R: RngCore + CryptoRng>(
             })
         }
     }
+}
+
+/// A new top entry of type `kind` in a Private vault (plan Q23, behind the
+/// server's `top_create` feature): the meta `{name, type}` under the MK,
+/// the type's fields under the TK (`top_key`, unwrapped by a passkey for
+/// this one write), as the web's `useSecrets` and mobile's
+/// `createTopSecret` seal them. Team vaults take no top create from the
+/// API.
+pub fn create_top_body<R: RngCore + CryptoRng>(
+    rng: &mut R,
+    opener: &Opener<'_>,
+    state: &VaultState,
+    top_key: &Key32,
+    uid: &str,
+    kind: &str,
+    draft: &Draft,
+) -> Result<StoreBody> {
+    let Opener::Private(mk) = opener else {
+        return Err(WriteError::NotAllowed);
+    };
+    if !state.top_enabled {
+        return Err(WriteError::NotAllowed);
+    }
+    if !valid_uid(uid) || !SECRET_TYPES.contains(&kind) {
+        return Err(WriteError::Invalid);
+    }
+    let fields = merged_fields(kind, draft, Fields::new())?;
+    let meta = RecordDoc::new(name_of(draft)?, kind.to_string(), None);
+    let meta_json = record::to_json(&meta).map_err(|_| WriteError::Crypto)?;
+    let value_json = record::to_json(&fields).map_err(|_| WriteError::Crypto)?;
+    Ok(StoreBody {
+        uid: uid.to_string(),
+        tier: "top",
+        payload: StorePayload::Top {
+            meta: dto(private::seal_top_json(rng, mk, uid, &meta_json))?,
+            value: dto(private::seal_top_json(rng, top_key, uid, &value_json))?,
+        },
+        key_wrapped: None,
+        key_version: None,
+    })
 }
 
 /// What `row` holds next to a draft: the same content (a write of it that
@@ -468,6 +517,13 @@ mod tests {
         keys
     }
 
+    fn soft(p: &StorePayload) -> &CipherDto {
+        match p {
+            StorePayload::Soft(c) => c,
+            StorePayload::Top { .. } => panic!("soft payload expected"),
+        }
+    }
+
     fn cipher(c: &CipherDto) -> Cipher {
         Cipher {
             ct: c.ct.clone(),
@@ -481,7 +537,7 @@ mod tests {
             id,
             uid: body.uid.clone(),
             tier: "soft".into(),
-            payload: SecretPayload::Soft(body.payload.clone()),
+            payload: SecretPayload::Soft(soft(&body.payload).clone()),
             created_at: None,
             updated_at: None,
             team: keys,
@@ -500,7 +556,7 @@ mod tests {
         let json = serde_json::to_value(&body).unwrap();
         // Exactly the StoreSecretRequest shape: no team keys.
         assert_eq!(keys(&json), ["payload", "tier", "uid"]);
-        let record = private::open_soft(&mk, &uid, &cipher(&body.payload)).unwrap();
+        let record = private::open_soft(&mk, &uid, &cipher(soft(&body.payload))).unwrap();
         assert_eq!(record.name.expose(), "GitHub");
         assert_eq!(record.kind, "login");
         let fields: Vec<_> = record.fields.iter().map(|(k, v)| (k.as_str(), v.expose())).collect();
@@ -766,7 +822,7 @@ mod tests {
             Some(&aad::key(4, "uidt", 3)),
         )
         .unwrap();
-        let record = team::open_soft(&dek, 4, "uidt", &cipher(&body.payload)).unwrap();
+        let record = team::open_soft(&dek, 4, "uidt", &cipher(soft(&body.payload))).unwrap();
         assert_eq!(record.fields["value"].expose(), "v");
 
         // `team.can.create` false: nothing is built.

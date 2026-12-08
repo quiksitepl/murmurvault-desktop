@@ -18,10 +18,12 @@ export type Entry = {
   name: string;
   /** The revision (`Item.revision`) these fields belong to. */
   revision: string;
-  /** The unlock they were read under (soft entries): copies from this view need that same unlock. */
+  /** The unlock they were read under (soft and revealed top entries): copies from this view need that same unlock. */
   unlock: number | null;
-  /** Empty for a top entry: its values stay sealed. */
+  /** Empty for a top entry until it is revealed. */
   fields: EntryField[];
+  /** A revealed top entry: seconds left until its reveal window closes. */
+  revealedFor: number | null;
 };
 
 export type Copied = { clearAfterSecs: number };

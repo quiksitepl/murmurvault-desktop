@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref } from "vue";
 import { t } from "../lib/i18n";
 import { SECRET_TYPES, typeOf } from "../lib/secretTypes";
+import { topErrorMessage, vaultTopStatus } from "../lib/top";
 import type { Item } from "../lib/unlock";
 import type { VaultRef } from "../lib/vaults";
 import {
@@ -20,7 +21,8 @@ import Icon from "../ui/Icon.vue";
 import TextInput from "../ui/TextInput.vue";
 
 /**
- * Create a soft entry, or edit one (a top entry: rename only). Rust seals and sends; the values
+ * Create an entry (a top one where the vault offers it: a passkey seals its value), or edit one
+ * (a top entry: rename only). Rust seals and sends; the values
  * typed here (and, for an edit, the entry's current values) are the only plaintext this window
  * holds (plan Q10). They are dropped when the editor goes, which a lock of its vault forces.
  */
@@ -32,6 +34,9 @@ const loading = ref(true);
 /** The form could be filled (an edit read its entry; a create got its uid). */
 const ready = ref(false);
 const tier = ref<"soft" | "top">("soft");
+/** A new entry's protection: top only where `vault_top_status` offers it. */
+const protection = ref<"soft" | "top">("soft");
+const topOffered = ref(false);
 const type = ref("login");
 const name = ref("");
 const fields = ref<FormField[]>(TYPE_FIELDS.login!.map((f) => ({ ...f, value: "" })));
@@ -48,7 +53,8 @@ let uid: string | null = null;
 let initial = "";
 let alive = true;
 
-const snapshot = () => JSON.stringify([type.value, name.value, fields.value.map((f) => f.value)]);
+const snapshot = () =>
+  JSON.stringify([type.value, protection.value, name.value, fields.value.map((f) => f.value)]);
 const dirty = () => ready.value && snapshot() !== initial;
 
 const load = async () => {
@@ -64,6 +70,10 @@ const load = async () => {
       revision = form.revision;
     } else {
       uid = await vaultEntryNewUid();
+      // Offered or not, a create works: a failed status only leaves top out.
+      topOffered.value = await vaultTopStatus(props.vault)
+        .then((s) => s?.canCreate === true)
+        .catch(() => false);
     }
     if (alive) ready.value = true;
   } catch (e) {
@@ -104,11 +114,11 @@ const save = async () => {
       saved = await vaultEntryUpdate(props.vault, props.item.id, revision, unlock, draft);
     } else {
       if (uid === null) return;
-      saved = await vaultEntryCreate(props.vault, uid, type.value, draft);
+      saved = await vaultEntryCreate(props.vault, uid, type.value, draft, protection.value === "top");
     }
     if (alive) emit("saved", saved.id, saved.synced);
   } catch (e) {
-    if (alive) error.value = writeErrorMessage(e);
+    if (alive) error.value = protection.value === "top" ? topErrorMessage(e) : writeErrorMessage(e);
   } finally {
     if (alive) saving.value = false;
   }
@@ -174,6 +184,40 @@ onBeforeUnmount(() => {
             {{ def.label() }}
           </Button>
         </div>
+      </div>
+
+      <div v-if="!editing && topOffered" class="space-y-1.5">
+        <span class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Protection") }}</span>
+        <div class="flex flex-wrap gap-2" role="radiogroup" :aria-label="t('Protection')">
+          <Button
+            size="sm"
+            role="radio"
+            :aria-checked="protection === 'soft'"
+            :variant="protection === 'soft' ? 'default' : 'outline'"
+            data-test="protection-soft"
+            @click="protection = 'soft'"
+          >
+            {{ t("Regular") }}
+          </Button>
+          <Button
+            size="sm"
+            role="radio"
+            :aria-checked="protection === 'top'"
+            :variant="protection === 'top' ? 'default' : 'outline'"
+            data-test="protection-top"
+            @click="protection = 'top'"
+          >
+            <Icon name="shield" />
+            {{ t("Top secret") }}
+          </Button>
+        </div>
+        <p class="text-xs text-muted-foreground" data-test="protection-note">
+          {{
+            protection === "top"
+              ? t("Reading it needs an emailed code and a passkey tap. Saving it asks for a passkey tap now.")
+              : t("Opens with the vault.")
+          }}
+        </p>
       </div>
 
       <label class="block space-y-1.5">

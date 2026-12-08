@@ -163,16 +163,14 @@ const move = (by: number) => {
   void nextTick(() => list.value?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" }));
 };
 
+// A top entry copies or types only what its reveal (in the main window) opened: Rust says
+// `E_TOP_SECRET` otherwise.
 const canCopy = (hit: PaletteHit | null, what: CopyWhat) =>
-  hit !== null && hit.item.tier === "soft" && (what === "secret" || hit.item.type === "login");
+  hit !== null && (what === "secret" || hit.item.type === "login");
 
 const copy = async (what: CopyWhat) => {
   const hit = selected.value;
   if (copying.value || !hit) return;
-  if (hit.item.tier === "top") {
-    error.value = t("Top secrets are revealed on the web for now.");
-    return;
-  }
   if (!canCopy(hit, what)) return;
   const mine = copies;
   copying.value = true;
@@ -194,10 +192,6 @@ const canType = (hit: PaletteHit | null) => hit !== null && hit.item.type === "l
 const type = async () => {
   const hit = selected.value;
   if (copying.value || !canType(hit) || !hit) return;
-  if (hit.item.tier === "top") {
-    error.value = t("Top secrets are revealed on the web for now.");
-    return;
-  }
   const mine = copies;
   copying.value = true;
   error.value = null;
@@ -411,7 +405,7 @@ onBeforeUnmount(() => {
     <p v-if="error" class="px-4 pb-2 text-destructive" role="alert" data-test="palette-error">{{ error }}</p>
 
     <footer class="flex gap-4 border-t border-border px-4 py-2 text-xs text-muted-foreground">
-      <span v-if="canType(selected) && selected?.item.tier === 'soft'" data-test="hint-type">
+      <span v-if="canType(selected)" data-test="hint-type">
         <kbd class="font-mono">↵</kbd> {{ t("Auto-type") }}
       </span>
       <span v-if="canCopy(selected, 'secret')" data-test="hint-copy">

@@ -21,6 +21,7 @@ mod quit;
 mod selftest;
 mod shell;
 mod shortcuts;
+mod top;
 mod unlock;
 mod updates;
 mod vaults;
@@ -144,6 +145,11 @@ pub fn run() {
         writes::vault_entry_create,
         writes::vault_entry_update,
         writes::vault_entry_delete,
+        top::vault_top_status,
+        top::vault_reveal_code,
+        top::vault_reveal_verify,
+        top::vault_entry_reveal_top,
+        top::vault_entry_hide_top,
         palette::palette_state,
         palette::palette_search,
         palette::palette_autotype,
@@ -196,6 +202,11 @@ pub fn run() {
         writes::vault_entry_create,
         writes::vault_entry_update,
         writes::vault_entry_delete,
+        top::vault_top_status,
+        top::vault_reveal_code,
+        top::vault_reveal_verify,
+        top::vault_entry_reveal_top,
+        top::vault_entry_hide_top,
         palette::palette_state,
         palette::palette_search,
         palette::palette_autotype,

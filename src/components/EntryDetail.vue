@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import {
   type Entry,
   vaultEntry,
@@ -13,11 +13,13 @@ import { isCommandError } from "../lib/session";
 import type { Action } from "../lib/shortcuts";
 import { t } from "../lib/i18n";
 import { typeOf } from "../lib/secretTypes";
+import { formatCountdown, onTopRevealChanged, vaultEntryHideTop } from "../lib/top";
 import type { Item } from "../lib/unlock";
 import type { VaultRef } from "../lib/vaults";
 import { fieldLabel, multilineField } from "../lib/writes";
 import Button from "../ui/Button.vue";
 import Icon from "../ui/Icon.vue";
+import TopReveal from "./TopReveal.vue";
 
 const props = defineProps<{
   vault: VaultRef;
@@ -46,16 +48,48 @@ const changed = (e: unknown) => typeof e === "object" && e !== null && (e as { c
 const label = fieldLabel;
 const multiline = multilineField;
 
+/** When a revealed top entry's window closes, on this computer's clock (ms). */
+const revealedUntil = ref<number | null>(null);
+const now = ref(Date.now());
+
 const load = async () => {
   try {
     const answer = await vaultEntry(props.vault, props.item.id, props.item.revision);
-    if (alive) entry.value = answer;
+    if (!alive) return;
+    entry.value = answer;
+    revealed.value = {};
+    revealedUntil.value = answer.revealedFor === null ? null : Date.now() + answer.revealedFor * 1000;
+    now.value = Date.now();
   } catch (e) {
     // A newer revision is on its way: the list refresh replaces this view.
     if (alive && !changed(e)) error.value = errorMessage(e);
   }
 };
 void load();
+
+// A revealed top entry counts down to its window's end, then reads again (sealed).
+const tick = setInterval(() => {
+  now.value = Date.now();
+  if (revealedUntil.value !== null && revealedUntil.value <= now.value) {
+    revealedUntil.value = null;
+    void load();
+  }
+}, 1000);
+const revealedLeft = computed(() =>
+  revealedUntil.value === null ? 0 : Math.ceil((revealedUntil.value - now.value) / 1000),
+);
+const topSealed = computed(() => props.item.tier === "top" && entry.value?.revealedFor == null);
+
+// Rust dropped this vault's revealed values (window over, or auto-type typed this one).
+const unlisten = onTopRevealChanged((vault) => {
+  if (alive && vault.kind === props.vault.kind && vault.id === props.vault.id && props.item.tier === "top") void load();
+});
+
+const hideTop = async () => {
+  revealed.value = {};
+  await vaultEntryHideTop(props.vault, props.item.id);
+  if (alive) await load();
+};
 
 /** One reveal per field in flight; Hide cancels it (a late answer can't undo Hide). */
 const revealing = new Map<string, number>();
@@ -143,8 +177,8 @@ const act = async (fn: (unlock: number) => Promise<unknown>) => {
 const run = (action: Action): boolean => {
   const actions = ["copyUsername", "copyPassword", "typeSelected", "openUrl", "copyUrl"];
   if (!actions.includes(action) || !entry.value) return false;
-  if (props.item.tier === "top") {
-    error.value = t("Top secrets are revealed on the web for now.");
+  if (topSealed.value) {
+    error.value = t("Reveal this top secret first.");
     return true;
   }
   const secret = entry.value.fields.find((f) => f.secret)?.key;
@@ -177,6 +211,8 @@ defineExpose({ run });
 onBeforeUnmount(() => {
   alive = false;
   clearTimeout(noticeTimer);
+  clearInterval(tick);
+  void unlisten.then((stop) => stop());
   revealed.value = {};
 });
 </script>
@@ -244,9 +280,20 @@ onBeforeUnmount(() => {
       </div>
     </dl>
 
-    <p v-if="item.tier === 'top'" class="mt-6 text-muted-foreground" data-test="top-note">
-      {{ t("Top secrets are revealed on the web for now.") }}
-    </p>
+    <template v-if="item.tier === 'top' && entry">
+      <div
+        v-if="entry.revealedFor !== null"
+        class="mt-4 flex items-center gap-2 text-sm text-muted-foreground"
+        role="status"
+        data-test="top-revealed"
+      >
+        <span class="flex-1">{{
+          t("Shown until the reveal window closes in :time.", { time: formatCountdown(revealedLeft) })
+        }}</span>
+        <Button variant="ghost" size="sm" data-test="top-hide" @click="hideTop">{{ t("Hide") }}</Button>
+      </div>
+      <TopReveal v-else :vault="vault" :item="item" @revealed="load" />
+    </template>
 
     <dl class="mt-8 grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2 border-t border-border pt-4 text-xs">
       <dt class="text-muted-foreground">{{ t("Type") }}</dt>

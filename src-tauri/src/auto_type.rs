@@ -495,8 +495,9 @@ enum Kinds {
 }
 
 /// Type `{USERNAME}{TAB}{PASSWORD}{ENTER}` of `c` into `target` (with
-/// [`Kinds::Any`], another type's one-line value). Top entries need a full
-/// reveal first (M3): refused here.
+/// [`Kinds::Any`], another type's one-line value). A top entry types what
+/// its reveal opened (plan Q12: reveal, type, zero): unrevealed it answers
+/// `E_TOP_SECRET`, and once typed its revealed values are dropped.
 fn type_candidate(
     vaults: &Vaults,
     target: &Target,
@@ -504,9 +505,6 @@ fn type_candidate(
     options: Options,
     kinds: Kinds,
 ) -> Result<autotype::Report, Notice> {
-    if c.tier == Tier::Top {
-        return Err(Notice::code("E_TOP_SECRET"));
-    }
     let typed = crate::entries::typed_values(vaults, c.vault, c.id, &c.revision, c.unlock)?;
     let steps = match &typed {
         Typed::Login(username, password) => sequence(username.expose(), password.expose())?,
@@ -515,7 +513,12 @@ fn type_candidate(
         Typed::Value(_) => return Err(Notice::code("E_VALIDATION")),
     };
     let still_unlocked = || vaults.keyring.unlocked_at(c.vault, c.unlock);
-    let report = autotype::type_sequence(target, &steps, options, &still_unlocked).map_err(|e| Notice::from(&e))?;
+    let report = autotype::type_sequence(target, &steps, options, &still_unlocked);
+    drop(steps);
+    drop(typed);
+    // Typed (or not): a top entry's revealed values go now.
+    crate::top::forget(c.vault, c.id);
+    let report = report.map_err(|e| Notice::from(&e))?;
     vaults.keyring.touch(c.vault);
     Ok(report)
 }

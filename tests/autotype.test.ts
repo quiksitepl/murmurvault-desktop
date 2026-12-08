@@ -25,7 +25,7 @@ describe("auto-type notices", () => {
   });
 
   it("cover command errors and never name the Secure Input app", () => {
-    expect(noticeMessage(notice("E_TOP_SECRET"))).toBe("Top secrets are revealed on the web for now.");
+    expect(noticeMessage(notice("E_TOP_SECRET"))).toBe("Reveal this top secret first.");
     expect(noticeMessage(notice("E_LOCKED"))).toBe("Vault is locked.");
     expect(noticeMessage(notice("SPAWN_FAILED"))).toBe("Something went wrong. Try again.");
     expect(noticeMessage(notice("SECURE_INPUT"))).toMatch(/^An app has secure keyboard entry/);

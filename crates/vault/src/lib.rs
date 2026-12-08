@@ -7,6 +7,7 @@ pub mod keyring;
 pub mod locked;
 pub mod quick;
 pub mod sync;
+pub mod top;
 pub mod write;
 
 pub use cache::{Cache, CacheError};

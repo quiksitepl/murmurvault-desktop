@@ -96,8 +96,8 @@ describe("EntryEditor", () => {
     await flushPromises();
     const draft = { name: "GitHub", fields: { username: "", password: "pw", url: "", notes: "n" } };
     expect(calls("vault_entry_create")).toEqual([
-      { vault, uid: "uid-1", kind: "login", draft },
-      { vault, uid: "uid-1", kind: "login", draft },
+      { vault, uid: "uid-1", kind: "login", top: false, draft },
+      { vault, uid: "uid-1", kind: "login", top: false, draft },
     ]);
     expect(calls("vault_entry_new_uid")).toHaveLength(1);
     expect(w.emitted("saved")).toEqual([[42, true]]);
