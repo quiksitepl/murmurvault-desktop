@@ -30,6 +30,8 @@ export type Settings = {
   captureExclusionFailed: boolean;
   /** Crash reports (error codes only) go to the developer (off by default). */
   crashReports: boolean;
+  /** What is stored differs from `crashReports` (an opt-out that couldn't be saved). */
+  crashReportsUnsaved: boolean;
 };
 
 /** The language picked in Settings on this computer (it wins over the account's); null: none. */

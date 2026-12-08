@@ -91,6 +91,12 @@ pub fn init(enabled: bool) {
     });
 }
 
+/// Whether reports are on for this run (what Settings shows; the stored
+/// setting may differ if an opt-out couldn't be saved).
+pub fn enabled() -> bool {
+    consent().0
+}
+
 /// The consent's count of changes, for a window to report under.
 #[tauri::command]
 pub fn crash_consent() -> u64 {
@@ -194,7 +200,15 @@ fn scrub(event: Event<'static>) -> Event<'static> {
         timestamp: event.timestamp,
         release: event.release,
         environment: event.environment,
-        sdk: event.sdk,
+        // The SDK's name and version only (not its integrations or packages).
+        sdk: event.sdk.map(|sdk| {
+            std::borrow::Cow::Owned(sentry::protocol::ClientSdkInfo {
+                name: sdk.name.clone(),
+                version: sdk.version.clone(),
+                integrations: Vec::new(),
+                packages: Vec::new(),
+            })
+        }),
         message: event.message.filter(|m| is_code(m)),
         ..Event::default()
     };
@@ -254,7 +268,6 @@ fn frames_only(stack: Stacktrace) -> Stacktrace {
                 ..Frame::default()
             })
             .collect(),
-        frames_omitted: stack.frames_omitted,
         ..Stacktrace::default()
     }
 }
@@ -552,6 +565,12 @@ mod tests {
         event.tags.insert("source".into(), "webview".into());
         event.tags.insert("vault".into(), "Private".into());
         event.extra.insert("record".into(), "hunter2".into());
+        event.sdk = Some(std::borrow::Cow::Owned(sentry::protocol::ClientSdkInfo {
+            name: "sentry.rust".into(),
+            version: "0.49.6".into(),
+            integrations: vec!["hunter2-integration".into()],
+            packages: Vec::new(),
+        }));
         let out = scrub(event);
         let sent = serde_json::to_string(&out).unwrap();
         for leaked in ["hunter2", "Ada", "ada@example.com", "/Users/", "Private"] {

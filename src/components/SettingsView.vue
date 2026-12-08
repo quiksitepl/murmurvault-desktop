@@ -96,6 +96,8 @@ const captureExclusion = ref<boolean | null>(null);
 const crashReports = ref<boolean | null>(null);
 /** The capture setting didn't take on every window. */
 const captureFailed = ref(false);
+/** Crash reports are off for this run, but that couldn't be saved. */
+const crashUnsaved = ref(false);
 /** One privacy save at a time: a quick second click waits for the first to land. */
 const privacyBusy = ref(false);
 /**
@@ -105,7 +107,7 @@ const privacyBusy = ref(false);
 const toggle = (
   state: typeof captureExclusion,
   save: (on: boolean) => Promise<void>,
-  { offHoldsAnyway = false, saved = () => {} } = {},
+  { offHoldsAnyway = false, saved = () => {}, failed = async () => {} } = {},
 ) =>
   guard(async () => {
     if (state.value === null || privacyBusy.value) return;
@@ -117,14 +119,31 @@ const toggle = (
       saved();
     } catch (e) {
       if (!(offHoldsAnyway && before)) state.value = before;
+      await failed().catch(() => {});
       throw e;
     } finally {
       privacyBusy.value = false;
     }
   });
+/** After a failed change: what holds now, as Rust has it. */
+const reloadPrivacy = async () => {
+  const s = await settingsGet();
+  captureExclusion.value = s.captureExclusion;
+  captureFailed.value = s.captureExclusionFailed;
+  crashReports.value = s.crashReports;
+  crashUnsaved.value = s.crashReportsUnsaved;
+};
 const toggleCapture = () =>
-  toggle(captureExclusion, settingsSetCaptureExclusion, { saved: () => (captureFailed.value = false) });
-const toggleCrashReports = () => toggle(crashReports, settingsSetCrashReports, { offHoldsAnyway: true });
+  toggle(captureExclusion, settingsSetCaptureExclusion, {
+    saved: () => (captureFailed.value = false),
+    failed: reloadPrivacy,
+  });
+const toggleCrashReports = () =>
+  toggle(crashReports, settingsSetCrashReports, {
+    offHoldsAnyway: true,
+    saved: () => (crashUnsaved.value = false),
+    failed: reloadPrivacy,
+  });
 
 // Launch at login (default off).
 const launch = ref<LaunchAtLogin | null>(null);
@@ -146,6 +165,7 @@ onMounted(() =>
     launch.value = s.launchAtLogin;
     captureExclusion.value = s.captureExclusion;
     captureFailed.value = s.captureExclusionFailed;
+    crashUnsaved.value = s.crashReportsUnsaved;
     crashReports.value = s.crashReports;
     // Still on its way since an earlier visit.
     if (s.localeUnsynced && !chose) localeNotSynced.value = true;
@@ -357,6 +377,9 @@ const doSignOut = async () => {
         </label>
         <p class="pl-7 text-xs text-muted-foreground">
           {{ t("Only error codes, where in the app they happened, the app version and the OS. Never your vaults, entries, names or email.") }}
+        </p>
+        <p v-if="crashUnsaved" class="pl-7 text-xs text-destructive" role="alert" data-test="crash-reports-unsaved">
+          {{ t("Off until MurmurVault restarts. This couldn't be saved.") }}
         </p>
       </div>
     </section>

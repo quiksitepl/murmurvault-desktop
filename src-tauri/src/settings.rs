@@ -197,7 +197,11 @@ pub struct SettingsView {
     pub capture_exclusion: bool,
     /// `capture_exclusion` didn't take on every window.
     pub capture_exclusion_failed: bool,
+    /// Whether reports are on for this run.
     pub crash_reports: bool,
+    /// What is stored differs (an opt-out that couldn't be saved): the next
+    /// run starts with the stored one.
+    pub crash_reports_unsaved: bool,
 }
 
 #[tauri::command]
@@ -219,7 +223,8 @@ pub async fn settings_get(
         launch_at_login,
         capture_exclusion: stored.capture_exclusion,
         capture_exclusion_failed: settings.capture_failed.load(Ordering::SeqCst),
-        crash_reports: stored.crash_reports,
+        crash_reports: crate::crash::enabled(),
+        crash_reports_unsaved: stored.crash_reports != crate::crash::enabled(),
     })
 }
 

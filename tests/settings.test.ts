@@ -230,6 +230,7 @@ const settings = (over: Record<string, unknown> = {}) => ({
   captureExclusion: true,
   captureExclusionFailed: false,
   crashReports: false,
+  crashReportsUnsaved: false,
   ...over,
 });
 
@@ -319,6 +320,34 @@ describe("settings", () => {
     await flushPromises();
     expect(crash.element.checked).toBe(false);
     expect(w.find('[data-test="settings-error"]').exists()).toBe(true);
+  });
+
+  it("says when going back after a failed capture change didn't take either", async () => {
+    let failed = false;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings({ captureExclusionFailed: failed });
+      if (cmd === "settings_set_capture_exclusion") {
+        failed = true;
+        throw fail("E_CAPTURE_EXCLUSION");
+      }
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(false);
+    await w.find('[data-test="capture-exclusion"]').trigger("change");
+    await flushPromises();
+    expect(w.find<HTMLInputElement>('[data-test="capture-exclusion"]').element.checked).toBe(true);
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
+  });
+
+  it("shows crash reports off for this run when the opt-out couldn't be saved, on a later visit too", async () => {
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === "settings_get" ? settings({ crashReports: false, crashReportsUnsaved: true }) : undefined,
+    );
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    expect(w.find<HTMLInputElement>('[data-test="crash-reports"]').element.checked).toBe(false);
+    expect(w.find('[data-test="crash-reports-unsaved"]').exists()).toBe(true);
   });
 
   it("says when hiding from capture didn't take, and goes back on a failed change", async () => {

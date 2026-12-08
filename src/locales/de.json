@@ -108,6 +108,7 @@
   "None of your passkeys for this team vault holds top-secret access yet. Set it up on the web.": "Noch keiner deiner Passkeys für diesen Team-Tresor hat Zugriff auf Top-Geheimnisse. Richte das im Web ein.",
   "Not active: another app or the system uses it.": "Nicht aktiv: Eine andere App oder das System verwendet es.",
   "Not you? Review signed-in devices on the web": "Nicht du? Prüfe angemeldete Geräte im Web",
+  "Off until MurmurVault restarts. This couldn't be saved.": "Aus, bis MurmurVault neu startet. Das konnte nicht gespeichert werden.",
   "On": "Ein",
   "Only error codes, where in the app they happened, the app version and the OS. Never your vaults, entries, names or email.": "Nur Fehlercodes, die Stelle in der App, an der sie auftraten, die App-Version und das Betriebssystem. Nie deine Tresore, Einträge, Namen oder E-Mail-Adresse.",
   "Only if the clipboard still holds it. Locking the vault clears it too.": "Nur wenn er noch in der Zwischenablage ist. Das Sperren des Tresors entfernt ihn ebenfalls.",

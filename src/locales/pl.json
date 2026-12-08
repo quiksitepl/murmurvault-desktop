@@ -108,6 +108,7 @@
   "None of your passkeys for this team vault holds top-secret access yet. Set it up on the web.": "Żaden z Twoich kluczy dostępu do tego sejfu zespołowego nie ma jeszcze dostępu do sekretów top. Skonfiguruj to w przeglądarce.",
   "Not active: another app or the system uses it.": "Nieaktywny: używa go inna aplikacja lub system.",
   "Not you? Review signed-in devices on the web": "To nie Ty? Sprawdź zalogowane urządzenia w przeglądarce",
+  "Off until MurmurVault restarts. This couldn't be saved.": "Wyłączone do ponownego uruchomienia MurmurVault. Nie udało się tego zapisać.",
   "On": "Włączone",
   "Only error codes, where in the app they happened, the app version and the OS. Never your vaults, entries, names or email.": "Tylko kody błędów, miejsce w aplikacji, w którym wystąpiły, wersja aplikacji i system. Nigdy Twoje sejfy, wpisy, nazwy ani e-mail.",
   "Only if the clipboard still holds it. Locking the vault clears it too.": "Tylko jeśli nadal jest w schowku. Zablokowanie sejfu też ją usuwa.",
