@@ -22,7 +22,9 @@ Tags after each item say where it applies.
 
 - [ ] `main` is green in CI, including the `MSIX bundle` job.
 - [ ] The version is higher than the last stable one, and higher than the
-      last MSIX uploaded to Partner Center.
+      last MSIX uploaded to Partner Center. For the Store it must be 1.0.0
+      or later: the Store refuses an MSIX version that starts with 0, so a
+      `0.x` release ships on macOS only.
 - [ ] The release environment has every secret `docs/release.md` lists.
 
 ## 1. Packages from the release run
@@ -65,8 +67,9 @@ Tags after each item say where it applies.
 - [ ] The Store update reaches an installed copy. Check this after
       certification. *(w11, w10)*
 - [ ] **426:** set the staging minimum version above the build's
-      (`mobile.min_version.macos` / `.windows`), with a staging build or a
-      local override. The notice blocks vault use and offers the update
+      (web config `mobile.min_version.macos` / `.windows`, env
+      `MOBILE_MIN_VERSION_MACOS` / `MOBILE_MIN_VERSION_WINDOWS`), with a
+      staging build or a local override. The notice blocks vault use and offers the update
       (mac) or the Store page (Windows). Raise the minimum back afterwards.
       *(all)*
 
@@ -126,8 +129,8 @@ Tags after each item say where it applies.
 - [ ] First run on mac: the Accessibility prompt appears, and auto-type
       works after the grant. *(mac)*
 - [ ] A shortcut taken by another app shows the warning. Rebinding works,
-      and a chord that types a character (Ctrl+Alt on Windows, ⌥ on mac) is
-      refused. *(all)*
+      and a chord that types a character (Ctrl+Alt on Windows, ⌥ or ⇧⌥ alone on
+      mac) is refused. *(all)*
 
 ## 8. Privacy and crash reports
 
@@ -150,7 +153,7 @@ Tags after each item say where it applies.
       account gets the language. *(all)*
 - [ ] Light and dark follow the OS. *(all)*
 
-## 10. Store submission (Windows, stable only)
+## 10. Store submission (Windows, stable 1.0.0 or later)
 
 - [ ] Upload the `.msixbundle` in Partner Center. The identity and version
       are accepted.

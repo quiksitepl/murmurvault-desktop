@@ -68,8 +68,8 @@ English:
 > • Private and team vaults, several unlocked at once, each locking after
 >   its own idle time and whenever you lock your PC.
 > • Works offline with the vaults already on this PC.
-> • Top secrets need an email code and a passkey for every reveal.
-> • Windows stay hidden from screenshots and screen sharing.
+> • Top secrets need an email code and a passkey to reveal.
+> • The app's windows stay hidden from screenshots and screen sharing.
 >
 > Keys never leave the app's core and are never stored in plain form.
 > There is no recovery: if you forget every passphrase and lose every
@@ -119,10 +119,10 @@ English:
 > MurmurVault przechowuje hasła, kody odzyskiwania, klucze API i notatki w
 > sejfach, które są szyfrowane na Twoim urządzeniu, zanim cokolwiek
 > zostanie wysłane. Serwer przechowuje wyłącznie szyfrogramy: nie może
-> odczytać Twoich sekretów, podobnie jak nikt, kto go przejmie.
+> odczytać Twoich sekretów, nie odczyta ich też nikt, kto go przejmie.
 >
 > To aplikacja na komputer do Twojego konta MurmurVault. Zaloguj się
-> przez przeglądarkę, odblokuj sejf hasłem, kluczem dostępu lub Windows
+> przez przeglądarkę, odblokuj sejf frazą dostępu, kluczem dostępu lub Windows
 > Hello, a Twoje sekrety będą o jeden skrót klawiszowy od Ciebie:
 >
 > • Autowpisywanie: naciśnij Ctrl+Win+A w formularzu logowania, a
@@ -136,14 +136,13 @@ English:
 > • Sejfy prywatne i zespołowe, kilka odblokowanych naraz. Każdy blokuje
 >   się po swoim czasie bezczynności i zawsze, gdy zablokujesz komputer.
 > • Działa offline z sejfami, które są już na tym komputerze.
-> • Sekrety top wymagają kodu e-mail i klucza dostępu przy każdym
->   odsłonięciu.
+> • Sekrety top wymagają kodu e-mail i klucza dostępu do odsłonięcia.
 > • Okna są ukryte przed zrzutami ekranu i udostępnianiem ekranu.
 >
 > Klucze nigdy nie opuszczają rdzenia aplikacji i nigdy nie są zapisywane
-> w postaci jawnej. Nie ma odzyskiwania: jeśli zapomnisz wszystkich haseł
-> do sejfów i stracisz wszystkie klucze dostępu, nikt nie otworzy Twoich
-> sejfów, łącznie z nami.
+> w postaci jawnej. Nie ma odzyskiwania: jeśli zapomnisz wszystkich fraz
+> dostępu i stracisz wszystkie klucze dostępu, nikt nie otworzy Twoich
+> sejfów, nawet my.
 >
 > Wymaga konta MurmurVault (murmurvault.com). Sejfami, zespołami i
 > ustawieniami konta zarządzasz w przeglądarce.
@@ -166,7 +165,7 @@ English:
 1. Szyfrowanie end-to-end: serwer przechowuje tylko szyfrogramy
 2. Autowpisywanie loginów skrótem Ctrl+Win+A, w przeglądarkach według adresu strony
 3. Paleta wyszukiwania pod Ctrl+Win+K, z każdej aplikacji
-4. Odblokowanie hasłem, kluczem dostępu lub Windows Hello
+4. Odblokowanie frazą dostępu, kluczem dostępu lub Windows Hello
 5. Sejfy prywatne i zespołowe, kilka odblokowanych naraz
 6. Skopiowane sekrety nie trafiają do historii schowka i są czyszczone automatycznie
 7. Działa offline z sejfami, które są już na tym komputerze
@@ -198,19 +197,19 @@ English:
 > Passkey oder Windows Hello, und deine Geheimnisse sind nur einen
 > Tastendruck entfernt:
 >
-> • Auto-Type: Drück Strg+Win+A in einem Anmeldeformular, und MurmurVault
+> • Auto-Type: Drücke Strg+Win+A in einem Anmeldeformular, und MurmurVault
 >   tippt den passenden Benutzernamen und das Passwort für dich ein. In
 >   Browsern vergleicht es die Adresse der Seite, nicht ihren Titel. So
 >   bekommt eine nachgemachte Seite deine Anmeldedaten nicht.
-> • Suchpalette: Drück überall Strg+Win+K, um einen Eintrag zu finden, und
->   tipp oder kopier ihn.
+> • Suchpalette: Drücke überall Strg+Win+K, um einen Eintrag zu finden, und
+>   tippe oder kopiere ihn.
 > • Kopierte Werte landen nicht im Zwischenablageverlauf und werden nach
 >   einer Zeit gelöscht, die du festlegst.
 > • Private und Team-Tresore, mehrere gleichzeitig entsperrt. Jeder sperrt
 >   sich nach seiner eigenen Leerlaufzeit und immer, wenn du deinen PC
 >   sperrst.
 > • Funktioniert offline mit den Tresoren, die schon auf diesem PC sind.
-> • Top-Geheimnisse brauchen für jede Freigabe einen E-Mail-Code und einen
+> • Top-Geheimnisse brauchen zum Freigeben einen E-Mail-Code und einen
 >   Passkey.
 > • Die Fenster sind vor Screenshots und Bildschirmfreigaben verborgen.
 >
