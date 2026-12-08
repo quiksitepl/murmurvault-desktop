@@ -455,10 +455,10 @@ pub fn page(captured: &Captured) -> Page {
         WebArea::Inside(url) => (true, url),
         WebArea::Unknown => (true, None),
     };
-    let browser = known.unwrap_or(true) || web;
+    // An address comes only from a web area, which makes it a browser.
     Page {
-        browser,
-        url: url.filter(|_| browser),
+        browser: known.unwrap_or(true) || web,
+        url,
     }
 }
 

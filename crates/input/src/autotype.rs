@@ -529,8 +529,9 @@ pub struct Page {
     pub browser: bool,
     /// In a browser: the address of the frame that holds the focused field,
     /// as the browser reports it through accessibility. A frame without an
-    /// address of its own (`about:blank`, `about:srcdoc`: it has its
-    /// embedder's origin) gives way to the frame around it; any other
+    /// address of its own (any `about:` address, such as `about:blank` or
+    /// `about:srcdoc`: it has its embedder's origin) gives way to the frame
+    /// around it; any other
     /// frame's address is never replaced by an outer one's. `None`: not a
     /// browser, the focus is outside a page (the address bar), or the
     /// address could not be read. Never logged or sent anywhere by this
@@ -539,8 +540,10 @@ pub struct Page {
 }
 
 /// Whether a frame's address is one it has no origin of its own for, so
-/// the frame around it says where it is: `about:blank` and `about:srcdoc`
-/// frames run with their embedder's origin.
+/// the frame around it says where it is: any `about:` address.
+/// `about:blank` and `about:srcdoc` frames run with their embedder's
+/// origin; other `about:` pages are browser pages, which reach the top
+/// without an address and are confirmed in the picker.
 // macOS and Windows only; the rule is unit-tested on every OS.
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(crate) fn inherits_origin(url: &str) -> bool {

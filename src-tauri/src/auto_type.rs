@@ -815,14 +815,18 @@ mod tests {
             Matching::after_unlock(&site("github.com"), site("evil.example")),
             site("evil.example")
         );
-        // An unreadable address at the chord never becomes trusted later,
-        // and a title match never becomes a site.
+        // Nothing becomes a site unless a site is read now (and checked
+        // again before typing).
         assert_eq!(
             Matching::after_unlock(&Matching::TitleConfirmed, Matching::TitleConfirmed),
             Matching::TitleConfirmed
         );
         assert_eq!(
             Matching::after_unlock(&Matching::Title, site("github.com")),
+            site("github.com")
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::TitleConfirmed, site("github.com")),
             site("github.com")
         );
         // Seen as a browser at the chord: never plain title matching later.
