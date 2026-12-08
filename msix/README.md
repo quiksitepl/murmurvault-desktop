@@ -1,9 +1,28 @@
-# MSIX packaging (M0)
+# MSIX packaging
 
 Windows ships only through the Microsoft Store (plan Q4). Tauri has no MSIX
 target, so the package is built with Microsoft's
 [`winapp` CLI](https://github.com/microsoft/WinAppCli) from the Tauri exe and
 [`Package.appxmanifest`](Package.appxmanifest).
+
+**Store packages come from CI.** The release workflow builds the unsigned
+x64 + ARM64 `.msixbundle` for every `v*` release; see
+[`docs/release.md`](../docs/release.md). The PR CI job `MSIX bundle`
+packs the same way from debug builds, so a broken manifest or staging step
+shows up before a release. The steps below are for local tests.
+
+Every package folder is staged by
+[`scripts/msix.mjs`](../scripts/msix.mjs):
+
+```sh
+node scripts/msix.mjs stage --exe <murmurvault-desktop.exe> --arch x64|arm64 --version <X.Y.Z[-pre]> --out <empty dir>
+```
+
+It refuses a probe build, an exe of the other architecture and a manifest
+whose identity differs from the table below. It writes the manifest with
+`Version="X.Y.Z.0"` and the architecture, next to the exe and `Assets`.
+The `Version` and `ProcessorArchitecture` in the checked-in manifest are
+placeholders.
 
 The manifest carries the reserved Partner Center identity. It is public data,
 not a secret:
@@ -73,44 +92,45 @@ Export-PfxCertificate -Cert $c -FilePath msix\devcert.pfx -Password $pw
 Import-PfxCertificate -FilePath msix\devcert.pfx -CertStoreLocation Cert:\LocalMachine\TrustedPeople -Password $pw
 ```
 
-## Store upload (unsigned, probe-free)
+## Store package by hand (unsigned, probe-free)
 
-Build the release exe (no `probe` feature, no dev config), stage it alone,
-and check it before packing. The check reads the build marker compiled into
-the exe (`PROBE_IPC_MARKER` in `src-tauri/src/commands.rs`) and fails on a
-probe build or on an exe with no marker.
+Normally the release workflow builds this. To build one locally, use the
+release exe (no `probe` feature, no dev config). `scripts/msix.mjs` checks
+the build marker compiled into the exe (`PROBE_IPC_MARKER` in
+`src-tauri/src/commands.rs`) and stops on a probe build or an exe with no
+marker.
 
 ```powershell
 npm ci
 npm run tauri -- build --no-bundle            # target\release\murmurvault-desktop.exe, release feature set
 
 Remove-Item -Recurse -Force msix\store -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force msix\store | Out-Null
-Copy-Item target\release\murmurvault-desktop.exe msix\store\
-Copy-Item msix\Package.appxmanifest msix\store\
-Copy-Item -Recurse -Force msix\Assets msix\store\
-
-# Must print "probe-free; expected probe-free" and exit 0. Do not pack otherwise.
-node scripts\check-probe-free.mjs msix\store\murmurvault-desktop.exe
-if ($LASTEXITCODE -ne 0) { throw "probe build staged for the Store" }
+node scripts\msix.mjs stage --exe target\release\murmurvault-desktop.exe --arch x64 --version 0.1.0 --out msix\store
+if ($LASTEXITCODE -ne 0) { throw "not stageable for the Store" }
 
 # The Store re-signs packages, so the upload is unsigned.
-winapp pack msix\store --manifest msix\Package.appxmanifest --no-sign --output msix\MurmurVault_0.1.0.0_x64.msix
+winapp pack msix\store --no-sign --output msix\MurmurVault_0.1.0.0_x64.msix
 ```
 
 CI checks the marker itself on every PR: the probe bundle must carry the
 probe marker and a build without the feature only the probe-free one.
 
-A multi-arch bundle comes later (M4):
-`winapp pack .\publish\x64 .\publish\arm64 --no-sign`.
+A multi-arch bundle is two staged folders packed together:
+`winapp pack <x64 dir> <arm64 dir> --no-sign --output MurmurVault.msixbundle`.
+Each folder's own manifest is used, and the architecture is read from each
+exe.
 
 ## Notes
 
 - **WebView2:** the MSIX does not bundle WebView2. Windows 11 has it built in.
   Windows 10 22H2 normally has it through Edge. If the app opens to a blank
   window, install the Evergreen runtime.
-- **Version:** `Version` must be four parts and must increase on every Store
-  upload.
+- **Version:** `Version` must be four parts, the first not 0 and the last
+  0, and must increase on every Store upload. `scripts/msix.mjs` maps
+  `X.Y.Z` to `X.Y.Z.0`; a pre-release maps to the same number, so
+  pre-release packages are for sideloading only, and so are `0.x` ones
+  (`node scripts/msix.mjs store-check --version <v>` says why). The
+  `0.1.0` in the commands above is a sideload example.
 - **Assets:** generated from the app icon by `npx tauri icon`. The final
   Store tiles (wide, splash, scaled variants) are M4 work
   (`winapp manifest update-assets <image>`).

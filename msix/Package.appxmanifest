@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  MurmurVault MSIX manifest (M0 spike). Identity values are the public
-  Partner Center reservation (plan §5) and must match exactly, or the Store
-  rejects the upload. Version is bumped per build by `winapp pack` or by hand.
-  Packaging steps: msix/README.md.
+  MurmurVault MSIX manifest. Identity values are the public Partner Center
+  reservation (plan §5) and must match exactly, or the Store rejects the
+  upload; scripts/msix.mjs refuses any other. Version and
+  ProcessorArchitecture are placeholders: scripts/msix.mjs sets them per
+  package. Packaging steps: msix/README.md, docs/release.md.
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -42,7 +43,7 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="MurmurVault"
-        Description="MurmurVault password manager"
+        Description="End-to-end encrypted secret vault"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png" />

@@ -116,3 +116,54 @@ jobs:
           node scripts/check-probe-free.mjs "target/debug/murmurvault-desktop$EXE"
         env:
           EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+
+  msix:
+    # The Windows package path on every PR: release-feature-set builds for
+    # x64 and ARM64 (cross-compiled), staged by scripts/msix.mjs (probe-free,
+    # PE architecture, Partner Center identity) and packed by winapp into an
+    # unsigned bundle. Debug profile to keep it quick; no signing, no
+    # secrets. The Store bundle itself comes from release.yml.
+    name: MSIX bundle (x64 + ARM64)
+    needs: [rust, frontend]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msix
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run ui:build
+      - name: Build x64 and ARM64
+        run: |
+          for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+            cargo build -p murmurvault-desktop --locked --target "$t"
+          done
+      - uses: microsoft/setup-WinAppCli@9288bd0729bd3f71e2ed1b9eb247dc91470b824e # v0.3
+      - name: Stage and pack
+        run: |
+          set -euo pipefail
+          out=msix/dist
+          node scripts/msix.mjs stage --exe target/x86_64-pc-windows-msvc/debug/murmurvault-desktop.exe \
+            --arch x64 --version 0.1.0 --out "$out/x64"
+          node scripts/msix.mjs stage --exe target/aarch64-pc-windows-msvc/debug/murmurvault-desktop.exe \
+            --arch arm64 --version 0.1.0 --out "$out/arm64"
+          winapp pack "$out/x64" "$out/arm64" --no-sign --output "$out/MurmurVault_ci.msixbundle"
+          ls -l "$out"
+          node scripts/msix.mjs check-bundle --bundle "$out/MurmurVault_ci.msixbundle" --version 0.1.0
+      - uses: actions/upload-artifact@v7
+        with:
+          name: murmurvault-msix-ci-unsigned
+          path: msix/dist/*.msixbundle
+          if-no-files-found: error
+          retention-days: 7
