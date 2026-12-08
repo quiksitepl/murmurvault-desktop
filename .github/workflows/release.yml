@@ -50,12 +50,13 @@ jobs:
           APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           missing=()
           for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_PROVISIONING_PROFILE \
-                      APPLE_API_PRIVATE_KEY APPLE_API_KEY APPLE_API_ISSUER \
+                      APPLE_API_PRIVATE_KEY APPLE_API_KEY APPLE_API_ISSUER APPLE_TEAM_ID \
                       TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
             [ -n "${!name}" ] || missing+=("$name")
           done
@@ -73,8 +74,17 @@ jobs:
       - name: Commit is on main
         run: |
           git fetch --no-tags origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
-            || { echo "::error::$GITHUB_SHA is not on main. Tag a commit from main."; exit 1; }
+          rc=0
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || rc=$?
+          case "$rc" in
+            0) ;;
+            1) echo "::error::$GITHUB_SHA is not on main. Tag a commit from main."; exit 1 ;;
+            *) echo "::error::Could not compare $GITHUB_SHA with main (git exit $rc)."; exit 1 ;;
+          esac
+
+      # Before the build, so a failing install costs seconds, not a build.
+      - name: Tools
+        run: brew install minisign
 
       - name: Version
         id: version
@@ -222,15 +232,27 @@ jobs:
             }, null, 2));' "$VERSION" "$TAG" "$REPO_URL" "$b"
           cat latest.json
 
-      # The updater accepts only archives signed by the key whose public half
-      # ships in tauri.conf.json (plan §6). A release signed with any other
-      # key would strand every installed copy, so check before publishing.
-      - name: Updater signature matches the shipped key
+      # Installed copies accept only archives signed by the key whose public
+      # half they ship (tauri.conf.json, plan §6). A release signed with any
+      # other key would strand them, so check before publishing.
+      #
+      # Key rotation (docs/release.md): the one release that ships a new
+      # public key must still be signed with the old private key. For that
+      # run only, set the release environment variable
+      # UPDATER_TRANSITION_PUBKEY to the OLD public key (the same base64 form
+      # as tauri.conf.json); the archive is then checked against it instead.
+      - name: Updater signature matches the installed key
+        env:
+          TRANSITION_PUBKEY: ${{ vars.UPDATER_TRANSITION_PUBKEY }}
         run: |
           set -euo pipefail
-          brew install minisign
           b=target/universal-apple-darwin/release/bundle/macos
-          node -p 'require("./src-tauri/tauri.conf.json").plugins.updater.pubkey' | base64 --decode > "$RUNNER_TEMP/updater.pub"
+          if [ -n "$TRANSITION_PUBKEY" ]; then
+            echo "::warning::Key rotation: checking the update archive against UPDATER_TRANSITION_PUBKEY, not the key this build ships. Remove the variable after this release."
+            printf '%s' "$TRANSITION_PUBKEY" | base64 --decode > "$RUNNER_TEMP/updater.pub"
+          else
+            node -p 'require("./src-tauri/tauri.conf.json").plugins.updater.pubkey' | base64 --decode > "$RUNNER_TEMP/updater.pub"
+          fi
           base64 --decode < "$b/MurmurVault.app.tar.gz.sig" > "$RUNNER_TEMP/update.minisig"
           minisign -V -p "$RUNNER_TEMP/updater.pub" -m "$b/MurmurVault.app.tar.gz" -x "$RUNNER_TEMP/update.minisig"
 
@@ -245,8 +267,9 @@ jobs:
           b=target/universal-apple-darwin/release/bundle
           flags=()
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          # ${flags[@]+…}: an empty array is "unbound" under set -u in bash 3.2.
           gh release create "$TAG" --target "$GITHUB_SHA" --title "MurmurVault $VERSION" \
-            --notes "Signed and notarized macOS build (universal, macOS 15+)." "${flags[@]}" \
+            --notes "Signed and notarized macOS build (universal, macOS 15+)." ${flags[@]+"${flags[@]}"} \
             "$b"/dmg/*.dmg "$b/macos/MurmurVault.app.tar.gz" "$b/macos/MurmurVault.app.tar.gz.sig" latest.json
           if [ "$PRERELEASE" = true ]; then
             gh release view feed-prerelease >/dev/null 2>&1 || gh release create feed-prerelease --target "$GITHUB_SHA" \

@@ -17,6 +17,7 @@ import SettingsView from "../src/components/SettingsView.vue";
 import { type SecurityEvent, eventDetail, eventLabel } from "../src/lib/activity";
 import { locale, setLocale } from "../src/lib/i18n";
 import { pickedLocale } from "../src/lib/settings";
+import { type UpdateStatus, updates } from "../src/lib/updates";
 import type { useVaultShell } from "../src/lib/vaultShell";
 import type { VaultRef, VaultSummary } from "../src/lib/vaults";
 
@@ -466,5 +467,40 @@ describe("settings", () => {
     expect(quick.exists()).toBe(true);
     expect(quick.text()).toContain("Touch ID");
     expect(quick.text()).toContain("Team");
+  });
+});
+
+describe("settings → updates", () => {
+  const update = (over: Partial<UpdateStatus> = {}): UpdateStatus => ({
+    revision: 1,
+    channel: "github",
+    current: "1.0.0",
+    available: null,
+    checking: false,
+    installing: false,
+    ...over,
+  });
+  const open = async (s: UpdateStatus) => {
+    updates.value = s;
+    invoke.mockImplementation(async (cmd: string) => (cmd === "settings_get" ? settings() : undefined));
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    return w.get('[data-test="settings-updates"]');
+  };
+
+  it("shows the version and offers a newer one on macOS", async () => {
+    const section = await open(update({ available: "1.1.0" }));
+    expect(section.text()).toContain("Version 1.0.0");
+    expect(section.get('[data-test="settings-update-available"]').text()).toBe("MurmurVault 1.1.0 is available.");
+    expect(section.find('[data-test="update-install"]').exists()).toBe(true);
+  });
+
+  it("points to the Store on Windows, and says when a build doesn't update", async () => {
+    const store = await open(update({ channel: "store" }));
+    expect(store.text()).toContain("MurmurVault updates through the Microsoft Store.");
+    expect(store.find('[data-test="update-store"]').exists()).toBe(true);
+    const none = await open(update({ channel: "none" }));
+    expect(none.get('[data-test="settings-update-none"]').text()).toBe("This build doesn't update itself.");
+    expect(none.find('[data-test="update-actions"]').exists()).toBe(false);
   });
 });

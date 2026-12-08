@@ -14,8 +14,8 @@ pub fn open_url(url: &Url) -> Result<(), ()> {
     open_validated(url.as_str())
 }
 
-/// Open the app's Microsoft Store page (Windows; a fixed URL, not
-/// validated like the others because it is ours).
+/// Open the app's Microsoft Store page (Windows only). The URL is a fixed
+/// constant, so there is no scheme or host to check.
 pub fn open_store_page() -> Result<(), ()> {
     if cfg!(windows) {
         open_validated(crate::updates::STORE_URL)

@@ -20,6 +20,9 @@ that uses the GitHub `release` environment:
 - Its required reviewer approves every run.
 - It accepts deployments only from `main` and from `v*` tags.
 - The workflow also refuses a tag that doesn't point at a commit on `main`.
+  That check runs from the tagged commit's own copy of the workflow, so a
+  tag on another commit could carry a workflow without it. **Before you
+  approve, check that the run's commit is on `main`.**
 
 Pull request workflows never reference this environment.
 
@@ -34,6 +37,7 @@ stops before building.
 | `APPLE_API_PRIVATE_KEY` | App Store Connect API key (`AuthKey_….p8`), its text |
 | `APPLE_API_KEY` | Key ID of that API key |
 | `APPLE_API_ISSUER` | Issuer ID of that API key |
+| `APPLE_TEAM_ID` | Apple Developer team ID |
 | `TAURI_SIGNING_PRIVATE_KEY` | Minisign private key for update archives (key id `AD0C860D7E446FA0`) |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Its password |
 
@@ -48,10 +52,21 @@ the secret and that hash together.
 archives signed by the matching private key, so:
 
 - Never rotate it casually. A release signed with a new key can't reach
-  copies that only know the old one. Rotating means shipping a release
-  that carries the new public key, signed with the old private key, first.
+  copies that only know the old one.
 - The workflow checks the `.sig` of every update archive against the
   shipped public key before it publishes anything.
+
+Rotating takes two releases:
+
+1. **The transition release** ships the new public key in
+   `tauri.conf.json`, but is signed with the old private key, so that
+   installed copies accept it. For this one run:
+   - leave the old private key in the `TAURI_SIGNING_PRIVATE_KEY*` secrets;
+   - set the `release` environment variable `UPDATER_TRANSITION_PUBKEY` to
+     the old public key (same base64 form as in `tauri.conf.json`). The
+     signature check then uses it, and the run shows a warning.
+2. After that release, delete `UPDATER_TRANSITION_PUBKEY` and put the new
+   private key in the secrets. Later releases are signed with it.
 
 ## Cutting a release
 

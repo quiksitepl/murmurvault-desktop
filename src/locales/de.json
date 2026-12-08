@@ -342,5 +342,6 @@
   "Could not install the update. Try again.": "Das Update konnte nicht installiert werden. Versuch es erneut.",
   "The update is already being installed.": "Das Update wird bereits installiert.",
   "Could not open the Microsoft Store.": "Der Microsoft Store konnte nicht geöffnet werden.",
+  "This update is no longer offered. Check for updates again.": "Dieses Update wird nicht mehr angeboten. Suche erneut nach Updates.",
   "view the account’s security activity": "die Sicherheitsaktivität des Kontos anzuzeigen"
 }

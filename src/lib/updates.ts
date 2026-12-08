@@ -8,6 +8,8 @@ import { ref } from "vue";
 export type UpdateChannel = "github" | "store" | "none";
 
 export type UpdateStatus = {
+  /** Grows with every change; a lower one is a stale snapshot. */
+  revision: number;
   channel: UpdateChannel;
   /** This app's version. */
   current: string;
@@ -29,11 +31,15 @@ export const onUpdateChanged = (cb: (status: UpdateStatus) => void): Promise<Unl
 /** The latest status from Rust, shared by every view (App keeps it current). */
 export const updates = ref<UpdateStatus | null>(null);
 
+/** Take `next` unless what is shown is newer (events and command results can arrive out of order). */
+export const applyUpdate = (next: UpdateStatus) => {
+  if (!updates.value || next.revision >= updates.value.revision) updates.value = next;
+};
+
 /** Start following Rust's update status; returns the unlisten function. */
 export const followUpdates = async (): Promise<UnlistenFn> => {
-  const off = await onUpdateChanged((s) => (updates.value = s));
+  const off = await onUpdateChanged(applyUpdate);
   const now = await updateStatus().catch(() => null);
-  // An event may have come first: it is at least as new.
-  if (now && updates.value === null) updates.value = now;
+  if (now) applyUpdate(now);
   return off;
 };

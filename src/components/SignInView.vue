@@ -77,7 +77,7 @@ const reason = () => (props.status?.signedOutReason ? reasons[props.status.signe
       </p>
       <div v-if="status?.upgradeRequired" class="space-y-2 text-xs text-warning" data-test="upgrade-required">
         <p>{{ t("This version of the app is no longer supported. Update the app.") }}</p>
-        <UpdateActions class="flex flex-col items-center" />
+        <div class="flex justify-center"><UpdateActions /></div>
       </div>
       <p v-if="error" class="text-destructive" role="alert" data-test="sign-in-error">{{ error }}</p>
       <p class="font-mono text-xs text-muted-foreground">{{ status?.server }}</p>

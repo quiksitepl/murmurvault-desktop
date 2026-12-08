@@ -90,7 +90,7 @@ const MESSAGES: Record<string, () => string> = {
   E_UPDATE_CHECK: () => t("Could not check for updates. Check your connection and try again."),
   E_UPDATE_INSTALL: () => t("Could not install the update. Try again."),
   E_UPDATE_BUSY: () => t("The update is already being installed."),
-  E_NO_UPDATE: () => t("You have the latest version."),
+  E_NO_UPDATE: () => t("This update is no longer offered. Check for updates again."),
   E_UPDATE_UNSUPPORTED: () => t("This build doesn't update itself."),
   E_STORE_OPEN: () => t("Could not open the Microsoft Store."),
 };

@@ -36,6 +36,8 @@ const RELEASE_IDENTIFIER: &str = "com.murmurvault.desktop";
 /// First background check after start, then the interval between checks.
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often the background task looks at the wall clock.
+const WAKE_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// Where this build's updates come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -78,6 +80,8 @@ fn channel<R: Runtime>(app: &AppHandle<R>) -> Channel {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
+    /// Grows with every change; the UI drops an older snapshot that arrives late.
+    pub revision: u64,
     pub channel: Channel,
     /// This app's version.
     pub current: String,
@@ -91,6 +95,7 @@ pub struct UpdateStatus {
 
 #[derive(Default)]
 struct Inner {
+    revision: u64,
     available: Option<String>,
     checking: bool,
     installing: bool,
@@ -108,10 +113,9 @@ impl Updates {
     }
 }
 
-fn status<R: Runtime>(app: &AppHandle<R>) -> UpdateStatus {
-    let inner = app.state::<Updates>();
-    let inner = inner.lock();
+fn snapshot<R: Runtime>(app: &AppHandle<R>, inner: &Inner) -> UpdateStatus {
     UpdateStatus {
+        revision: inner.revision,
         channel: channel(app),
         current: app.package_info().version.to_string(),
         available: inner.available.clone(),
@@ -120,8 +124,20 @@ fn status<R: Runtime>(app: &AppHandle<R>) -> UpdateStatus {
     }
 }
 
-fn changed<R: Runtime>(app: &AppHandle<R>) -> UpdateStatus {
-    let s = status(app);
+fn status<R: Runtime>(app: &AppHandle<R>) -> UpdateStatus {
+    let state = app.state::<Updates>();
+    let inner = state.lock();
+    snapshot(app, &inner)
+}
+
+/// Change the state and report it. The change, its revision and the event
+/// happen under one lock, so events leave in the order of the changes.
+fn change<R: Runtime>(app: &AppHandle<R>, f: impl FnOnce(&mut Inner)) -> UpdateStatus {
+    let state = app.state::<Updates>();
+    let mut inner = state.lock();
+    f(&mut inner);
+    inner.revision += 1;
+    let s = snapshot(app, &inner);
     let _ = app.emit(UPDATE_EVENT, &s);
     s
 }
@@ -147,7 +163,12 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
             // Failures are quiet here: offline is normal. A manual check
             // reports them.
             let _ = check(&app).await;
-            tokio::time::sleep(CHECK_EVERY).await;
+            // Wall-clock time: Tokio's clock stops while the Mac sleeps, so
+            // a plain 6 h sleep would mean 6 h awake.
+            let last = std::time::SystemTime::now();
+            while last.elapsed().map_or(true, |e| e < CHECK_EVERY) {
+                tokio::time::sleep(WAKE_EVERY).await;
+            }
         }
     });
 }
@@ -160,24 +181,27 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> Result<UpdateStatus, CommandEr
     }
     {
         let state = app.state::<Updates>();
-        let mut inner = state.lock();
+        let inner = state.lock();
         if inner.checking || inner.installing {
-            drop(inner);
-            return Ok(status(app));
+            return Ok(snapshot(app, &inner));
         }
-        inner.checking = true;
     }
-    changed(app);
+    let mut started = false;
+    change(app, |inner| {
+        // Another check may have started between the two locks.
+        started = !inner.checking && !inner.installing;
+        inner.checking |= started;
+    });
+    if !started {
+        return Ok(status(app));
+    }
     let result = fetch_available(app).await;
-    {
-        let state = app.state::<Updates>();
-        let mut inner = state.lock();
+    let s = change(app, |inner| {
         inner.checking = false;
         if let Ok(available) = &result {
             inner.available.clone_from(available);
         }
-    }
-    let s = changed(app);
+    });
     result.map(|_| s)
 }
 
@@ -218,21 +242,22 @@ pub async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<(), Command
     if channel(&app) != Channel::Github {
         return Err(err("E_UPDATE_UNSUPPORTED"));
     }
-    {
-        let state = app.state::<Updates>();
-        let mut inner = state.lock();
-        if inner.installing {
-            return Err(err("E_UPDATE_BUSY"));
-        }
+    let mut busy = false;
+    change(&app, |inner| {
+        busy = inner.installing;
         inner.installing = true;
+    });
+    if busy {
+        return Err(err("E_UPDATE_BUSY"));
     }
-    changed(&app);
     let result = download_and_install(&app).await;
-    {
-        let state = app.state::<Updates>();
-        state.lock().installing = false;
-    }
-    changed(&app);
+    change(&app, |inner| {
+        inner.installing = false;
+        // The feed no longer offers it (a withdrawn release): stop offering it.
+        if matches!(&result, Err(e) if e.code == "E_NO_UPDATE") {
+            inner.available = None;
+        }
+    });
     result
 }
 
@@ -329,5 +354,15 @@ mod tests {
             ])
         );
         assert_eq!(conf["identifier"], RELEASE_IDENTIFIER);
+    }
+
+    /// The dev config (npm run dev, build:debug, build:dev:signed) keeps the
+    /// .dev bundle id, which keeps those builds off every update channel.
+    #[test]
+    fn dev_config_is_not_the_release_id() {
+        let dev: serde_json::Value = serde_json::from_str(include_str!("../tauri.dev.conf.json")).unwrap();
+        let id = dev["identifier"].as_str().unwrap();
+        assert_ne!(id, RELEASE_IDENTIFIER);
+        assert_eq!(channel_for(true, false, id, true, true), Channel::None);
     }
 }

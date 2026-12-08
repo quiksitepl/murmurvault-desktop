@@ -24,7 +24,9 @@ const emitStatus = (s: UpdateStatus) => {
 };
 const fail = (code: string) => ({ code, status: 0, message: null });
 const calls = (cmd: string) => invoke.mock.calls.filter(([c]) => c === cmd);
+let revision = 0;
 const status = (over: Partial<UpdateStatus> = {}): UpdateStatus => ({
+  revision: ++revision,
   channel: "github",
   current: "1.0.0",
   available: null,
@@ -120,10 +122,22 @@ describe("following Rust's status", () => {
     invoke.mockImplementation((cmd: string) => (cmd === "update_status" ? read.promise : Promise.resolve()));
     const following = followUpdates();
     await flushPromises();
+    // The read was taken before the change the event reports.
+    const before = status();
     listeners.get("update-changed")!({ payload: status({ available: "2.0.0" }) });
-    read.resolve(status());
+    read.resolve(before);
     await following;
     expect(updates.value?.available).toBe("2.0.0");
+  });
+
+  it("drops a snapshot older than the one shown", async () => {
+    invoke.mockImplementation(async () => status());
+    await followUpdates();
+    const installing = status({ available: "2.0.0", installing: true });
+    const failed = status({ available: "2.0.0", installing: false });
+    listeners.get("update-changed")!({ payload: failed });
+    listeners.get("update-changed")!({ payload: installing });
+    expect(updates.value).toEqual(failed);
   });
 });
 
