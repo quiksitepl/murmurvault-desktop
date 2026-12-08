@@ -260,6 +260,19 @@ pub fn row_revision(row: &ApiSecret) -> String {
         .collect()
 }
 
+/// An opaque revision of a row's content only (tier and ciphertext), not
+/// its keys: an edit checks this, so a key or grant change made meanwhile
+/// (a rekey, access given or removed) doesn't refuse it; the edit is built
+/// over the row's current keys.
+pub fn content_revision(row: &ApiSecret) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&(&row.tier, &row.payload)).unwrap_or_default();
+    Sha256::digest(&bytes)[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Decrypt `rows` (newest first, as the cache returns them).
 pub fn build(opener: &Opener<'_>, rows: &[ApiSecret]) -> VaultIndex {
     let mut index = VaultIndex::default();

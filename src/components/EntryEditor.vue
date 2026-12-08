@@ -43,6 +43,7 @@ const nameError = ref<string | null>(null);
 /** The leave question is open; what to run once the person discards. */
 const leaving = ref<(() => void) | null>(null);
 let unlock: number | null = null;
+let revision = "";
 let uid: string | null = null;
 let initial = "";
 let alive = true;
@@ -60,6 +61,7 @@ const load = async () => {
       name.value = form.name;
       fields.value = form.fields;
       unlock = form.unlock;
+      revision = form.revision;
     } else {
       uid = await vaultEntryNewUid();
     }
@@ -99,7 +101,7 @@ const save = async () => {
     let saved;
     if (props.item) {
       if (unlock === null) return;
-      saved = await vaultEntryUpdate(props.vault, props.item.id, props.item.revision, unlock, draft);
+      saved = await vaultEntryUpdate(props.vault, props.item.id, revision, unlock, draft);
     } else {
       if (uid === null) return;
       saved = await vaultEntryCreate(props.vault, uid, type.value, draft);

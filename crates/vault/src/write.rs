@@ -633,6 +633,31 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_checks_the_content_not_the_keys() {
+        use crate::index::{content_revision, row_revision};
+        let r = VaultRef::private(1);
+        let (_, mk, _) = fixture(r);
+        let original = row(
+            &mk,
+            7,
+            "soft",
+            serde_json::json!({"name": "A", "type": "note", "fields": {"body": "b"}}),
+        );
+        let mut rekeyed = original.clone();
+        rekeyed.team.key_version = Some(2);
+        rekeyed.updated_at = Some("later".into());
+        assert_ne!(row_revision(&rekeyed), row_revision(&original));
+        assert_eq!(content_revision(&rekeyed), content_revision(&original));
+        let edited = row(
+            &mk,
+            7,
+            "soft",
+            serde_json::json!({"name": "A", "type": "note", "fields": {"body": "c"}}),
+        );
+        assert_ne!(content_revision(&edited), content_revision(&original));
+    }
+
+    #[test]
     fn a_top_entry_is_only_renamed() {
         let r = VaultRef::private(1);
         let (state, mk, _) = fixture(r);

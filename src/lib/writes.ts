@@ -20,6 +20,8 @@ export type EditForm = {
   name: string;
   /** Every field of the type, in the web's order; empty for a top entry (rename only). */
   fields: FormField[];
+  /** The entry's content revision: a save names it (another device's edit meanwhile refuses it). */
+  revision: string;
   /** A save from this form happens only under this same unlock. */
   unlock: number;
 };
@@ -39,7 +41,7 @@ export const vaultEntryEditForm = (vault: VaultRef, id: number, revision: string
 export const vaultEntryNewUid = () => invoke<string>("vault_entry_new_uid");
 export const vaultEntryCreate = (vault: VaultRef, uid: string, kind: string, draft: Draft) =>
   invoke<Saved>("vault_entry_create", { vault, uid, kind, draft });
-/** Save an edit form read at `revision` under `unlock`. */
+/** Save an edit form read at content `revision` (`EditForm.revision`) under `unlock`. */
 export const vaultEntryUpdate = (vault: VaultRef, id: number, revision: string, unlock: number, draft: Draft) =>
   invoke<Saved>("vault_entry_update", { vault, id, revision, unlock, draft });
 /** Delete an entry shown at `revision`, once the person confirmed it. */

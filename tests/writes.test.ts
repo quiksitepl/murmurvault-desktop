@@ -36,6 +36,7 @@ const form: EditForm = {
   tier: "soft",
   type: "login",
   name: "GitHub",
+  revision: "c1",
   unlock: 5,
   fields: [
     { key: "username", secret: false, value: "ada" },
@@ -122,7 +123,7 @@ describe("EntryEditor", () => {
       {
         vault,
         id: 7,
-        revision: "r1",
+        revision: "c1",
         unlock: 5,
         draft: { name: "GitHub", fields: { username: "ada", password: "new", url: "", notes: "" } },
       },
@@ -132,7 +133,7 @@ describe("EntryEditor", () => {
 
   it("renames a top entry only", async () => {
     invoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "vault_entry_edit_form") return { tier: "top", type: "login", name: "Bank", unlock: 2, fields: [] };
+      if (cmd === "vault_entry_edit_form") return { tier: "top", type: "login", name: "Bank", revision: "c2", unlock: 2, fields: [] };
       if (cmd === "vault_entry_update") return { id: 7, synced: true };
       return null;
     });

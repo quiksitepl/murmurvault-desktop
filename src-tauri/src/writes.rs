@@ -26,7 +26,7 @@ use murmurvault_client::types::{ApiSecret, VaultKind, VaultRef};
 use murmurvault_client::{ApiError, ErrorCode};
 use murmurvault_core::record::SecretString;
 use murmurvault_vault::cache::Snapshot;
-use murmurvault_vault::index::Opener;
+use murmurvault_vault::index::{self, Opener};
 use murmurvault_vault::sync::SyncError;
 use murmurvault_vault::write::{self, Draft, EditForm, Holds, UpdateBody, WriteError};
 use murmurvault_vault::UnlockError;
@@ -98,7 +98,7 @@ fn row_at<'a>(snap: &'a Snapshot, id: u64, revision: &str) -> Result<&'a ApiSecr
         .iter()
         .find(|s| s.id == id)
         .ok_or_else(|| code("E_NOT_FOUND"))?;
-    if murmurvault_vault::index::row_revision(row) != revision {
+    if index::row_revision(row) != revision {
         return Err(code("E_CHANGED"));
     }
     Ok(row)
@@ -141,10 +141,14 @@ async fn send<B: Serialize>(
 
 /// A refused team write: the lists (permissions, key version) and the
 /// vault (grants) refresh before the answer, so a try again builds on them.
+/// Lists unreachable (offline since): the vault's sync would wait out the
+/// same timeouts, so it is left to the next sync.
 async fn failed(vaults: &Vaults, vault: VaultRef, e: ApiError) -> CommandError {
     if vault.kind == VaultKind::Team && matches!(e.status, 403 | 409) {
-        let _ = vaults.syncer.refresh_lists().await;
-        let _ = vaults.syncer.sync_fresh(vault).await;
+        let lists = vaults.syncer.refresh_lists().await;
+        if !lists.as_ref().is_err_and(|e| unreachable(e).is_some()) {
+            let _ = vaults.syncer.sync_fresh(vault).await;
+        }
         if e.status == 409 {
             return code("E_TEAM_KEYS_CHANGED");
         }
@@ -202,12 +206,16 @@ pub struct Saved {
     pub synced: bool,
 }
 
-/// The edit form of an entry, and the unlock it was read under.
+/// The edit form of an entry, its content revision and the unlock it was
+/// read under.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormView {
     #[serde(flatten)]
     pub form: EditForm,
+    /// The save names it ([`index::content_revision`]): another device's
+    /// edit meanwhile refuses the save, a key or grant change doesn't.
+    pub revision: String,
     /// A save from this form happens only under this same unlock.
     pub unlock: u64,
 }
@@ -224,11 +232,14 @@ pub fn vault_entry_edit_form(
     revision: String,
 ) -> Result<FormView, CommandError> {
     let unlock = vaults.keyring.unlock_of(vault).ok_or_else(locked)?;
-    let (_, form) = with_vault(&vaults, vault, Some(unlock), |snap, opener| {
+    let (_, (form, revision)) = with_vault(&vaults, vault, Some(unlock), |snap, opener| {
         let row = row_at(snap, id, &revision)?;
-        Ok(write::edit_form(opener, &snap.state, row)?)
+        Ok((
+            write::edit_form(opener, &snap.state, row)?,
+            index::content_revision(row),
+        ))
     })?;
-    Ok(FormView { form, unlock })
+    Ok(FormView { form, revision, unlock })
 }
 
 /// A new entry's uid (base64url of 16 random bytes, as the web makes
@@ -298,15 +309,16 @@ pub async fn vault_entry_create(
     }
 }
 
-/// Save the edit form of entry `id`, read at `revision` under `unlock`
-/// ([`vault_entry_edit_form`]). A soft entry is re-sealed whole (its type
+/// Save the edit form of entry `id`, read at content `revision` under
+/// `unlock` ([`vault_entry_edit_form`]). A soft entry is re-sealed whole (its type
 /// stays); a top entry is renamed. Gone on the server (deleted elsewhere,
 /// no longer shared): `E_NOT_FOUND`, and the vault syncs it away.
 ///
 /// The vault syncs first, so another device's edit is not written over
 /// (the server has no precondition): a row changed since the form was read
 /// answers `E_CHANGED`, unless it already holds this draft (this form's
-/// earlier attempt landed, its answer lost).
+/// earlier attempt landed, its answer lost). A change of the row's keys
+/// only (rekey, grants) is no conflict: the body is built over them.
 #[tauri::command]
 pub async fn vault_entry_update(
     vaults: State<'_, Vaults>,
@@ -327,7 +339,7 @@ pub async fn vault_entry_update(
             .iter()
             .find(|s| s.id == id)
             .ok_or_else(|| code("E_NOT_FOUND"))?;
-        if murmurvault_vault::index::row_revision(row) != revision {
+        if index::content_revision(row) != revision {
             return match write::holds(opener, row, None, &draft)? {
                 Holds::Draft => Ok(None),
                 Holds::Other | Holds::OtherType => Err(code("E_CHANGED")),
