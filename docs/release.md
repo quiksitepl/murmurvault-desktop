@@ -130,8 +130,10 @@ The macOS job:
    absence of probe code;
 4. signs, notarizes and staples the DMG;
 5. writes `latest.json` and checks the update archive's minisign signature;
-6. publishes the GitHub release with the DMG, the update archive, its
-   signature and `latest.json`.
+6. publishes the GitHub release with the DMG (also as `MurmurVault.dmg`,
+   which `releases/latest/download/MurmurVault.dmg` always resolves to for
+   the newest stable release, for the web's `/download` page), the update
+   archive, its signature and `latest.json`.
 
 The Windows job:
 

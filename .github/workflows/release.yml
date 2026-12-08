@@ -317,12 +317,16 @@ jobs:
         run: |
           set -euo pipefail
           b=target/universal-apple-darwin/release/bundle
+          dmg=$(ls "$b"/dmg/*.dmg)
+          # The same DMG under a name without the version, so the web's
+          # /download page can link releases/latest/download/MurmurVault.dmg.
+          cp "$dmg" "$RUNNER_TEMP/MurmurVault.dmg"
           flags=()
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
           # ${flags[@]+…}: an empty array is "unbound" under set -u in bash 3.2.
           gh release create "$TAG" --target "$GITHUB_SHA" --title "MurmurVault $VERSION" \
             --notes "Signed and notarized macOS build (universal, macOS 15+)." ${flags[@]+"${flags[@]}"} \
-            "$b"/dmg/*.dmg "$b/macos/MurmurVault.app.tar.gz" "$b/macos/MurmurVault.app.tar.gz.sig" latest.json
+            "$dmg" "$RUNNER_TEMP/MurmurVault.dmg" "$b/macos/MurmurVault.app.tar.gz" "$b/macos/MurmurVault.app.tar.gz.sig" latest.json
           if [ "$PRERELEASE" = true ]; then
             gh release view feed-prerelease >/dev/null 2>&1 || gh release create feed-prerelease --target "$GITHUB_SHA" \
               --prerelease --title "Pre-release update feed" \
