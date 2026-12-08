@@ -523,8 +523,9 @@ impl Target {
 pub struct Page {
     /// The target shows web content, so its title can't be trusted: a
     /// known web browser ([`is_browser_bundle`], [`is_browser_exe`]), on
-    /// macOS any app whose field sits in a web area, or an app that could
-    /// not be identified (fails closed).
+    /// macOS any app whose field sits in a web area (or may: the walk up
+    /// could not finish), or an app that could not be identified (fails
+    /// closed).
     pub browser: bool,
     /// In a browser: the address of the frame that holds the focused field,
     /// as the browser reports it through accessibility. A frame without an
@@ -601,7 +602,7 @@ pub(crate) fn is_browser_bundle(id: &str) -> bool {
 }
 
 /// Known browsers by executable name (Windows).
-const BROWSER_EXES: [&str; 12] = [
+const BROWSER_EXES: [&str; 17] = [
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",
@@ -614,6 +615,11 @@ const BROWSER_EXES: [&str; 12] = [
     "librewolf.exe",
     "waterfox.exe",
     "duckduckgo.exe",
+    "mullvadbrowser.exe",
+    "floorp.exe",
+    "thorium.exe",
+    "browser.exe",
+    "iexplore.exe",
 ];
 
 /// Whether a Windows executable path is a known web browser (by its file

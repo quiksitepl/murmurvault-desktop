@@ -22,8 +22,12 @@
 //!    query.
 //!    Nothing unlocked: the palette asks for an unlock (passphrase, passkey,
 //!    Touch ID / Windows Hello), holding the capture and the slot; once a
-//!    vault unlocks there, the title is matched again and the run goes on
-//!    as above ([`resume`]). Signed out: the palette says so.
+//!    vault unlocks there, the target is matched again
+//!    ([`Matching::after_unlock`]) and the run goes on as above
+//!    ([`resume`]). Signed out: the palette says so.
+//! 4. a match made for a site is typed after the palette closed (after an
+//!    unlock, or chosen in the picker) only while the page is still on
+//!    that site ([`still_on_site`]).
 //!
 //! Values are read under the locks for the unlock the entry was matched
 //! under (`entries::login_credentials`), typed with the M0 safety model
@@ -148,15 +152,17 @@ impl Matching {
         }
     }
 
-    /// After an unlock in the palette: what the page shows now, except
-    /// that a site read at the chord stands when the address can't be read
-    /// now. Windows reads it through the focused element, which is the
-    /// palette's while it is in front; the site is checked again before
-    /// typing, once the page has the focus back. Anything else read now
-    /// wins: the page may have changed during the unlock.
+    /// After an unlock in the palette: what the page shows now, with two
+    /// exceptions. A site read at the chord stands when no site can be
+    /// read now (Windows reads it through the focused element, which is
+    /// the palette's while it is in front); it is checked again before
+    /// typing, once the page has the focus back. And a target seen as a
+    /// browser at the chord never drops to plain title matching. Another
+    /// site read now wins: the page may have changed during the unlock.
     pub fn after_unlock(at_chord: &Self, now: Self) -> Self {
         match (at_chord, now) {
-            (Self::Site(domain), Self::TitleConfirmed) => Self::Site(domain.clone()),
+            (Self::Site(domain), Self::TitleConfirmed | Self::Title) => Self::Site(domain.clone()),
+            (Self::TitleConfirmed, Self::Title) => Self::TitleConfirmed,
             (_, now) => now,
         }
     }
@@ -371,7 +377,7 @@ pub struct Waiting {
 /// An unlock in the palette succeeded (`palette_resume`). When the palette,
 /// still at opening `generation`, holds a chord's capture waiting for it,
 /// the run goes on as the chord's: one match is typed, several are offered
-/// in the picker, none opens the search with the title.
+/// in the picker, none opens the search ([`Matching::query`]).
 ///
 /// The captured window's title and page are read again for this: an
 /// unlock may take a while, and the page may have changed meanwhile. The palette's focus is
@@ -599,7 +605,8 @@ fn type_picked<R: Runtime>(
 /// front again (up to [`FOCUS_BACK`]; Windows reads the page through the
 /// focused element). The picker or an unlock may have been open a while,
 /// and on Windows the captured window stays the same across navigations.
-/// Another site, or no readable address in time: `PAGE_CHANGED`, nothing
+/// Another site, or no readable address in time (the app never came back
+/// to the front, or its page can't be read): `PAGE_CHANGED`, nothing
 /// typed. Typing still checks the field before every key.
 fn still_on_site(target: &Target, site: &str) -> Result<(), Notice> {
     let start = std::time::Instant::now();
@@ -818,9 +825,22 @@ mod tests {
             Matching::after_unlock(&Matching::Title, site("github.com")),
             site("github.com")
         );
+        // Seen as a browser at the chord: never plain title matching later.
         assert_eq!(
             Matching::after_unlock(&site("github.com"), Matching::Title),
+            site("github.com")
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::TitleConfirmed, Matching::Title),
+            Matching::TitleConfirmed
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::Title, Matching::Title),
             Matching::Title
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::Title, Matching::TitleConfirmed),
+            Matching::TitleConfirmed
         );
         assert_eq!(
             site("github.com").site().as_deref().map(String::as_str),

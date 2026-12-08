@@ -26,7 +26,7 @@ const MESSAGES: Record<string, () => string> = {
   URL_UNKNOWN: () =>
     t("MurmurVault couldn't read this page's address. Check that you're on the right site, then choose the login to type."),
   PAGE_CHANGED: () =>
-    t("The page is no longer on the site this login matched, so nothing was typed. Press the shortcut again."),
+    t("MurmurVault couldn't confirm that the page is still on the site this login matched, so nothing was typed. Press the shortcut again."),
   E_NO_TARGET: () => t("There is no app to type into. Open the palette over the app you want to fill."),
   E_NOTHING_TO_TYPE: () => t("This entry has nothing to type, so nothing was typed."),
   E_MULTILINE: () => t("This value has several lines, so it can't be typed. Copy it instead."),

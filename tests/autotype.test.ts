@@ -44,7 +44,7 @@ describe("auto-type notices", () => {
     );
     expect(needsPermission(notice("URL_UNKNOWN"))).toBe(false);
     expect(noticeMessage(notice("PAGE_CHANGED"))).toBe(
-      "The page is no longer on the site this login matched, so nothing was typed. Press the shortcut again.",
+      "MurmurVault couldn't confirm that the page is still on the site this login matched, so nothing was typed. Press the shortcut again.",
     );
   });
 

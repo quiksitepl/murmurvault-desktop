@@ -23,7 +23,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationValuePattern,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationValuePattern,
     UIA_DocumentControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -222,8 +222,14 @@ fn document_url(pid: i32) -> Option<Zeroizing<String>> {
     if init.is_err() && init != RPC_E_CHANGED_MODE {
         return None;
     }
-    // SAFETY: COM is initialised on this thread.
-    let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // SAFETY: COM is initialised on this thread. `CUIAutomation8` (Windows
+    // 8 and later) gives the `IUIAutomation2` timeouts; the legacy class
+    // does not.
+    let automation: IUIAutomation = unsafe {
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+    }
+    .ok()?;
     if let Ok(timeouts) = automation.cast::<IUIAutomation2>() {
         // SAFETY: live UIA object. Without them a hung browser blocks for
         // the default (minutes) while the auto-type slot is held.
