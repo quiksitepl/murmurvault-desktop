@@ -24,6 +24,10 @@ export type Settings = {
   /** The language picked here hasn't reached the account yet (it is sent again). */
   localeUnsynced: boolean;
   launchAtLogin: LaunchAtLogin;
+  /** The windows are hidden from screenshots and screen sharing (on by default). */
+  captureExclusion: boolean;
+  /** Crash reports (error codes only) go to the developer (off by default). */
+  crashReports: boolean;
 };
 
 /** The language picked in Settings on this computer (it wins over the account's); null: none. */
@@ -33,5 +37,7 @@ export const settingsGet = () => invoke<Settings>("settings_get");
 export const settingsSetClipboard = (secs: number) => invoke<void>("settings_set_clipboard", { secs });
 export const settingsSetLaunchAtLogin = (on: boolean) => invoke<LaunchAtLogin>("settings_set_launch_at_login", { on });
 export const settingsOpenLoginItems = () => invoke<void>("settings_open_login_items");
+export const settingsSetCaptureExclusion = (on: boolean) => invoke<void>("settings_set_capture_exclusion", { on });
+export const settingsSetCrashReports = (on: boolean) => invoke<void>("settings_set_crash_reports", { on });
 /** Keep `locale` here and store it as the account's; `synced: false` when only kept here for now. */
 export const accountSetLocale = (locale: Locale) => invoke<{ synced: boolean }>("account_set_locale", { locale });

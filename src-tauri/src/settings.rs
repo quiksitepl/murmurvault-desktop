@@ -1,6 +1,8 @@
-//! App settings kept on this computer (plan Q16, Q23): how long a copied
-//! value stays on the clipboard, the language picked here, and launch at
-//! login (the OS keeps that one: it is read back from it, never stored).
+//! App settings kept on this computer (plan Q16, Q18, Q23): how long a
+//! copied value stays on the clipboard, the language picked here, hiding
+//! the windows from screen capture (on by default), crash reports (off by
+//! default), and launch at login (the OS keeps that one: it is read back
+//! from it, never stored).
 //!
 //! The language is also the account's (`PUT me/locale`), so the server's
 //! emails follow it; the choice made here wins on this computer even when
@@ -35,6 +37,11 @@ struct Stored {
     /// The account `locale` could not be sent to yet (offline): sent again
     /// when it is signed in here next.
     locale_unsynced_for: Option<u64>,
+    /// The windows are hidden from screenshots and screen sharing (plan
+    /// Q18).
+    capture_exclusion: bool,
+    /// The person opted in to crash reports (plan Q18).
+    crash_reports: bool,
 }
 
 impl Default for Stored {
@@ -43,6 +50,8 @@ impl Default for Stored {
             clipboard_clear_secs: CLIPBOARD_DEFAULT,
             locale: None,
             locale_unsynced_for: None,
+            capture_exclusion: true,
+            crash_reports: false,
         }
     }
 }
@@ -84,6 +93,14 @@ impl Settings {
     /// (or its vault locks).
     pub fn clipboard_clear_secs(&self) -> u64 {
         self.slot().stored.clipboard_clear_secs
+    }
+
+    pub fn capture_exclusion(&self) -> bool {
+        self.slot().stored.capture_exclusion
+    }
+
+    pub fn crash_reports(&self) -> bool {
+        self.slot().stored.crash_reports
     }
 
     fn update(&self, f: impl FnOnce(&mut Stored)) -> Result<(), CommandError> {
@@ -163,29 +180,60 @@ pub struct SettingsView {
     /// The language picked here hasn't reached the account yet.
     pub locale_unsynced: bool,
     pub launch_at_login: LaunchAtLogin,
+    pub capture_exclusion: bool,
+    pub crash_reports: bool,
 }
 
 #[tauri::command]
-pub async fn settings_get(settings: State<'_, Settings>) -> Result<SettingsView, CommandError> {
-    let (clipboard_clear_secs, locale, locale_unsynced) = {
-        let inner = settings.slot();
-        let s = &inner.stored;
-        (
-            s.clipboard_clear_secs,
-            s.locale.clone(),
-            s.locale_unsynced_for.is_some(),
-        )
-    };
+pub async fn settings_get(
+    account: State<'_, Account>,
+    settings: State<'_, Settings>,
+) -> Result<SettingsView, CommandError> {
+    let stored = settings.slot().stored.clone();
     let launch_at_login = tauri::async_runtime::spawn_blocking(login::state)
         .await
         .unwrap_or(LaunchAtLogin::Unsupported);
     Ok(SettingsView {
-        clipboard_clear_secs,
+        clipboard_clear_secs: stored.clipboard_clear_secs,
         clipboard_choices: CLIPBOARD_CHOICES,
-        locale,
-        locale_unsynced,
+        // Pending for the account signed in now: another's isn't this one's.
+        locale_unsynced: stored.locale_unsynced_for.is_some()
+            && stored.locale_unsynced_for == account.session.signed_in_account().map(|(_, id)| id),
+        locale: stored.locale,
         launch_at_login,
+        capture_exclusion: stored.capture_exclusion,
+        crash_reports: stored.crash_reports,
     })
+}
+
+/// Hide every window from screenshots and screen sharing, or show them
+/// again: `WDA_EXCLUDEFROMCAPTURE` on Windows, `NSWindowSharingNone` on
+/// macOS (honoured by the older capture APIs; newer ones may still see
+/// the window, so best effort there). The windows start hidden
+/// (`contentProtected` in tauri.conf.json), so nothing shows before this.
+pub fn apply_capture_exclusion<R: Runtime>(app: &AppHandle<R>, on: bool) {
+    for window in app.webview_windows().values() {
+        let _ = window.set_content_protected(on);
+    }
+}
+
+#[tauri::command]
+pub async fn settings_set_capture_exclusion<R: Runtime>(
+    app: AppHandle<R>,
+    settings: State<'_, Settings>,
+    on: bool,
+) -> Result<(), CommandError> {
+    settings.update(|s| s.capture_exclusion = on)?;
+    apply_capture_exclusion(&app, on);
+    Ok(())
+}
+
+/// Crash reports on or off; applies at once.
+#[tauri::command]
+pub async fn settings_set_crash_reports(settings: State<'_, Settings>, on: bool) -> Result<(), CommandError> {
+    settings.update(|s| s.crash_reports = on)?;
+    crate::crash::set_enabled(on);
+    Ok(())
 }
 
 /// How long a copied value stays on the clipboard (one of
@@ -461,6 +509,13 @@ mod tests {
         let kept = load(Some(r#"{"clipboardClearSecs": 0, "locale": "pl", "newer": true}"#));
         assert_eq!(kept.clipboard_clear_secs, 0);
         assert_eq!(kept.locale.as_deref(), Some("pl"));
+        // Hidden from capture unless turned off; no crash reports unless
+        // turned on.
+        assert!(kept.capture_exclusion);
+        assert!(!kept.crash_reports);
+        let changed = load(Some(r#"{"captureExclusion": false, "crashReports": true}"#));
+        assert!(!changed.capture_exclusion);
+        assert!(changed.crash_reports);
     }
 
     #[test]

@@ -250,8 +250,8 @@ mod tests {
 
     /// The palette window gets its own commands, the session status (for its
     /// language), the vault list and the unlock commands (to unlock in
-    /// place), nothing else: no reveal, no entry reads, no quick-unlock
-    /// setup, no probes.
+    /// place) and an error code for an opted-in crash report, nothing else:
+    /// no reveal, no entry reads, no quick-unlock setup, no probes.
     #[test]
     fn palette_capability_is_minimal() {
         let palette = json(include_str!("../capabilities/palette.json"));
@@ -281,6 +281,7 @@ mod tests {
                 "allow-vault-unlock-passkey",
                 "allow-vault-unlock-quick",
                 "allow-quick-unlock-status",
+                "allow-crash-report",
             ]
         );
         for capability in [

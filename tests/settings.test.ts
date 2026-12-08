@@ -227,6 +227,8 @@ const settings = (over: Record<string, unknown> = {}) => ({
   locale: null,
   localeUnsynced: false,
   launchAtLogin: "off",
+  captureExclusion: true,
+  crashReports: false,
   ...over,
 });
 
@@ -290,6 +292,32 @@ describe("settings", () => {
     const other = mount(SettingsView, { props: { me, shell: shell() } });
     await flushPromises();
     expect(other.find('[data-test="settings-launch"]').exists()).toBe(false);
+  });
+
+  it("hides the windows from capture by default and sends crash reports only when asked", async () => {
+    let failCrash = false;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings();
+      if (cmd === "settings_set_crash_reports" && failCrash) throw fail("E_SETTINGS_SAVE");
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    const capture = w.find<HTMLInputElement>('[data-test="capture-exclusion"]');
+    const crash = w.find<HTMLInputElement>('[data-test="crash-reports"]');
+    expect(capture.element.checked).toBe(true);
+    expect(crash.element.checked).toBe(false);
+    await capture.trigger("change");
+    await crash.trigger("change");
+    await flushPromises();
+    expect(calls("settings_set_capture_exclusion")).toEqual([{ on: false }]);
+    expect(calls("settings_set_crash_reports")).toEqual([{ on: true }]);
+    expect(crash.element.checked).toBe(true);
+    // Not saved: back as it was, and said.
+    failCrash = true;
+    await crash.trigger("change");
+    await flushPromises();
+    expect(crash.element.checked).toBe(true);
+    expect(w.find('[data-test="settings-error"]').exists()).toBe(true);
   });
 
   it("turns quick unlock on only from an unlocked vault, and off from any", async () => {
