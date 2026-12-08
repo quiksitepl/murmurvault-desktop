@@ -42,6 +42,11 @@
     "allow-vault-entry-copy",
     "allow-vault-entry-autotype",
     "allow-vault-entry-open-url",
+    "allow-vault-entry-edit-form",
+    "allow-vault-entry-new-uid",
+    "allow-vault-entry-create",
+    "allow-vault-entry-update",
+    "allow-vault-entry-delete",
     "allow-shortcuts-get",
     "allow-shortcuts-set",
     "allow-shortcuts-reset"

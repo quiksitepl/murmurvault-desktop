@@ -29,22 +29,7 @@ use crate::vaults::Vaults;
 /// Auto-clear after a copy (plan Q16 default; a setting later).
 pub const CLIPBOARD_CLEAR_SECS: u64 = 30;
 
-/// The fields of each secret type, in the web's order (murmurvault
-/// `resources/js/vault/secretTypes.ts`), and whether the web masks them.
-pub(crate) fn fields_of(kind: &str) -> &'static [(&'static str, bool)] {
-    match kind {
-        "api_key" => &[("value", true), ("notes", false)],
-        "login" => &[
-            ("username", false),
-            ("password", true),
-            ("url", false),
-            ("notes", false),
-        ],
-        "recovery_codes" => &[("codes", true)],
-        "secure_note" => &[("body", true)],
-        _ => &[],
-    }
-}
+pub(crate) use murmurvault_vault::index::fields_of;
 
 fn error(code: &'static str) -> CommandError {
     CommandError {

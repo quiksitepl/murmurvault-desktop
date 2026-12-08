@@ -69,9 +69,9 @@ pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
 /// Rust `String` cannot hold it. Display and copy are lossy for such a value;
 /// M3 must not write it back unedited.
 ///
-/// Known limits (M1): serde_json's scratch buffer for strings with escapes is
-/// not zeroed, and unknown top-level keys are dropped (M3 must preserve them
-/// before editing).
+/// Known limits: serde_json's scratch buffer for strings with escapes is not
+/// zeroed, and unknown top-level keys are dropped. An edit reads the record
+/// with [`parse_doc`] instead, which keeps them and never repairs.
 pub fn parse<T: DeserializeOwned>(plaintext: &SecretBytes) -> Result<T> {
     let json = strip_bom(plaintext.expose());
     match serde_json::from_slice(json) {
@@ -191,9 +191,163 @@ pub fn to_json<T: Serialize>(record: &T) -> Result<Zeroizing<Vec<u8>>> {
     Ok(writer.0)
 }
 
+/// A record as an edit reads it, to write it back: a soft payload
+/// (`{name, type, fields}`) or a top meta (`{name, type}`, no `fields`),
+/// plus every other top-level key exactly as it was, so an edit made here
+/// never drops data a newer web client added. Those keys keep their raw
+/// JSON text, wiped on drop like the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordDoc {
+    pub name: SecretString,
+    pub kind: String,
+    /// `None` for a top meta.
+    pub fields: Option<Fields>,
+    extra: Vec<(String, SecretString)>,
+}
+
+impl RecordDoc {
+    /// A new record with no other keys.
+    pub fn new(name: SecretString, kind: String, fields: Option<Fields>) -> Self {
+        Self {
+            name,
+            kind,
+            fields,
+            extra: Vec::new(),
+        }
+    }
+
+    /// The top-level keys this client doesn't know, in their order.
+    pub fn extra_keys(&self) -> impl Iterator<Item = &str> {
+        self.extra.iter().map(|(k, _)| k.as_str())
+    }
+}
+
+impl Serialize for RecordDoc {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeMap};
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("type", &self.kind)?;
+        if let Some(fields) = &self.fields {
+            map.serialize_entry("fields", fields)?;
+        }
+        for (key, raw) in &self.extra {
+            // Borrowed: the text is written as it is, never copied.
+            let raw: &serde_json::value::RawValue = serde_json::from_str(raw.expose()).map_err(S::Error::custom)?;
+            map.serialize_entry(key, raw)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordDoc {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+
+        struct Doc;
+
+        impl<'de> Visitor<'de> for Doc {
+            type Value = RecordDoc;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a record object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<RecordDoc, A::Error> {
+                let (mut name, mut kind, mut fields) = (None, None, None);
+                let mut extra: Vec<(String, SecretString)> = Vec::new();
+                // JSON.parse keeps the last of two equal keys; refusing them
+                // is safer than guessing which one an edit should keep.
+                while let Some(key) = map.next_key::<String>()? {
+                    let duplicate = match key.as_str() {
+                        "name" => name.replace(map.next_value::<SecretString>()?).is_some(),
+                        "type" => kind.replace(map.next_value::<String>()?).is_some(),
+                        "fields" => fields.replace(map.next_value::<Fields>()?).is_some(),
+                        _ => {
+                            let raw: Box<serde_json::value::RawValue> = map.next_value()?;
+                            let text = SecretString::new(String::from(Box::<str>::from(raw)));
+                            let seen = extra.iter().any(|(k, _)| *k == key);
+                            extra.push((key, text));
+                            seen
+                        }
+                    };
+                    if duplicate {
+                        return Err(A::Error::custom("duplicate key"));
+                    }
+                }
+                Ok(RecordDoc {
+                    name: name.ok_or_else(|| A::Error::missing_field("name"))?,
+                    kind: kind.ok_or_else(|| A::Error::missing_field("type"))?,
+                    fields,
+                    extra,
+                })
+            }
+        }
+
+        d.deserialize_map(Doc)
+    }
+}
+
+/// Parses a decrypted record for an edit. Unlike [`parse`] it never
+/// repairs: a record holding a lone surrogate (which the display shows as
+/// U+FFFD) fails with [`CryptoError::Record`], so an edit can't write the
+/// lossy copy back.
+pub fn parse_doc(plaintext: &SecretBytes) -> Result<RecordDoc> {
+    serde_json::from_slice(strip_bom(plaintext.expose())).map_err(|_| CryptoError::Record)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn doc(json: &[u8]) -> Result<RecordDoc> {
+        parse_doc(&SecretBytes::new(json.to_vec()))
+    }
+
+    #[test]
+    fn a_doc_keeps_unknown_keys_and_writes_them_back() {
+        let json =
+            br#"{"name":"n","later":{"a":[1,"\u00e9"]},"type":"login","fields":{"password":"p","extra":"x"},"z":null}"#;
+        let mut record = doc(json).unwrap();
+        assert_eq!(record.extra_keys().collect::<Vec<_>>(), ["later", "z"]);
+        record.name = SecretString::new("renamed".into());
+        let written: serde_json::Value = serde_json::from_slice(&to_json(&record).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "name": "renamed", "type": "login", "fields": {"password": "p", "extra": "x"},
+                "later": {"a": [1, "é"]}, "z": null
+            })
+        );
+        // Top meta: no `fields` in, none out.
+        let meta = doc(br#"{"name":"n","type":"login"}"#).unwrap();
+        assert!(meta.fields.is_none());
+        assert_eq!(&to_json(&meta).unwrap()[..], br#"{"name":"n","type":"login"}"#);
+    }
+
+    #[test]
+    fn a_doc_is_never_repaired_or_guessed() {
+        // A lone surrogate the display would show as U+FFFD.
+        assert_eq!(
+            doc(br#"{"name":"x\ud800","type":"login","fields":{}}"#).unwrap_err(),
+            CryptoError::Record
+        );
+        assert_eq!(
+            doc(br#"{"name":"n","type":"login","fields":{"p":"\udfff"}}"#).unwrap_err(),
+            CryptoError::Record
+        );
+        // Duplicate keys, known or not.
+        assert!(doc(br#"{"name":"a","name":"b","type":"login"}"#).is_err());
+        assert!(doc(br#"{"name":"a","type":"login","x":1,"x":2}"#).is_err());
+        // Missing name or type; non-string field values.
+        assert!(doc(br#"{"type":"login"}"#).is_err());
+        assert!(doc(br#"{"name":"a"}"#).is_err());
+        assert!(doc(br#"{"name":"a","type":"login","fields":{"p":1}}"#).is_err());
+        // A BOM is still skipped, like TextDecoder.
+        let mut json = UTF8_BOM.to_vec();
+        json.extend_from_slice(br#"{"name":"n","type":"secure_note","fields":{"body":"b"}}"#);
+        assert_eq!(doc(&json).unwrap().name.expose(), "n");
+    }
 
     fn parse_str(json: &[u8]) -> Result<SoftRecord> {
         parse(&SecretBytes::new(json.to_vec()))

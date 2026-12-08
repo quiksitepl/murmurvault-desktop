@@ -280,6 +280,67 @@ pub async fn vault_quick_unlock_disable<R: Runtime>(
     Ok(())
 }
 
+/// Confirm the person with Touch ID / Windows Hello before a delete (plan
+/// Q15): the vault's enrolment gives its key, which `same` compares with
+/// the resident one (`Ok(false)`: it opens something else). An enrolment
+/// that can't give the vault's key any more is dropped (`E_QUICK_STALE`,
+/// `E_QUICK_INVALIDATED`), as on unlock.
+pub(crate) async fn confirm_with_quick<R: Runtime>(
+    app: &AppHandle<R>,
+    vaults: &Vaults,
+    quick: &QuickUnlock,
+    vault: VaultRef,
+    prompt: &str,
+    same: impl FnOnce(&murmurvault_core::Key32) -> Result<bool, CommandError>,
+) -> Result<(), CommandError> {
+    let (_, owner) = owner_of(vaults).ok_or_else(locked)?;
+    let _one = ceremony()?;
+    let enrolment = quick
+        .store
+        .get(&owner, vault)
+        .ok_or_else(|| code("E_QUICK_NOT_SET_UP"))?;
+    let drop_enrolment = || {
+        if let Ok(gone) = quick.store.remove(&owner, vault) {
+            forget_keys(app, &quick.store, gone);
+        }
+    };
+    let Ok(material) = from_b64(&enrolment.material) else {
+        drop_enrolment();
+        return Err(code("E_QUICK_STALE"));
+    };
+    let (a, n, why) = (app.clone(), enrolment.key_name.clone(), reason(prompt));
+    let secret: Zeroizing<Vec<u8>> =
+        match tauri::async_runtime::spawn_blocking(move || native_auth::quick_secret(&a, &n, &material, &why))
+            .await
+            .map_err(|_| code("E_QUICK_FAILED"))?
+        {
+            Ok(secret) => secret,
+            Err(AuthError::Invalidated) => {
+                drop_enrolment();
+                return Err(quick_error(AuthError::Invalidated));
+            }
+            Err(e) => return Err(quick_error(e)),
+        };
+    let o = owner.clone();
+    let derived = tauri::async_runtime::spawn_blocking(move || quick::derive_with_quick(&secret, &enrolment, &o))
+        .await
+        .map_err(|_| code("E_QUICK_FAILED"))?;
+    let derived = match derived {
+        Ok(key) => key,
+        Err(UnlockError::QuickStale) => {
+            drop_enrolment();
+            return Err(code("E_QUICK_STALE"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if same(derived.key())? {
+        Ok(())
+    } else {
+        drop_enrolment();
+        Err(code("E_QUICK_STALE"))
+    }
+}
+
 /// Unlock with Touch ID / Windows Hello. The OS secret unwraps the key on
 /// a blocking worker; the rest is [`crate::unlock::install`]. An enrolment
 /// that can't open the vault any more is dropped (`E_QUICK_INVALIDATED`,

@@ -16,7 +16,7 @@ use crate::aead::{self, Cipher};
 use crate::encoding::from_b64;
 use crate::kdf::{derive_kek, derive_kek_from_prf, KdfParams, PrfPurpose};
 use crate::keys::Key32;
-use crate::record::{self, Fields, SoftRecord, TopMeta};
+use crate::record::{self, Fields, RecordDoc, SoftRecord, TopMeta};
 use crate::{CryptoError, Result};
 
 /// Plaintext sealed under the master key as the wrong-passphrase detector.
@@ -99,6 +99,19 @@ pub fn open_soft(master_key: &Key32, uid: &str, payload: &Cipher) -> Result<Soft
 pub fn open_top_meta(master_key: &Key32, uid: &str, meta: &Cipher) -> Result<TopMeta> {
     let plaintext = aead::decrypt(master_key, meta, Some(&aad_for(uid, Tier::Top)))?;
     record::parse(&plaintext)
+}
+
+/// [`open_soft`] for an edit: every key kept, nothing repaired
+/// ([`record::parse_doc`]).
+pub fn open_soft_doc(master_key: &Key32, uid: &str, payload: &Cipher) -> Result<RecordDoc> {
+    let plaintext = aead::decrypt(master_key, payload, Some(&aad_for(uid, Tier::Soft)))?;
+    record::parse_doc(&plaintext)
+}
+
+/// [`open_top_meta`] for a rename: every key kept, nothing repaired.
+pub fn open_top_meta_doc(master_key: &Key32, uid: &str, meta: &Cipher) -> Result<RecordDoc> {
+    let plaintext = aead::decrypt(master_key, meta, Some(&aad_for(uid, Tier::Top)))?;
+    record::parse_doc(&plaintext)
 }
 
 /// Decrypts a released top `value` under the TK.
