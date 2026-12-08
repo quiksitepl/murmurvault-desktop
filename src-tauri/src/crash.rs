@@ -5,7 +5,10 @@
 //! ([`scrub`]): the event's id, time, level, release and environment, the
 //! OS name, and for an error its type and stack frames (function and
 //! symbol name, module, line, instruction address; a file's name without
-//! its path). Text only as one of the app's
+//! its path), plus the debug image of the app's own executable (its debug
+//! id, load address and size, and file name), which Sentry needs to
+//! symbolicate the stripped release binary against the symbols uploaded at
+//! release. No other loaded library is listed. Text only as one of the app's
 //! own error codes ([`KNOWN_CODES`], every `"E_…"` written in its sources,
 //! collected by build.rs). Never a panic's message, breadcrumbs, user,
 //! request, extra data, tags other than where it came from, the machine's
@@ -32,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use murmurvault_client::ReportClient;
 use sentry::protocol::EnvelopeItem;
-use sentry::protocol::{Event, Exception, Frame, Mechanism, Stacktrace};
+use sentry::protocol::{DebugImage, DebugMeta, Event, Exception, Frame, Mechanism, Stacktrace, SymbolicDebugImage};
 use sentry::{ClientInitGuard, ClientOptions, Envelope, Level, Transport};
 
 /// The project's DSN: a public key only (no secret part), made to be
@@ -72,11 +75,12 @@ const PANIC_WAIT: Duration = Duration::from_secs(5);
 const QUEUE: usize = 20;
 
 /// Start the SDK (panics are caught from here on); reports leave only while
-/// `enabled`.
-pub fn init(enabled: bool) {
+/// `enabled`. `version` is the app's version (the release build's comes
+/// from its tag; the crate version stays 0.1.0).
+pub fn init(enabled: bool, version: &str) {
     set_enabled(enabled);
     GUARD.get_or_init(|| {
-        let guard = sentry::init(options());
+        let guard = sentry::init(options(version));
         // Around the SDK's panic hook: a panic's report carries the consent
         // when the hook runs. That is the first the app can see of a panic
         // (the hook runs on the panicking thread before anything else of
@@ -129,10 +133,10 @@ fn may_send(made_under: u64) -> bool {
     consent() == (true, made_under)
 }
 
-fn options() -> ClientOptions {
+fn options(version: &str) -> ClientOptions {
     let mut options = ClientOptions::default();
     options.dsn = DSN.parse().ok();
-    options.release = sentry::release_name!();
+    options.release = Some(release_name(version).into());
     options.environment = Some(
         if cfg!(debug_assertions) {
             "development"
@@ -154,6 +158,11 @@ fn options() -> ClientOptions {
         transport
     }));
     options
+}
+
+/// The Sentry release for an app version.
+fn release_name(version: &str) -> String {
+    format!("murmurvault-desktop@{version}")
 }
 
 /// Nothing leaves until the person opts in; then only the allow-list, of
@@ -243,7 +252,39 @@ fn scrub(event: Event<'static>) -> Event<'static> {
         }
         .into(),
     );
+    let exe = std::env::current_exe().ok();
+    let exe = exe.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    out.debug_meta = std::borrow::Cow::Owned(DebugMeta {
+        images: app_image(&event.debug_meta.images, exe),
+        ..DebugMeta::default()
+    });
     out
+}
+
+/// A path's last component, for either separator.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
+}
+
+/// The image of the app's own executable (`exe`: its file name), with file
+/// names instead of paths. Other images (system and injected libraries)
+/// would list what else runs on the machine, and stay out.
+fn app_image(images: &[DebugImage], exe: Option<&str>) -> Vec<DebugImage> {
+    let Some(exe) = exe else {
+        return Vec::new();
+    };
+    images
+        .iter()
+        .find_map(|image| match image {
+            DebugImage::Symbolic(i) if file_name(&i.name) == exe => Some(DebugImage::Symbolic(SymbolicDebugImage {
+                name: exe.to_string(),
+                debug_file: i.debug_file.as_deref().map(|f| file_name(f).to_string()),
+                ..i.clone()
+            })),
+            _ => None,
+        })
+        .into_iter()
+        .collect()
 }
 
 /// Where in the code, nothing else: no variables or source lines, and a
@@ -594,5 +635,74 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(code.message.as_deref(), Some("E_CLIPBOARD"));
+    }
+
+    fn image(name: &str, debug_file: Option<&str>, id: &str) -> DebugImage {
+        DebugImage::Symbolic(SymbolicDebugImage {
+            name: name.into(),
+            arch: Some("arm64".into()),
+            image_addr: 0x1000_0000_u64.into(),
+            image_size: 0x20_0000,
+            image_vmaddr: 0x1_0000_0000_u64.into(),
+            id: id.parse().unwrap(),
+            code_id: None,
+            debug_file: debug_file.map(Into::into),
+        })
+    }
+
+    #[test]
+    fn the_release_is_the_app_version() {
+        assert_eq!(release_name("1.2.0-rc.1"), "murmurvault-desktop@1.2.0-rc.1");
+        assert_eq!(options("1.2.0").release.as_deref(), Some("murmurvault-desktop@1.2.0"));
+    }
+
+    #[test]
+    fn a_report_names_only_the_apps_own_image_by_file_name() {
+        let app_id = "9bacd6f1-c29f-3351-b7b6-10cddb7e2ba3";
+        let images = vec![
+            image(
+                "/usr/lib/libInjectedByAda.dylib",
+                None,
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            image(
+                "C:\\Users\\Ada\\Apps\\murmurvault-desktop.exe",
+                Some("D:\\a\\build\\murmurvault_desktop.pdb"),
+                app_id,
+            ),
+        ];
+        let kept = app_image(&images, Some("murmurvault-desktop.exe"));
+        assert_eq!(kept.len(), 1);
+        let DebugImage::Symbolic(i) = &kept[0] else {
+            panic!("symbolic image");
+        };
+        assert_eq!(i.name, "murmurvault-desktop.exe");
+        assert_eq!(i.debug_file.as_deref(), Some("murmurvault_desktop.pdb"));
+        assert_eq!(i.id.to_string(), app_id);
+        assert_eq!(i.image_addr, 0x1000_0000_u64.into());
+        assert!(app_image(&images, Some("other.exe")).is_empty());
+        assert!(app_image(&images, None).is_empty());
+
+        // Through scrub: the running executable's image stays, by name only.
+        let exe = std::env::current_exe().unwrap();
+        let event = Event {
+            debug_meta: std::borrow::Cow::Owned(DebugMeta {
+                images: vec![
+                    image(
+                        "/Library/Ada/libSpy.dylib",
+                        None,
+                        "22222222-2222-2222-2222-222222222222",
+                    ),
+                    image(exe.to_str().unwrap(), None, app_id),
+                ],
+                ..DebugMeta::default()
+            }),
+            ..Event::default()
+        };
+        let out = scrub(event);
+        let sent = serde_json::to_string(&out).unwrap();
+        assert!(!sent.contains("Ada") && !sent.contains("libSpy"), "{sent}");
+        assert_eq!(out.debug_meta.images.len(), 1);
+        assert!(sent.contains(app_id));
     }
 }

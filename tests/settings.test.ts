@@ -400,6 +400,63 @@ describe("settings", () => {
     expect(crash.element.checked).toBe(false);
   });
 
+  it("keeps keyboard focus on a privacy box while a change is applied, and ignores it meanwhile", async () => {
+    let answer: () => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings();
+      if (cmd === "settings_set_capture_exclusion") return new Promise<void>((resolve) => (answer = resolve));
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() }, attachTo: document.body });
+    await flushPromises();
+    const capture = w.find<HTMLInputElement>('[data-test="capture-exclusion"]');
+    const crash = w.find<HTMLInputElement>('[data-test="crash-reports"]');
+    capture.element.focus();
+    await capture.setValue(false);
+    await flushPromises();
+    // Not disabled (that would drop focus), only marked so.
+    expect(capture.element.disabled).toBe(false);
+    expect(capture.attributes("aria-disabled")).toBe("true");
+    expect(crash.attributes("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(capture.element);
+    // A press on either box meanwhile changes nothing.
+    await crash.setValue(true);
+    await flushPromises();
+    expect(calls("settings_set_crash_reports")).toEqual([]);
+    expect(crash.element.checked).toBe(false);
+    expect(crash.element.indeterminate).toBe(false);
+    // A real click on the pending box clears `indeterminate` in the browser; it stays pending.
+    capture.element.click();
+    await flushPromises();
+    expect(calls("settings_set_capture_exclusion")).toHaveLength(1);
+    expect(capture.element.checked).toBe(true);
+    expect(capture.element.indeterminate).toBe(true);
+    answer();
+    await flushPromises();
+    expect(capture.attributes("aria-disabled")).toBe("false");
+    expect(document.activeElement).toBe(capture.element);
+    w.unmount();
+  });
+
+  it("explains a failed privacy change", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings();
+      if (cmd === "settings_set_capture_exclusion") throw fail("E_CAPTURE_EXCLUSION");
+      if (cmd === "settings_set_crash_reports") throw fail("E_CRASH_REPORTS");
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    await w.find('[data-test="capture-exclusion"]').trigger("change");
+    await flushPromises();
+    expect(w.get('[data-test="settings-error"]').text()).toBe(
+      "Could not change the screen capture setting on every window. Nothing was changed.",
+    );
+    await w.find('[data-test="crash-reports"]').trigger("change");
+    await flushPromises();
+    expect(w.get('[data-test="settings-error"]').text()).toBe(
+      "Could not change the crash report setting. Nothing was changed. Try again.",
+    );
+  });
+
   it("shows protection from capture as neither on nor off while it changes", async () => {
     let answer: () => void = () => {};
     invoke.mockImplementation(async (cmd: string) => {

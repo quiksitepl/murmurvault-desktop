@@ -343,5 +343,7 @@
   "The update is already being installed.": "Aktualizacja jest już instalowana.",
   "Could not open the Microsoft Store.": "Nie udało się otworzyć Microsoft Store.",
   "This update is no longer offered. Check for updates again.": "Ta aktualizacja nie jest już dostępna. Sprawdź aktualizacje ponownie.",
+  "Could not change the screen capture setting on every window. Nothing was changed.": "Nie udało się zmienić ustawienia przechwytywania ekranu we wszystkich oknach. Nic nie zostało zmienione.",
+  "Could not change the crash report setting. Nothing was changed. Try again.": "Nie udało się zmienić ustawienia raportów o awariach. Nic nie zostało zmienione. Spróbuj ponownie.",
   "view the account’s security activity": "wyświetlić aktywność konta"
 }

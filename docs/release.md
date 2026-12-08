@@ -28,8 +28,8 @@ that uses the GitHub `release` environment:
 
 Pull request workflows never reference this environment.
 
-Secrets the macOS job needs. The first step names any that are missing and
-stops before building.
+Secrets the jobs need. The first step of each job names any that are
+missing and stops before building.
 
 | Secret | What it is |
 | --- | --- |
@@ -42,10 +42,31 @@ stops before building.
 | `APPLE_TEAM_ID` | Apple Developer team ID |
 | `TAURI_SIGNING_PRIVATE_KEY` | Minisign private key for update archives (key id `AD0C860D7E446FA0`) |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Its password |
+| `SENTRY_AUTH_TOKEN` | Sentry organization auth token for `murmurvault` (EU, `de.sentry.io`) that may upload debug files to `murmurvault-desktop`. Both jobs |
+
+The macOS job needs all of them; the Windows job needs only
+`SENTRY_AUTH_TOKEN`.
 
 The certificate's SHA-1 hash is in `src-tauri/tauri.release.conf.json`
 (`bundle.macOS.signingIdentity`). When the certificate is renewed, update
 the secret and that hash together.
+
+## Crash symbols
+
+Release binaries are stripped, so a crash report carries only instruction
+addresses and the debug id of the app's executable (`crash.rs` sends that
+one image, by file name). Sentry turns them into function names and lines
+with the symbol files each release uploads, before anything is published:
+
+- macOS: the dSYM of each architecture. The workflow checks that their
+  UUIDs are exactly those of the shipped universal binary.
+- Windows: each architecture's exe and PDB.
+
+The upload names every debug id it must find (`--id … --require-all`), so
+a missing symbol file fails the job instead of only warning.
+
+Both are built with line tables only (`CARGO_PROFILE_RELEASE_DEBUG`).
+Reports name the release `murmurvault-desktop@<version>`.
 
 ## The updater key
 

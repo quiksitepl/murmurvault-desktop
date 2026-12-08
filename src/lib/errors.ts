@@ -87,6 +87,9 @@ const MESSAGES: Record<string, () => string> = {
   E_NAME_REQUIRED: () => t("Give the secret a name."),
   E_SAVED_OTHER_TYPE: () => t("An earlier try already saved this secret, as another type. Close the form to see it."),
   E_VALIDATION: () => t("The app could not prepare this secret for saving. Nothing was sent."),
+  E_CAPTURE_EXCLUSION: () =>
+    t("Could not change the screen capture setting on every window. Nothing was changed."),
+  E_CRASH_REPORTS: () => t("Could not change the crash report setting. Nothing was changed. Try again."),
   E_UPDATE_CHECK: () => t("Could not check for updates. Check your connection and try again."),
   E_UPDATE_INSTALL: () => t("Could not install the update. Try again."),
   E_UPDATE_BUSY: () => t("The update is already being installed."),
