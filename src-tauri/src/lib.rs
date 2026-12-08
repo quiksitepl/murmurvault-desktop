@@ -285,7 +285,7 @@ pub fn run() {
             // status (boot's profile refresh) already finds them.
             settings::init(app.handle());
             let settings = app.state::<settings::Settings>();
-            crash::init(settings.crash_reports());
+            crash::init(settings.crash_reports(), &app.package_info().version.to_string());
             // The windows start hidden; shown only if the person turned it
             // off. If a window didn't take it, Settings says so.
             settings.capture_applied(settings::apply_capture_exclusion(

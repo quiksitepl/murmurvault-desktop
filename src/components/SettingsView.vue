@@ -101,6 +101,9 @@ const captureFailed = ref(false);
 /** Crash reports are off for this run, but that couldn't be saved. */
 const crashUnsaved = ref(false);
 /**
+ * While one is applied, both boxes are aria-disabled, not disabled: a disabled box drops keyboard
+ * focus, and `toggle` ignores a click meanwhile anyway.
+ *
  * The privacy change Rust is applying: its box shows neither on nor off (Rust may have changed it
  * already, or not yet). One at a time: a quick second click waits for the first to land.
  */
@@ -375,7 +378,7 @@ const doSignOut = async () => {
             :checked="captureExclusion"
             :indeterminate="pending === 'capture'"
             :aria-busy="pending === 'capture'"
-            :disabled="privacyBusy"
+            :aria-disabled="privacyBusy"
             @change="toggleCapture"
           />
           {{ t("Hide MurmurVault from screenshots and screen sharing") }}
@@ -395,7 +398,7 @@ const doSignOut = async () => {
             :checked="crashReports ?? false"
             :indeterminate="pending === 'crash'"
             :aria-busy="pending === 'crash'"
-            :disabled="privacyBusy"
+            :aria-disabled="privacyBusy"
             @change="toggleCrashReports"
           />
           {{ t("Send crash reports") }}
