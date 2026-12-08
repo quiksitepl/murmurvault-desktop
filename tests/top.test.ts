@@ -113,7 +113,7 @@ describe("TopReveal", () => {
     await flushPromises();
     await again.get("[data-test=top-reveal-passkey]").trigger("click");
     await flushPromises();
-    expect(again.get("[data-test=top-error]").text()).toContain("top secrets can not be revealed here");
+    expect(again.get("[data-test=top-error]").text()).toContain("top secrets can not be revealed or saved here");
   });
 
   it("says why nothing can be revealed", async () => {
@@ -243,5 +243,32 @@ describe("formatCountdown", () => {
     expect(formatCountdown(177)).toBe("2:57");
     expect(formatCountdown(5)).toBe("0:05");
     expect(formatCountdown(-1)).toBe("0:00");
+  });
+});
+
+describe("TopReveal code form", () => {
+  it("stays for the vault across entries until the code is used or can't be", async () => {
+    const team = { kind: "team" as const, id: 77 };
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "vault_top_status") return status();
+      if (cmd === "vault_reveal_verify") throw fail("E_REVEAL_CODE_EXPIRED");
+      if (cmd === "vault_reveal_code") return null;
+      return null;
+    });
+    const first = mount(TopReveal, { props: { vault: team, item } });
+    await flushPromises();
+    await first.get("[data-test=top-send-code]").trigger("click");
+    await flushPromises();
+    first.unmount();
+
+    const other = mount(TopReveal, { props: { vault: team, item: { ...item, id: 10 } } });
+    await flushPromises();
+    expect(other.find("[data-test=top-code-form]").exists()).toBe(true);
+    await other.get("[data-test=top-code]").setValue("123456");
+    await other.get("[data-test=top-code-form]").trigger("submit");
+    await flushPromises();
+    expect(other.get("[data-test=top-error]").text()).toBe("The code has expired. Request a new one.");
+    expect(other.find("[data-test=top-send-code]").exists()).toBe(true);
+    expect(calls("vault_reveal_code")).toHaveLength(1);
   });
 });

@@ -5,7 +5,9 @@ import { t } from "../lib/i18n";
 import { isCommandError } from "../lib/session";
 import {
   formatCountdown,
-  topErrorMessage,
+  codeSent as wasCodeSent,
+  markCodeSent,
+  revealErrorMessage,
   type TopStatus,
   vaultEntryRevealTop,
   vaultRevealCode,
@@ -27,7 +29,8 @@ const props = defineProps<{ vault: VaultRef; item: Item }>();
 const emit = defineEmits<{ revealed: [] }>();
 
 const status = ref<TopStatus | null>(null);
-const codeSent = ref(false);
+/** A code was emailed for this vault and not used yet (kept across entries: codes are rationed). */
+const codeSent = ref(wasCodeSent(props.vault));
 const code = ref("");
 const busy = ref(false);
 const error = ref<string | null>(null);
@@ -71,17 +74,25 @@ const run = async (fn: () => Promise<void>) => {
     // The server closed the window: start over from the code.
     if (isCommandError(e) && e.code === "E_REVEAL_WINDOW_CLOSED") {
       until.value = null;
-      codeSent.value = false;
+      setSent(false);
     }
-    error.value = topErrorMessage(e);
+    // A code that can't be used any more: ask for a new one.
+    if (isCommandError(e) && (e.code === "E_REVEAL_CODE_EXPIRED" || e.code === "E_REVEAL_CODE_ATTEMPTS")) setSent(false);
+    error.value = revealErrorMessage(e);
   } finally {
     if (alive) busy.value = false;
   }
 };
 
+const setSent = (sent: boolean) => {
+  markCodeSent(props.vault, sent);
+  codeSent.value = sent;
+};
+
 const sendCode = () =>
   run(async () => {
     await vaultRevealCode(props.vault);
+    markCodeSent(props.vault, true);
     if (!alive) return;
     codeSent.value = true;
     code.value = "";
@@ -92,6 +103,7 @@ const verify = () =>
     const entered = code.value.trim();
     code.value = "";
     const { seconds } = await vaultRevealVerify(props.vault, entered);
+    markCodeSent(props.vault, false);
     if (!alive) return;
     codeSent.value = false;
     openFor(seconds);

@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use murmurvault_client::http::Method;
 use murmurvault_client::types::{RevealWindow, TopValue, VaultKind, VaultRef, VaultState};
@@ -82,14 +82,12 @@ fn windows<T>(f: impl FnOnce(&mut HashMap<VaultRef, Window>) -> T) -> T {
 /// The open window of `vault` under `unlock`; an ended one is dropped.
 fn open_window<T>(vault: VaultRef, unlock: u64, f: impl FnOnce(&mut Window) -> T) -> Option<T> {
     windows(|all| {
-        let open = all
-            .get(&vault)
-            .is_some_and(|w| w.unlock == unlock && w.until > Instant::now());
-        if !open {
+        // Over: dropped. Another unlock's window is left to `clear_from`
+        // (the caller may hold a stale unlock id).
+        if all.get(&vault).is_some_and(|w| w.until <= Instant::now()) {
             all.remove(&vault);
-            return None;
         }
-        all.get_mut(&vault).map(f)
+        all.get_mut(&vault).filter(|w| w.unlock == unlock).map(f)
     })
 }
 
@@ -236,7 +234,11 @@ pub async fn vault_reveal_verify(
     }
     let (generation, unlock, state) = state_of(&vaults, vault)?;
     let body = CodeBody { code: &entered };
-    call::<RevealWindow, _>(
+    // Counted from before the request: the server's window started no
+    // earlier than this.
+    let asked = Instant::now();
+    let asked_at = SystemTime::now();
+    let window = call::<RevealWindow, _>(
         &vaults,
         generation,
         Method::POST,
@@ -245,12 +247,24 @@ pub async fn vault_reveal_verify(
     )
     .await
     .map_err(CommandError::from)?;
-    let length = Duration::from_secs(state.top_window_seconds.into()).saturating_sub(MARGIN);
+    // The vault's setting as cached, or the server's end if that is sooner
+    // (a setting changed since the last sync). A clock that disagrees with
+    // the server only ever shortens it.
+    let mut length = Duration::from_secs(state.top_window_seconds.into());
+    if let Some(ends) = window
+        .as_ref()
+        .and_then(|w| unix_seconds(&w.window_expires_at))
+        .and_then(|ends| ends.checked_sub(asked_at.duration_since(UNIX_EPOCH).ok()?.as_secs()))
+        .filter(|&secs| secs > 0)
+    {
+        length = length.min(Duration::from_secs(ends));
+    }
+    let length = length.saturating_sub(MARGIN).max(Duration::from_secs(1));
     // Still the unlock the code was entered under: a lock meanwhile ends it.
     if !vaults.keyring.unlocked_at(vault, unlock) {
         return Err(locked());
     }
-    let until = Instant::now() + length;
+    let until = asked + length;
     windows(|all| match all.get_mut(&vault) {
         // A second code while one is open: the same window, longer.
         Some(w) if w.unlock == unlock => w.until = until,
@@ -266,8 +280,32 @@ pub async fn vault_reveal_verify(
         }
     });
     Ok(WindowView {
-        seconds: length.as_secs(),
+        seconds: until.saturating_duration_since(Instant::now()).as_secs(),
     })
+}
+
+/// Seconds since the Unix epoch of an ISO 8601 UTC time as the server
+/// writes it (`2026-12-08T10:03:00Z`, or `+00:00`; fractions ignored).
+fn unix_seconds(iso: &str) -> Option<u64> {
+    let utc = iso.ends_with('Z') || iso.ends_with("+00:00");
+    let b = iso.as_bytes();
+    if !utc || b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |from: usize, to: usize| iso.get(from..to)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
 }
 
 /// One passkey prompt over the vault's top-key holders (`salt`, `ids` as
@@ -414,13 +452,24 @@ mod tests {
         assert!((58..=60).contains(&left));
         assert!(revealed(vault, 3, 9, "r8").is_none(), "another revision");
         assert!(revealed(vault, 3, 8, "r9").is_none(), "another entry");
-        // Another unlock ends the window and what it held.
+        // Asked under another unlock: nothing, and a stale unlock id never
+        // ends the window (the keyring's change does, `clear_from`).
         assert!(revealed(vault, 4, 9, "r9").is_none());
-        assert!(revealed(vault, 3, 9, "r9").is_none());
+        assert!(revealed(vault, 3, 9, "r9").is_some());
         // So does its time running out.
         opened(vault, 3, Duration::ZERO);
         assert!(revealed(vault, 3, 9, "r9").is_none());
         assert!(windows(|all| !all.contains_key(&vault)));
+    }
+
+    #[test]
+    fn the_servers_window_end_is_read_as_utc() {
+        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_seconds("2026-12-08T10:03:00Z"), Some(1_796_724_180));
+        assert_eq!(unix_seconds("2026-12-08T10:03:00+00:00"), Some(1_796_724_180));
+        assert_eq!(unix_seconds("2024-02-29T23:59:59.123Z"), Some(1_709_251_199));
+        assert_eq!(unix_seconds("2026-12-08T10:03:00+01:00"), None, "not UTC");
+        assert_eq!(unix_seconds("garbage"), None);
     }
 
     #[test]

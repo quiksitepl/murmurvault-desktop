@@ -52,17 +52,22 @@ const multiline = multilineField;
 const revealedUntil = ref<number | null>(null);
 const now = ref(Date.now());
 
+/** Reads overlap (the countdown's end, an event, a reveal): only the latest one is shown. */
+let reads = 0;
+
 const load = async () => {
+  const mine = ++reads;
   try {
     const answer = await vaultEntry(props.vault, props.item.id, props.item.revision);
-    if (!alive) return;
+    if (!alive || mine !== reads) return;
     entry.value = answer;
+    error.value = null;
     revealed.value = {};
     revealedUntil.value = answer.revealedFor === null ? null : Date.now() + answer.revealedFor * 1000;
     now.value = Date.now();
   } catch (e) {
     // A newer revision is on its way: the list refresh replaces this view.
-    if (alive && !changed(e)) error.value = errorMessage(e);
+    if (alive && mine === reads && !changed(e)) error.value = errorMessage(e);
   }
 };
 void load();
@@ -87,8 +92,11 @@ const unlisten = onTopRevealChanged((vault) => {
 
 const hideTop = async () => {
   revealed.value = {};
-  await vaultEntryHideTop(props.vault, props.item.id);
-  if (alive) await load();
+  try {
+    await vaultEntryHideTop(props.vault, props.item.id);
+  } finally {
+    if (alive) await load();
+  }
 };
 
 /** One reveal per field in flight; Hide cancels it (a late answer can't undo Hide). */

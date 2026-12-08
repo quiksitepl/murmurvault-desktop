@@ -111,7 +111,9 @@ pub fn open(
     if row.tier != "top" {
         return Err(TopError::Crypto);
     }
-    let item = opener.item(row)?;
+    // The meta opens with the entry key every listed row has: a failure
+    // here is not about top access.
+    let item = opener.item(row).map_err(|_| TopError::Crypto)?;
     let cipher = Opener::cipher(&value.value);
     let fields = match opener {
         Opener::Private(_) => private::open_top_value(top_key, &row.uid, &cipher)?,

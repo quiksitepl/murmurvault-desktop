@@ -49,6 +49,8 @@ const MESSAGES: Record<string, () => string> = {
   E_TEAM_TOP_NOT_SHARED: () => t("The owner has not given you top-secret access yet."),
   E_TOP_CREATE_UNSUPPORTED: () => t("Top secrets can't be created here. Create it on the web."),
   E_SAVED_EARLIER: () => t("An earlier try already saved this secret. Close the form to see it."),
+  E_SAVED_OTHER_PROTECTION: () =>
+    t("An earlier try already saved this secret with the other protection. Close the form to see it."),
   E_URL: () => t("This URL can't be opened. Only http and https addresses open in the browser."),
   E_AUTOTYPE_BUSY: () => t("Auto-type is already running."),
   E_CACHE: () => t("Could not read this computer’s copy of the vault. Sync it and try again."),

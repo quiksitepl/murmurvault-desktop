@@ -274,7 +274,9 @@ pub fn vault_entry_new_uid() -> String {
 /// `top`: a top entry (Private vaults, behind the server's `top_create`):
 /// a passkey holding the top key seals its value. An earlier attempt found
 /// by its uid answers `E_SAVED_EARLIER` (its value can't be compared
-/// without another passkey prompt).
+/// without another passkey prompt). One saved with the other protection
+/// (the form switched between the attempts) answers
+/// `E_SAVED_OTHER_PROTECTION`, whichever way.
 #[tauri::command]
 pub async fn vault_entry_create<R: Runtime>(
     window: WebviewWindow<R>,
@@ -318,6 +320,10 @@ pub async fn vault_entry_create<R: Runtime>(
         let Some(row) = snap.rows.iter().find(|r| r.uid == uid) else {
             return Ok(None);
         };
+        // Protection switched between the attempts: the earlier one stands.
+        if row.tier != if top { "top" } else { "soft" } {
+            return Err(code("E_SAVED_OTHER_PROTECTION"));
+        }
         if top {
             return Err(code("E_SAVED_EARLIER"));
         }

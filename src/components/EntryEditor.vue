@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref } from "vue";
 import { t } from "../lib/i18n";
 import { SECRET_TYPES, typeOf } from "../lib/secretTypes";
-import { topErrorMessage, vaultTopStatus } from "../lib/top";
+import { passkeyMessage, vaultTopStatus } from "../lib/top";
 import type { Item } from "../lib/unlock";
 import type { VaultRef } from "../lib/vaults";
 import {
@@ -118,7 +118,7 @@ const save = async () => {
     }
     if (alive) emit("saved", saved.id, saved.synced);
   } catch (e) {
-    if (alive) error.value = protection.value === "top" ? topErrorMessage(e) : writeErrorMessage(e);
+    if (alive) error.value = passkeyMessage(e) ?? writeErrorMessage(e);
   } finally {
     if (alive) saving.value = false;
   }

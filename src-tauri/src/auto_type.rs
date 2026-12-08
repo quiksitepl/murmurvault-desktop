@@ -516,8 +516,20 @@ fn type_candidate(
     let report = autotype::type_sequence(target, &steps, options, &still_unlocked);
     drop(steps);
     drop(typed);
-    // Typed (or not): a top entry's revealed values go now.
-    crate::top::forget(c.vault, c.id);
+    // Once any key went out, a top entry's revealed values go (reveal,
+    // type, zero). A run refused before the first key (permission, Secure
+    // Input, no target) keeps them for the next try.
+    let posted = match &report {
+        Ok(r) => r.events_posted,
+        Err(
+            autotype::AutoTypeError::Aborted { events_posted, .. }
+            | autotype::AutoTypeError::Injection { events_posted },
+        ) => *events_posted,
+        Err(_) => 0,
+    };
+    if posted > 0 {
+        crate::top::forget(c.vault, c.id);
+    }
     let report = report.map_err(|e| Notice::from(&e))?;
     vaults.keyring.touch(c.vault);
     Ok(report)

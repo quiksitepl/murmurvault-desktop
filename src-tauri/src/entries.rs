@@ -52,6 +52,18 @@ fn with_record<T>(
     revision: &str,
     f: impl FnOnce(SoftRecord, u64) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
+    read_record(vaults, vault, id, revision, |record, unlock, _| f(record, unlock))
+}
+
+/// [`with_record`], also giving `f` the seconds left in a revealed top
+/// entry's window (`None` for a soft entry).
+fn read_record<T>(
+    vaults: &Vaults,
+    vault: VaultRef,
+    id: u64,
+    revision: &str,
+    f: impl FnOnce(SoftRecord, u64, Option<u64>) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
     let locked = || CommandError::from(UnlockError::Superseded);
     let (generation, _) = vaults.session.credential().ok_or_else(locked)?;
     let read = |snap: Option<murmurvault_vault::cache::Snapshot>| {
@@ -75,18 +87,19 @@ fn with_record<T>(
         }
         if row.tier != "soft" {
             let unlock = vaults.keyring.unlock_of(vault).ok_or_else(locked)?;
-            let (record, _) = crate::top::revealed(vault, unlock, id, revision).ok_or_else(|| error("E_TOP_SECRET"))?;
+            let (record, left) =
+                crate::top::revealed(vault, unlock, id, revision).ok_or_else(|| error("E_TOP_SECRET"))?;
             // Under the keyring lock on that unlock, like a soft read.
             let out = vaults
                 .keyring
-                .with_key_at(vault, unlock, |_| f(record, unlock))
+                .with_key_at(vault, unlock, |_| f(record, unlock, Some(left)))
                 .ok_or_else(locked)??;
             vaults.keyring.touch(vault);
             return Ok(out);
         }
         let out = vaults
             .keyring
-            .open_soft_with(vault, &snap.state, row, f)
+            .open_soft_with(vault, &snap.state, row, |record, unlock| f(record, unlock, None))
             .ok_or_else(locked)?
             .map_err(|_| UnlockError::Crypto)??;
         vaults.keyring.touch(vault);
@@ -184,22 +197,21 @@ pub fn vault_entry(
         return Err(error("E_CHANGED"));
     }
     if item.tier == Tier::Top {
-        let revealed = vaults
-            .keyring
-            .unlock_of(vault)
-            .and_then(|unlock| Some((unlock, crate::top::revealed(vault, unlock, id, &revision)?)));
-        return Ok(match revealed {
-            Some((unlock, (record, left))) => EntryView {
+        // Revealed: read like a soft entry, under the same locks.
+        let revealed = read_record(&vaults, vault, id, &revision, |record, unlock, left| {
+            Ok(EntryView {
                 id,
                 tier: Tier::Top,
                 kind: record.kind.clone(),
                 name: record.name.clone(),
-                revision,
+                revision: revision.clone(),
                 unlock: Some(unlock),
                 fields: field_views(&record),
-                revealed_for: Some(left),
-            },
-            None => EntryView {
+                revealed_for: left,
+            })
+        });
+        return match revealed {
+            Err(e) if e.code == "E_TOP_SECRET" => Ok(EntryView {
                 id,
                 tier: Tier::Top,
                 kind: item.kind.clone(),
@@ -208,8 +220,9 @@ pub fn vault_entry(
                 unlock: None,
                 fields: Vec::new(),
                 revealed_for: None,
-            },
-        });
+            }),
+            other => other,
+        };
     }
     // The view is built under the vault locks: the record (masked values
     // included) is dropped, and zeroized, before a lock can finish.
