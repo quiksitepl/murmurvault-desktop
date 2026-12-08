@@ -164,13 +164,14 @@ const editEntry = () => {
   notice.value = null;
   editor.value = { vault: shown.vault, item: shown.item };
 };
-const onSaved = (id: number) => {
+const onSaved = (id: number, synced: boolean) => {
   const vault = editor.value?.vault;
   editor.value = null;
   if (!vault) return;
   shell.openItem(vault, id);
-  // Shown once the vault's sync lands (the list re-reads on its event).
-  if (!shownItem.value) notice.value = t("Saved. It shows here once the vault has synced.");
+  // Not synced since (offline meanwhile): it shows once the next sync lands.
+  // Synced: the list re-reads on the sync's event and shows it.
+  if (!synced && !shownItem.value) notice.value = t("Saved. It shows here once the vault has synced.");
 };
 const onDeleted = () => {
   deleting.value = null;

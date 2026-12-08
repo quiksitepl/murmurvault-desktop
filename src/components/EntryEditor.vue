@@ -25,7 +25,7 @@ import TextInput from "../ui/TextInput.vue";
  * holds (plan Q10). They are dropped when the editor goes, which a lock of its vault forces.
  */
 const props = defineProps<{ vault: VaultRef; item?: Item | null }>();
-const emit = defineEmits<{ saved: [id: number]; close: [] }>();
+const emit = defineEmits<{ saved: [id: number, synced: boolean]; close: [] }>();
 
 const editing = computed(() => !!props.item);
 const loading = ref(true);
@@ -104,7 +104,7 @@ const save = async () => {
       if (uid === null) return;
       saved = await vaultEntryCreate(props.vault, uid, type.value, draft);
     }
-    if (alive) emit("saved", saved.id);
+    if (alive) emit("saved", saved.id, saved.synced);
   } catch (e) {
     if (alive) error.value = writeErrorMessage(e);
   } finally {
@@ -140,6 +140,7 @@ onBeforeUnmount(() => {
   name.value = "";
   fields.value = [];
   shown.value = {};
+  initial = "";
 });
 </script>
 
@@ -220,6 +221,7 @@ onBeforeUnmount(() => {
           :data-test="`editor-input-${f.key}`"
           @copy="f.secret && $event.preventDefault()"
           @cut="f.secret && $event.preventDefault()"
+          @dragstart="f.secret && $event.preventDefault()"
         />
         <TextInput
           v-else
@@ -231,6 +233,7 @@ onBeforeUnmount(() => {
           :data-test="`editor-input-${f.key}`"
           @copy="f.secret && $event.preventDefault()"
           @cut="f.secret && $event.preventDefault()"
+          @dragstart="f.secret && $event.preventDefault()"
         />
       </div>
     </template>

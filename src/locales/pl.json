@@ -4,6 +4,7 @@
   ":method unlock is on for this vault on this computer.": "Odblokowanie przez :method jest włączone dla tego sejfu na tym komputerze.",
   ":owner still has to confirm your access. Entries appear here once they do; until then there is nothing to unlock.": ":owner musi jeszcze potwierdzić Twój dostęp. Wpisy pojawią się tutaj, gdy to zrobi; do tego czasu nie ma czego odblokować.",
   "An app has secure keyboard entry turned on, so nothing was typed. Leave its password field, or turn off Secure Keyboard Entry in your terminal, and try again.": "Któraś aplikacja ma włączone bezpieczne wprowadzanie z klawiatury, więc nic nie zostało wpisane. Opuść jej pole hasła albo wyłącz Bezpieczne wprowadzanie z klawiatury w terminalu i spróbuj ponownie.",
+  "An earlier try already saved this secret, as another type. Close the form to see it.": "Wcześniejsza próba zapisała już ten sekret, jako inny typ. Zamknij formularz, aby go zobaczyć.",
   "Another app or the system already uses this shortcut. Choose another one.": "Ten skrót zajmuje już inna aplikacja lub system. Wybierz inny.",
   "Another MurmurVault action already uses this shortcut.": "Ten skrót ma już inna akcja MurmurVault.",
   "Another unlock prompt is already open. Finish or cancel it first.": "Inny monit odblokowania jest już otwarty. Najpierw go dokończ lub anuluj.",

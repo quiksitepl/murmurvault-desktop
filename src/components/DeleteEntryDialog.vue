@@ -45,6 +45,7 @@ const run = async (confirm: Confirm) => {
 // The OS prompt's text (macOS shows "MurmurVault is trying to …").
 const withQuick = () => run({ method: "quick", prompt: t("delete “:name”", { name: props.item.name }) });
 const withPassphrase = () => {
+  if (busy.value) return;
   const secret = passphrase.value;
   passphrase.value = "";
   if (secret) void run({ method: "passphrase", passphrase: secret });
@@ -73,7 +74,8 @@ onMounted(() => {
   if (background?.inert) background = null;
   if (background) background.inert = true;
   window.addEventListener("keydown", onKeydown, true);
-  void nextTick(() => dialog.value?.querySelector<HTMLElement>("input, button")?.focus());
+  // The passphrase field first: a stray Enter or Space never confirms.
+  void nextTick(() => dialog.value?.querySelector<HTMLElement>("input")?.focus());
 });
 onBeforeUnmount(() => {
   alive = false;

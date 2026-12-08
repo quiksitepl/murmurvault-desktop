@@ -99,7 +99,7 @@ describe("EntryEditor", () => {
       { vault, uid: "uid-1", kind: "login", draft },
     ]);
     expect(calls("vault_entry_new_uid")).toHaveLength(1);
-    expect(w.emitted("saved")).toEqual([[42]]);
+    expect(w.emitted("saved")).toEqual([[42, true]]);
   });
 
   it("edits an entry read at its revision, under the unlock the form came with", async () => {
@@ -127,7 +127,7 @@ describe("EntryEditor", () => {
         draft: { name: "GitHub", fields: { username: "ada", password: "new", url: "", notes: "" } },
       },
     ]);
-    expect(w.emitted("saved")).toEqual([[7]]);
+    expect(w.emitted("saved")).toEqual([[7, true]]);
   });
 
   it("renames a top entry only", async () => {

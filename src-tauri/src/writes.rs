@@ -23,11 +23,12 @@
 
 use murmurvault_client::http::Method;
 use murmurvault_client::types::{ApiSecret, VaultKind, VaultRef};
-use murmurvault_client::ApiError;
+use murmurvault_client::{ApiError, ErrorCode};
 use murmurvault_core::record::SecretString;
 use murmurvault_vault::cache::Snapshot;
 use murmurvault_vault::index::Opener;
-use murmurvault_vault::write::{self, Draft, EditForm, WriteError};
+use murmurvault_vault::sync::SyncError;
+use murmurvault_vault::write::{self, Draft, EditForm, Holds, UpdateBody, WriteError};
 use murmurvault_vault::UnlockError;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -139,19 +140,51 @@ async fn send<B: Serialize>(
 }
 
 /// A refused team write: the lists (permissions, key version) and the
-/// vault (grants) refresh in the background.
-fn failed(vaults: &Vaults, vault: VaultRef, e: ApiError) -> CommandError {
+/// vault (grants) refresh before the answer, so a try again builds on them.
+async fn failed(vaults: &Vaults, vault: VaultRef, e: ApiError) -> CommandError {
     if vault.kind == VaultKind::Team && matches!(e.status, 403 | 409) {
-        let syncer = vaults.syncer.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = syncer.refresh_lists().await;
-            let _ = syncer.sync(vault).await;
-        });
+        let _ = vaults.syncer.refresh_lists().await;
+        let _ = vaults.syncer.sync_fresh(vault).await;
         if e.status == 409 {
             return code("E_TEAM_KEYS_CHANGED");
         }
     }
     e.into()
+}
+
+/// PUT `body` to entry `id` for the session `generation`, then sync. Gone
+/// on the server (deleted elsewhere, no longer shared): `E_NOT_FOUND`, and
+/// the sync takes it away.
+async fn put(
+    vaults: &Vaults,
+    generation: u64,
+    vault: VaultRef,
+    id: u64,
+    body: &UpdateBody,
+) -> Result<Saved, CommandError> {
+    let path = format!("{}/{id}", secrets_path(vault));
+    match send(vaults, generation, Method::PUT, path, Some(body)).await {
+        Ok(_) => Ok(Saved {
+            id,
+            synced: resync(vaults, vault).await,
+        }),
+        Err(e) if e.status == 404 => {
+            resync(vaults, vault).await;
+            Err(e.into())
+        }
+        Err(e) => Err(failed(vaults, vault, e).await),
+    }
+}
+
+/// Offline or the server not answering: the write that would follow fails
+/// the same way, so it is reported now instead of after a second wait.
+fn unreachable(e: &SyncError) -> Option<CommandError> {
+    match e {
+        SyncError::Api(e) if matches!(e.code, ErrorCode::Network | ErrorCode::Timeout | ErrorCode::Tls) => {
+            Some(e.clone().into())
+        }
+        _ => None,
+    }
 }
 
 /// The vault's own sync after a write. False when it didn't land (offline
@@ -209,7 +242,9 @@ pub fn vault_entry_new_uid() -> String {
 
 /// Create a soft entry of type `kind` in `vault` (unlocked). A 422 after an
 /// earlier attempt with this `uid` (answer lost, form sent again) is that
-/// attempt's entry, found by a sync.
+/// attempt's entry, found by a sync: done when it holds this draft, else
+/// edited to it (the person changed the form between the attempts). An
+/// earlier attempt of another type answers `E_SAVED_OTHER_TYPE`.
 #[tauri::command]
 pub async fn vault_entry_create(
     vaults: State<'_, Vaults>,
@@ -228,30 +263,38 @@ pub async fn vault_entry_create(
             &draft,
         )?)
     })?;
-    drop(draft);
-    match send(&vaults, generation, Method::POST, secrets_path(vault), Some(&body)).await {
-        Ok(Some(secret)) => Ok(Saved {
-            id: secret.id,
-            synced: resync(&vaults, vault).await,
-        }),
-        Ok(None) => Err(code("E_BAD_RESPONSE")),
-        Err(e) if e.status == 422 => {
-            if resync(&vaults, vault).await {
-                let found = vaults
-                    .session
-                    .with_access(generation, || vaults.syncer.cache().secrets(vault).ok())
-                    .flatten()
-                    .and_then(|rows| rows.into_iter().find(|r| r.uid == uid));
-                if let Some(row) = found {
-                    return Ok(Saved {
-                        id: row.id,
-                        synced: true,
-                    });
-                }
-            }
-            Err(e.into())
+    let e = match send(&vaults, generation, Method::POST, secrets_path(vault), Some(&body)).await {
+        Ok(Some(secret)) => {
+            return Ok(Saved {
+                id: secret.id,
+                synced: resync(&vaults, vault).await,
+            })
         }
-        Err(e) => Err(failed(&vaults, vault, e)),
+        Ok(None) => return Err(code("E_BAD_RESPONSE")),
+        Err(e) if e.status == 422 => e,
+        Err(e) => return Err(failed(&vaults, vault, e).await),
+    };
+    if !resync(&vaults, vault).await {
+        return Err(e.into());
+    }
+    let (generation, earlier) = with_vault(&vaults, vault, None, |snap, opener| {
+        let Some(row) = snap.rows.iter().find(|r| r.uid == uid) else {
+            return Ok(None);
+        };
+        Ok(Some(match write::holds(opener, row, Some(&kind), &draft)? {
+            Holds::Draft => (row.id, None),
+            Holds::Other => (
+                row.id,
+                Some(write::update_body(&mut OsRng, opener, &snap.state, row, &draft)?),
+            ),
+            Holds::OtherType => return Err(code("E_SAVED_OTHER_TYPE")),
+        }))
+    })?;
+    drop(draft);
+    match earlier {
+        None => Err(e.into()),
+        Some((id, None)) => Ok(Saved { id, synced: true }),
+        Some((id, Some(body))) => put(&vaults, generation, vault, id, &body).await,
     }
 }
 
@@ -259,6 +302,11 @@ pub async fn vault_entry_create(
 /// ([`vault_entry_edit_form`]). A soft entry is re-sealed whole (its type
 /// stays); a top entry is renamed. Gone on the server (deleted elsewhere,
 /// no longer shared): `E_NOT_FOUND`, and the vault syncs it away.
+///
+/// The vault syncs first, so another device's edit is not written over
+/// (the server has no precondition): a row changed since the form was read
+/// answers `E_CHANGED`, unless it already holds this draft (this form's
+/// earlier attempt landed, its answer lost).
 #[tauri::command]
 pub async fn vault_entry_update(
     vaults: State<'_, Vaults>,
@@ -268,22 +316,29 @@ pub async fn vault_entry_update(
     unlock: u64,
     draft: Draft,
 ) -> Result<Saved, CommandError> {
+    if let Err(e) = vaults.syncer.sync_fresh(vault).await {
+        if let Some(e) = unreachable(&e) {
+            return Err(e);
+        }
+    }
     let (generation, body) = with_vault(&vaults, vault, Some(unlock), |snap, opener| {
-        let row = row_at(snap, id, &revision)?;
-        Ok(write::update_body(&mut OsRng, opener, &snap.state, row, &draft)?)
+        let row = snap
+            .rows
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| code("E_NOT_FOUND"))?;
+        if murmurvault_vault::index::row_revision(row) != revision {
+            return match write::holds(opener, row, None, &draft)? {
+                Holds::Draft => Ok(None),
+                Holds::Other | Holds::OtherType => Err(code("E_CHANGED")),
+            };
+        }
+        Ok(Some(write::update_body(&mut OsRng, opener, &snap.state, row, &draft)?))
     })?;
     drop(draft);
-    let path = format!("{}/{id}", secrets_path(vault));
-    match send(&vaults, generation, Method::PUT, path, Some(&body)).await {
-        Ok(_) => Ok(Saved {
-            id,
-            synced: resync(&vaults, vault).await,
-        }),
-        Err(e) if e.status == 404 => {
-            resync(&vaults, vault).await;
-            Err(e.into())
-        }
-        Err(e) => Err(failed(&vaults, vault, e)),
+    match body {
+        Some(body) => put(&vaults, generation, vault, id, &body).await,
+        None => Ok(Saved { id, synced: true }),
     }
 }
 
@@ -313,14 +368,22 @@ pub async fn vault_entry_delete<R: Runtime>(
     confirm: Confirm,
 ) -> Result<Saved, CommandError> {
     let unlock = vaults.keyring.unlock_of(vault).ok_or_else(locked)?;
-    let check = |snap: &Snapshot| -> Result<(), CommandError> {
-        row_at(snap, id, &revision)?;
-        Ok(write::may_delete(&snap.state)?)
+    // Gone from the cache (deleted elsewhere, synced): the outcome asked for.
+    let gone = Saved { id, synced: true };
+    let check = |snap: &Snapshot| -> Result<bool, CommandError> {
+        match row_at(snap, id, &revision) {
+            Err(e) if e.code == "E_NOT_FOUND" => return Ok(false),
+            r => r?,
+        };
+        write::may_delete(&snap.state)?;
+        Ok(true)
     };
     let (_, state) = with_vault(&vaults, vault, Some(unlock), |snap, _| {
-        check(snap)?;
-        Ok(snap.state.clone())
+        Ok(check(snap)?.then(|| snap.state.clone()))
     })?;
+    let Some(state) = state else {
+        return Ok(gone);
+    };
     // The confirmation must give the key of this very unlock.
     let same = |key: &murmurvault_core::Key32| {
         vaults
@@ -340,13 +403,16 @@ pub async fn vault_entry_delete<R: Runtime>(
         }
     }
     // Still the entry the person confirmed for, and still allowed.
-    let (generation, ()) = with_vault(&vaults, vault, Some(unlock), |snap, _| check(snap))?;
+    let (generation, present) = with_vault(&vaults, vault, Some(unlock), |snap, _| check(snap))?;
+    if !present {
+        return Ok(gone);
+    }
     let path = format!("{}/{id}", secrets_path(vault));
     match send::<()>(&vaults, generation, Method::DELETE, path, None).await {
         Ok(_) => {}
         // Already gone: the outcome asked for.
         Err(e) if e.status == 404 => {}
-        Err(e) => return Err(failed(&vaults, vault, e)),
+        Err(e) => return Err(failed(&vaults, vault, e).await),
     }
     Ok(Saved {
         id,

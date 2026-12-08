@@ -321,6 +321,44 @@ pub fn create_body<R: RngCore + CryptoRng>(
     }
 }
 
+/// What `row` holds next to a draft: the same content (a write of it that
+/// landed while its answer was lost), the same type with other values, or
+/// another type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    Draft,
+    Other,
+    OtherType,
+}
+
+/// Compare `row` with `draft` saved as a `kind` entry (a create; `None`
+/// for an edit, which keeps the row's type): the name (trimmed, as saved),
+/// and for a soft entry each of the type's fields, an absent field counting
+/// as ''. Fields of other keys don't count: an edit keeps them. A top entry
+/// compares by name only (its value is never edited).
+pub fn holds(opener: &Opener<'_>, row: &ApiSecret, kind: Option<&str>, draft: &Draft) -> Result<Holds> {
+    let doc = opener.open_doc(row)?;
+    if kind.is_some_and(|k| k != doc.kind) {
+        return Ok(Holds::OtherType);
+    }
+    if doc.name.expose() != name_of(draft)?.expose() {
+        return Ok(Holds::Other);
+    }
+    if row.tier == "top" {
+        return Ok(Holds::Draft);
+    }
+    let Some(fields) = doc.fields.as_ref() else {
+        return Ok(Holds::Other);
+    };
+    fn value<'a>(f: &'a Fields, key: &str) -> &'a str {
+        f.get(key).map_or("", |v| v.expose())
+    }
+    let same = fields_of(&doc.kind)
+        .iter()
+        .all(|(key, _)| value(fields, key) == value(&draft.fields, key));
+    Ok(if same { Holds::Draft } else { Holds::Other })
+}
+
 /// An edit of `row` (as cached now): a soft entry gets the draft's name and
 /// fields over its current record; a top entry only the draft's name.
 pub fn update_body<R: RngCore + CryptoRng>(
@@ -560,6 +598,37 @@ mod tests {
         assert_eq!(
             update_body(&mut OsRng, &opener, &state, &original, &draft("New", &[("body", "b")])).unwrap_err(),
             WriteError::Invalid
+        );
+    }
+
+    #[test]
+    fn a_row_is_recognised_as_holding_a_draft() {
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        let opener = Opener::new(&mk, r, &state).unwrap();
+        let stored = row(
+            &mk,
+            7,
+            "soft",
+            serde_json::json!({
+                "name": "GitHub", "type": "login",
+                "fields": {"username": "ada", "password": "pw", "totp": "seed"}
+            }),
+        );
+        // Absent fields count as '', other keys don't count, the name is trimmed.
+        assert_eq!(
+            holds(&opener, &stored, Some("login"), &login(" GitHub ", "pw")),
+            Ok(Holds::Draft)
+        );
+        assert_eq!(holds(&opener, &stored, None, &login("GitHub", "pw")), Ok(Holds::Draft));
+        assert_eq!(
+            holds(&opener, &stored, Some("login"), &login("GitHub", "other")),
+            Ok(Holds::Other)
+        );
+        assert_eq!(holds(&opener, &stored, None, &login("Other", "pw")), Ok(Holds::Other));
+        assert_eq!(
+            holds(&opener, &stored, Some("note"), &draft("GitHub", &[("body", "b")])),
+            Ok(Holds::OtherType)
         );
     }
 

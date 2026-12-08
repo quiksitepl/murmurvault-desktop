@@ -4,6 +4,7 @@
   ":method unlock is on for this vault on this computer.": "Entsperren mit :method ist für diesen Tresor auf diesem Computer an.",
   ":owner still has to confirm your access. Entries appear here once they do; until then there is nothing to unlock.": ":owner muss deinen Zugriff noch bestätigen. Sobald das passiert ist, erscheinen hier die Einträge; bis dahin gibt es nichts zu entsperren.",
   "An app has secure keyboard entry turned on, so nothing was typed. Leave its password field, or turn off Secure Keyboard Entry in your terminal, and try again.": "Eine App hat die sichere Tastatureingabe aktiviert, daher wurde nichts eingegeben. Verlasse ihr Passwortfeld oder deaktiviere „Sichere Tastatureingabe“ im Terminal und versuche es erneut.",
+  "An earlier try already saved this secret, as another type. Close the form to see it.": "Ein früherer Versuch hat dieses Geheimnis bereits gespeichert, als anderen Typ. Schließe das Formular, um es zu sehen.",
   "Another app or the system already uses this shortcut. Choose another one.": "Eine andere App oder das System verwendet dieses Tastenkürzel bereits. Wähle ein anderes.",
   "Another MurmurVault action already uses this shortcut.": "Eine andere MurmurVault-Aktion verwendet dieses Tastenkürzel bereits.",
   "Another unlock prompt is already open. Finish or cancel it first.": "Eine andere Entsperr-Abfrage ist bereits offen. Schließ sie zuerst ab oder brich sie ab.",
