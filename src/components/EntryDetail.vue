@@ -65,6 +65,17 @@ const dropRevealed = () => {
   revealing.clear();
 };
 
+/**
+ * Rust sealed this top entry (window over, Hide, a lock): its fields go now, not when the next
+ * read comes back, and reads already on their way (from before) are dropped.
+ */
+const sealTop = () => {
+  reads++;
+  dropRevealed();
+  revealedUntil.value = null;
+  if (entry.value) entry.value = { ...entry.value, fields: [], unlock: null, revealedFor: null };
+};
+
 const load = async () => {
   const mine = ++reads;
   try {
@@ -78,11 +89,7 @@ const load = async () => {
   } catch (e) {
     if (!alive || mine !== reads) return;
     // A top entry's values may be gone in Rust (window over, a lock): don't keep showing them.
-    if (props.item.tier === "top") {
-      dropRevealed();
-      revealedUntil.value = null;
-      if (entry.value) entry.value = { ...entry.value, fields: [], unlock: null, revealedFor: null };
-    }
+    if (props.item.tier === "top") sealTop();
     // A newer revision is on its way: the list refresh replaces this view.
     if (!changed(e)) error.value = errorMessage(e);
   }
@@ -93,8 +100,7 @@ void load();
 const tick = setInterval(() => {
   now.value = Date.now();
   if (revealedUntil.value !== null && revealedUntil.value <= now.value) {
-    revealedUntil.value = null;
-    dropRevealed();
+    sealTop();
     void load();
   }
 }, 1000);
@@ -106,13 +112,13 @@ const topSealed = computed(() => props.item.tier === "top" && entry.value?.revea
 // Rust dropped this vault's revealed values (window over, or auto-type typed this one).
 const unlisten = onTopRevealChanged((vault) => {
   if (alive && vault.kind === props.vault.kind && vault.id === props.vault.id && props.item.tier === "top") {
-    dropRevealed();
+    sealTop();
     void load();
   }
 });
 
 const hideTop = async () => {
-  dropRevealed();
+  sealTop();
   try {
     await vaultEntryHideTop(props.vault, props.item.id);
   } finally {

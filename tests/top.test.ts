@@ -224,6 +224,27 @@ describe("EntryDetail of a top entry", () => {
     expect((w.vm as unknown as { revealed: Record<string, string> }).revealed).toEqual({});
   });
 
+  it("seals at once, not when the next read comes back", async () => {
+    const pending: Array<(e: Entry) => void> = [];
+    let stall = false;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "vault_entry") return stall ? new Promise<Entry>((resolve) => pending.push(resolve)) : revealed;
+      if (cmd === "vault_top_status") return status();
+      return null;
+    });
+    const w = mount(EntryDetail, { props: { vault, item, vaultName: "Personal", updated: null } });
+    await flushPromises();
+    expect(w.get("[data-test=field-username]").text()).toContain("ada");
+    // Rust seals the entry; the read that follows stalls.
+    stall = true;
+    listeners.get("top-reveal-changed")?.({ payload: vault });
+    await flushPromises();
+    expect(pending).toHaveLength(1);
+    expect(w.find("[data-test=field-username]").exists()).toBe(false);
+    expect(w.find("[data-test=top-revealed]").exists()).toBe(false);
+    expect(w.find("[data-test=top-reveal]").exists()).toBe(true);
+  });
+
   it("stops showing revealed values when reading again fails", async () => {
     let read: () => Entry = () => revealed;
     invoke.mockImplementation(async (cmd: string) => {

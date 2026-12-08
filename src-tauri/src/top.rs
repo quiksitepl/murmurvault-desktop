@@ -275,7 +275,9 @@ pub async fn vault_reveal_verify(
     .await
     .map_err(CommandError::from)?;
     let ends = unix_seconds(&window.window_expires_at);
+    // A slow answer may have used it all up already.
     let until = window_until(asked, state.top_window_seconds.into(), ends, date)
+        .filter(|until| *until > Instant::now())
         .ok_or_else(|| self::code("E_REVEAL_WINDOW_CLOSED"))?;
     // Still the unlock the code was entered under: a lock meanwhile ends it.
     if !open_until(vault, unlock, until, || vaults.keyring.unlocked_at(vault, unlock)) {
