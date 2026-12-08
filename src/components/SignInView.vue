@@ -5,6 +5,7 @@ import { locale, t } from "../lib/i18n";
 import { type SessionStatus, signIn, signInCancel, type SignInPages } from "../lib/session";
 import Button from "../ui/Button.vue";
 import Icon from "../ui/Icon.vue";
+import UpdateActions from "./UpdateActions.vue";
 
 const props = defineProps<{ status: SessionStatus | null; probe: boolean }>();
 const emit = defineEmits<{ status: [status: SessionStatus]; probe: [] }>();
@@ -74,9 +75,10 @@ const reason = () => (props.status?.signedOutReason ? reasons[props.status.signe
           )
         }}
       </p>
-      <p v-if="status?.upgradeRequired" class="text-xs text-warning">
-        {{ t("This version of the app is no longer supported. Update the app.") }}
-      </p>
+      <div v-if="status?.upgradeRequired" class="space-y-2 text-xs text-warning" data-test="upgrade-required">
+        <p>{{ t("This version of the app is no longer supported. Update the app.") }}</p>
+        <UpdateActions class="flex flex-col items-center" />
+      </div>
       <p v-if="error" class="text-destructive" role="alert" data-test="sign-in-error">{{ error }}</p>
       <p class="font-mono text-xs text-muted-foreground">{{ status?.server }}</p>
       <button v-if="probe" type="button" class="text-xs text-muted-foreground underline" @click="emit('probe')">

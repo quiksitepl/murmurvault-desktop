@@ -1,65 +1,333 @@
-//! In-app updates (macOS only; Windows updates come from the Microsoft
-//! Store). The feed is `plugins.updater.endpoints` in the Tauri config; every
-//! update is checked against the minisign public key there before install.
+//! App updates (plan Q4, Q8).
+//!
+//! * macOS release builds update themselves from GitHub Releases through
+//!   `tauri-plugin-updater`. The feed is `plugins.updater.endpoints` in the
+//!   Tauri config (the release workflow points pre-releases at their own
+//!   feed), and every download is checked against the minisign public key in
+//!   `plugins.updater.pubkey` before it is installed. Rust checks once shortly
+//!   after start and then every few hours; installing always waits for the
+//!   person.
+//! * Windows builds from the Microsoft Store are updated by the Store. The app
+//!   only opens its Store page (for the 426 backstop and Settings).
+//! * Every other build (the `.dev` variant, debug builds, Windows without the
+//!   MSIX package) doesn't update itself.
+//!
+//! The server's 426 `upgrade_required` is the backstop (plan Q8): the UI
+//! offers the same actions there.
 
-#[cfg(target_os = "macos")]
-use serde_json::json;
-use serde_json::Value;
-use tauri::{AppHandle, Runtime};
+use std::sync::Mutex;
+use std::time::Duration;
 
-#[cfg(target_os = "macos")]
-#[tauri::command]
-pub async fn check_update<R: Runtime>(app: AppHandle<R>) -> Result<Value, String> {
-    use tauri_plugin_updater::UpdaterExt;
-    let update = app
-        .updater()
-        .map_err(|e| format!("E_UPDATER {e}"))?
-        .check()
-        .await
-        .map_err(|e| format!("E_UPDATE_CHECK {e}"))?;
-    Ok(match update {
-        Some(u) => json!({ "available": true, "current": u.current_version, "version": u.version }),
-        None => json!({ "available": false, "current": app.package_info().version.to_string() }),
-    })
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+
+use crate::account::CommandError;
+
+/// Event carrying the new [`UpdateStatus`] after every change.
+pub const UPDATE_EVENT: &str = "update-changed";
+
+/// The app's Microsoft Store page (plan §5, Store ID `9P5RKQ41XW0K`).
+pub const STORE_URL: &str = "ms-windows-store://pdp/?productid=9P5RKQ41XW0K";
+
+/// Only the release bundle id updates itself; the `.dev` variant would
+/// otherwise replace itself with the release app.
+const RELEASE_IDENTIFIER: &str = "com.murmurvault.desktop";
+
+/// First background check after start, then the interval between checks.
+const FIRST_CHECK: Duration = Duration::from_secs(30);
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Where this build's updates come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Channel {
+    /// In-app updates from GitHub Releases (macOS release builds).
+    Github,
+    /// The Microsoft Store (Windows, MSIX package).
+    Store,
+    /// This build doesn't update itself.
+    None,
 }
 
-/// Downloads, verifies (minisign), installs and relaunches.
+/// The channel for a build: `macos` / `windows` is the OS, `release` a
+/// build without debug assertions, `packaged` a Windows process with package
+/// identity (MSIX).
+pub fn channel_for(macos: bool, windows: bool, identifier: &str, release: bool, packaged: bool) -> Channel {
+    if identifier != RELEASE_IDENTIFIER || !release {
+        Channel::None
+    } else if macos {
+        Channel::Github
+    } else if windows && packaged {
+        Channel::Store
+    } else {
+        Channel::None
+    }
+}
+
+fn channel<R: Runtime>(app: &AppHandle<R>) -> Channel {
+    channel_for(
+        cfg!(target_os = "macos"),
+        cfg!(windows),
+        &app.config().identifier,
+        !cfg!(debug_assertions),
+        !crate::native::runs_unpackaged(),
+    )
+}
+
+/// What the UI shows about updates.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatus {
+    pub channel: Channel,
+    /// This app's version.
+    pub current: String,
+    /// A newer version the feed offers (GitHub channel only).
+    pub available: Option<String>,
+    /// A check is running.
+    pub checking: bool,
+    /// An update is downloading or installing; the app restarts after it.
+    pub installing: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    available: Option<String>,
+    checking: bool,
+    installing: bool,
+}
+
+/// Update state, managed by the app.
+#[derive(Default)]
+pub struct Updates {
+    inner: Mutex<Inner>,
+}
+
+impl Updates {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn status<R: Runtime>(app: &AppHandle<R>) -> UpdateStatus {
+    let inner = app.state::<Updates>();
+    let inner = inner.lock();
+    UpdateStatus {
+        channel: channel(app),
+        current: app.package_info().version.to_string(),
+        available: inner.available.clone(),
+        checking: inner.checking,
+        installing: inner.installing,
+    }
+}
+
+fn changed<R: Runtime>(app: &AppHandle<R>) -> UpdateStatus {
+    let s = status(app);
+    let _ = app.emit(UPDATE_EVENT, &s);
+    s
+}
+
+const fn err(code: &'static str) -> CommandError {
+    CommandError {
+        code,
+        status: 0,
+        message: None,
+    }
+}
+
+/// Register the state; on the GitHub channel, start the background checks.
+pub fn init<R: Runtime>(app: &AppHandle<R>) {
+    app.manage(Updates::default());
+    if channel(app) != Channel::Github {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(FIRST_CHECK).await;
+        loop {
+            // Failures are quiet here: offline is normal. A manual check
+            // reports them.
+            let _ = check(&app).await;
+            tokio::time::sleep(CHECK_EVERY).await;
+        }
+    });
+}
+
+/// Ask the feed. Only one check at a time: a second caller gets the state as
+/// it is (the running check reports through the event).
+async fn check<R: Runtime>(app: &AppHandle<R>) -> Result<UpdateStatus, CommandError> {
+    if channel(app) != Channel::Github {
+        return Err(err("E_UPDATE_UNSUPPORTED"));
+    }
+    {
+        let state = app.state::<Updates>();
+        let mut inner = state.lock();
+        if inner.checking || inner.installing {
+            drop(inner);
+            return Ok(status(app));
+        }
+        inner.checking = true;
+    }
+    changed(app);
+    let result = fetch_available(app).await;
+    {
+        let state = app.state::<Updates>();
+        let mut inner = state.lock();
+        inner.checking = false;
+        if let Ok(available) = &result {
+            inner.available.clone_from(available);
+        }
+    }
+    let s = changed(app);
+    result.map(|_| s)
+}
+
+/// The version the feed offers, if newer than this one.
 #[cfg(target_os = "macos")]
-#[tauri::command]
-pub async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<Value, String> {
+async fn fetch_available<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, CommandError> {
     use tauri_plugin_updater::UpdaterExt;
     let update = app
         .updater()
-        .map_err(|e| format!("E_UPDATER {e}"))?
+        .map_err(|_| err("E_UPDATE_CHECK"))?
         .check()
         .await
-        .map_err(|e| format!("E_UPDATE_CHECK {e}"))?
-        .ok_or("E_NO_UPDATE")?;
-    crate::probe_log::append("update", &json!({ "installing": update.version }));
+        .map_err(|_| err("E_UPDATE_CHECK"))?;
+    Ok(update.map(|u| u.version))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn fetch_available<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, CommandError> {
+    let _ = app;
+    Err(err("E_UPDATE_UNSUPPORTED"))
+}
+
+#[tauri::command]
+pub fn update_status<R: Runtime>(app: AppHandle<R>) -> UpdateStatus {
+    status(&app)
+}
+
+/// Check the feed now (Settings, the 426 notice).
+#[tauri::command]
+pub async fn check_update<R: Runtime>(app: AppHandle<R>) -> Result<UpdateStatus, CommandError> {
+    check(&app).await
+}
+
+/// Download, verify (minisign), install, lock everything and restart. Only
+/// returns on failure.
+#[tauri::command]
+pub async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<(), CommandError> {
+    if channel(&app) != Channel::Github {
+        return Err(err("E_UPDATE_UNSUPPORTED"));
+    }
+    {
+        let state = app.state::<Updates>();
+        let mut inner = state.lock();
+        if inner.installing {
+            return Err(err("E_UPDATE_BUSY"));
+        }
+        inner.installing = true;
+    }
+    changed(&app);
+    let result = download_and_install(&app).await;
+    {
+        let state = app.state::<Updates>();
+        state.lock().installing = false;
+    }
+    changed(&app);
+    result
+}
+
+#[cfg(target_os = "macos")]
+async fn download_and_install<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
+    use tauri_plugin_updater::UpdaterExt;
+    let update = app
+        .updater()
+        .map_err(|_| err("E_UPDATE_CHECK"))?
+        .check()
+        .await
+        .map_err(|_| err("E_UPDATE_CHECK"))?
+        .ok_or(err("E_NO_UPDATE"))?;
+    crate::probe_log::append("update", &serde_json::json!({ "installing": update.version }));
     update
         .download_and_install(|_, _| {}, || {})
         .await
-        .map_err(|e| format!("E_UPDATE_INSTALL {e}"))?;
+        .map_err(|_| err("E_UPDATE_INSTALL"))?;
     // A restart skips the exit request (and its clipboard clear): lock and
     // clear here.
     // Admission closes for good first: a tray quit that gives up meanwhile
     // reopens only its own.
-    crate::unlock::lock_all(&app, murmurvault_vault::LockReason::Quit);
+    crate::unlock::lock_all(app, murmurvault_vault::LockReason::Quit);
     crate::clipboard::close_for_restart();
     let _ = crate::clipboard::clear_for_quit();
     app.restart()
 }
 
 #[cfg(not(target_os = "macos"))]
-#[tauri::command]
-pub async fn check_update<R: Runtime>(app: AppHandle<R>) -> Result<Value, String> {
+async fn download_and_install<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
     let _ = app;
-    Err("E_UNSUPPORTED: updates come from the Microsoft Store".into())
+    Err(err("E_UPDATE_UNSUPPORTED"))
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Open the app's Microsoft Store page (Store channel only).
 #[tauri::command]
-pub async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<Value, String> {
-    let _ = app;
-    Err("E_UNSUPPORTED: updates come from the Microsoft Store".into())
+pub fn update_open_store<R: Runtime>(app: AppHandle<R>) -> Result<(), CommandError> {
+    if channel(&app) != Channel::Store {
+        return Err(err("E_UPDATE_UNSUPPORTED"));
+    }
+    crate::native::open_store_page().map_err(|_| err("E_STORE_OPEN"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_release_builds_of_the_release_id_update() {
+        let id = RELEASE_IDENTIFIER;
+        assert_eq!(channel_for(true, false, id, true, true), Channel::Github);
+        assert_eq!(channel_for(false, true, id, true, true), Channel::Store);
+        // Windows without package identity (an unpackaged exe): no updates.
+        assert_eq!(channel_for(false, true, id, true, false), Channel::None);
+        // Debug builds and the .dev variant never update themselves.
+        assert_eq!(channel_for(true, false, id, false, true), Channel::None);
+        assert_eq!(
+            channel_for(true, false, "com.murmurvault.desktop.dev", true, true),
+            Channel::None
+        );
+        assert_eq!(
+            channel_for(false, true, "com.murmurvault.desktop.dev", true, true),
+            Channel::None
+        );
+        assert_eq!(channel_for(false, false, id, true, true), Channel::None);
+    }
+
+    #[test]
+    fn store_page_is_the_reserved_product() {
+        assert_eq!(STORE_URL, "ms-windows-store://pdp/?productid=9P5RKQ41XW0K");
+    }
+
+    #[test]
+    fn channel_serializes_for_the_ui() {
+        assert_eq!(serde_json::to_string(&Channel::Github).unwrap(), "\"github\"");
+        assert_eq!(serde_json::to_string(&Channel::Store).unwrap(), "\"store\"");
+        assert_eq!(serde_json::to_string(&Channel::None).unwrap(), "\"none\"");
+    }
+
+    /// The config ships the updater key from plan §6 (key id AD0C860D7E446FA0)
+    /// and the stable feed; the release workflow checks each `.sig` against it.
+    #[test]
+    fn config_carries_the_updater_key_and_feed() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let updater = &conf["plugins"]["updater"];
+        assert_eq!(
+            updater["pubkey"],
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFEMEM4NjBEN0U0NDZGQTAKUldTZ2IwUitEWVlNcmZBY3NxbkdmOVhzaTd3dktmTGVFOW4yZmJza05SYi9kMGpEbmtDOHVRdWIK"
+        );
+        assert_eq!(
+            updater["endpoints"],
+            serde_json::json!([
+                "https://github.com/quiksitepl/murmurvault-desktop/releases/latest/download/latest.json"
+            ])
+        );
+        assert_eq!(conf["identifier"], RELEASE_IDENTIFIER);
+    }
 }

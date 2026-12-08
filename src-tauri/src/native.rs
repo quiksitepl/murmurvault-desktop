@@ -14,6 +14,16 @@ pub fn open_url(url: &Url) -> Result<(), ()> {
     open_validated(url.as_str())
 }
 
+/// Open the app's Microsoft Store page (Windows; a fixed URL, not
+/// validated like the others because it is ours).
+pub fn open_store_page() -> Result<(), ()> {
+    if cfg!(windows) {
+        open_validated(crate::updates::STORE_URL)
+    } else {
+        Err(())
+    }
+}
+
 /// Open an entry's website (in-app U): `http` or `https`, with a host and
 /// no credentials in it. `http` is allowed here because people store
 /// routers and NAS boxes that have no TLS.

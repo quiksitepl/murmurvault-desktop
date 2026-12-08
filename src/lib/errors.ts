@@ -87,6 +87,12 @@ const MESSAGES: Record<string, () => string> = {
   E_NAME_REQUIRED: () => t("Give the secret a name."),
   E_SAVED_OTHER_TYPE: () => t("An earlier try already saved this secret, as another type. Close the form to see it."),
   E_VALIDATION: () => t("The app could not prepare this secret for saving. Nothing was sent."),
+  E_UPDATE_CHECK: () => t("Could not check for updates. Check your connection and try again."),
+  E_UPDATE_INSTALL: () => t("Could not install the update. Try again."),
+  E_UPDATE_BUSY: () => t("The update is already being installed."),
+  E_NO_UPDATE: () => t("You have the latest version."),
+  E_UPDATE_UNSUPPORTED: () => t("This build doesn't update itself."),
+  E_STORE_OPEN: () => t("Could not open the Microsoft Store."),
 };
 
 /** Human text for any thrown value; null for a cancelled sign-in. */
