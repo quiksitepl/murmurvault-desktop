@@ -216,6 +216,29 @@ jobs:
           npm run tauri -- build --target universal-apple-darwin
           --config src-tauri/tauri.release.conf.json --config "$RUNNER_TEMP/channel.json"
 
+      # Before the DMG is notarized and anything is published: a release
+      # whose crashes can't be symbolicated isn't published. Every
+      # architecture's UUID in the shipped binary must have its dSYM, and
+      # --require-all fails the upload when sentry-cli doesn't find one.
+      - name: Debug symbols to Sentry
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          app=target/universal-apple-darwin/release/bundle/macos/MurmurVault.app/Contents/MacOS/murmurvault-desktop
+          # Cargo may link the dSYM into place; upload the real directory.
+          dsyms=()
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            dsyms+=("$(cd "target/$t/release/murmurvault-desktop.dSYM" && pwd -P)")
+          done
+          want=$(dwarfdump --uuid "$app" | awk '{print $2}' | sort)
+          have=$(dwarfdump --uuid "${dsyms[@]}" | awk '{print $2}' | sort)
+          echo "binary: $want"; echo "dSYMs:  $have"
+          [ -n "$want" ] && [ "$want" = "$have" ] || { echo "::error::dSYM UUIDs don't match the shipped binary"; exit 1; }
+          ids=()
+          for u in $want; do ids+=(--id "$u"); done
+          npx --yes "$SENTRY_CLI" debug-files upload --require-all "${ids[@]}" "${dsyms[@]}"
+
       - name: Notarize + staple the DMG, verify everything
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -239,22 +262,6 @@ jobs:
           xcrun stapler staple "$dmg"
           xcrun stapler validate "$dmg"
           spctl --assess --type open --context context:primary-signature -vv "$dmg"
-
-      # Before publishing: a release whose crashes can't be symbolicated
-      # isn't published. Every architecture's UUID in the shipped binary
-      # must have its dSYM.
-      - name: Debug symbols to Sentry
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          set -euo pipefail
-          app=target/universal-apple-darwin/release/bundle/macos/MurmurVault.app/Contents/MacOS/murmurvault-desktop
-          dsyms=(target/aarch64-apple-darwin/release/murmurvault-desktop.dSYM target/x86_64-apple-darwin/release/murmurvault-desktop.dSYM)
-          want=$(dwarfdump --uuid "$app" | awk '{print $2}' | sort)
-          have=$(dwarfdump --uuid "${dsyms[@]}" | awk '{print $2}' | sort)
-          echo "binary: $want"; echo "dSYMs:  $have"
-          [ -n "$want" ] && [ "$want" = "$have" ] || { echo "::error::dSYM UUIDs don't match the shipped binary"; exit 1; }
-          npx --yes "$SENTRY_CLI" debug-files upload "${dsyms[@]}"
 
       - name: latest.json
         env:
@@ -384,20 +391,28 @@ jobs:
           done
 
       # Each exe with its PDB (the PDB for line tables, the exe for unwind
-      # information), before anything is packed.
+      # information), before anything is packed. Each exe's debug ID is
+      # passed with --require-all, so the upload fails when sentry-cli
+      # doesn't find its files.
       - name: Debug symbols to Sentry
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
           set -euo pipefail
           files=()
+          ids=()
           for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
             for f in murmurvault-desktop.exe murmurvault_desktop.pdb; do
               [ -f "target/$t/release/$f" ] || { echo "::error::missing target/$t/release/$f"; exit 1; }
               files+=("target/$t/release/$f")
             done
+            npx --yes "$SENTRY_CLI" debug-files check --json "target/$t/release/murmurvault-desktop.exe" > "$RUNNER_TEMP/check.json"
+            id=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).variants[0]?.debug_id ?? ""' "$RUNNER_TEMP/check.json")
+            echo "$t: $id"
+            case "$id" in ""|00000000-0000-0000-0000-000000000000*) echo "::error::$t exe has no debug ID"; exit 1 ;; esac
+            ids+=(--id "$id")
           done
-          npx --yes "$SENTRY_CLI" debug-files upload "${files[@]}"
+          npx --yes "$SENTRY_CLI" debug-files upload --require-all "${ids[@]}" "${files[@]}"
 
       # scripts/msix.mjs checks each exe (probe-free, right architecture)
       # and the manifest identity (plan §5) before staging.

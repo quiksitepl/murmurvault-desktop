@@ -423,6 +423,13 @@ describe("settings", () => {
     await flushPromises();
     expect(calls("settings_set_crash_reports")).toEqual([]);
     expect(crash.element.checked).toBe(false);
+    expect(crash.element.indeterminate).toBe(false);
+    // A real click on the pending box clears `indeterminate` in the browser; it stays pending.
+    capture.element.click();
+    await flushPromises();
+    expect(calls("settings_set_capture_exclusion")).toHaveLength(1);
+    expect(capture.element.checked).toBe(true);
+    expect(capture.element.indeterminate).toBe(true);
     answer();
     await flushPromises();
     expect(capture.attributes("aria-disabled")).toBe("false");

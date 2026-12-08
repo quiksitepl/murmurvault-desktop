@@ -125,8 +125,10 @@ const toggle = (
     const box = ev.target as HTMLInputElement;
     if (state.value === null) return;
     const before = state.value;
-    // The click ticked the box already: back until Rust says.
+    // The click ticked the box already: back until Rust says. A click also clears `indeterminate`,
+    // which Vue doesn't restore while the bound value stays the same.
     box.checked = before;
+    box.indeterminate = pending.value === which;
     if (privacyBusy.value) return;
     pending.value = which;
     try {

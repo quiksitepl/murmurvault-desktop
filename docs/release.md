@@ -62,6 +62,9 @@ with the symbol files each release uploads, before anything is published:
   UUIDs are exactly those of the shipped universal binary.
 - Windows: each architecture's exe and PDB.
 
+The upload names every debug id it must find (`--id … --require-all`), so
+a missing symbol file fails the job instead of only warning.
+
 Both are built with line tables only (`CARGO_PROFILE_RELEASE_DEBUG`).
 Reports name the release `murmurvault-desktop@<version>`.
 
