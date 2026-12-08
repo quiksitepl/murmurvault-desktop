@@ -83,6 +83,8 @@ fn main() {
         "crypto_selftest",
         "check_update",
         "install_update",
+        "update_status",
+        "update_open_store",
         "set_capture_exclusion",
         "copy_sensitive",
         "webauthn_info",

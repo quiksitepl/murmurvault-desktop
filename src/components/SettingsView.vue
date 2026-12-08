@@ -15,11 +15,13 @@ import {
   settingsSetLaunchAtLogin,
 } from "../lib/settings";
 import type { useVaultShell } from "../lib/vaultShell";
+import { updates } from "../lib/updates";
 import type { VaultRef, VaultSummary } from "../lib/vaults";
 import Button from "../ui/Button.vue";
 import Icon from "../ui/Icon.vue";
 import SecurityActivity from "./SecurityActivity.vue";
 import ShortcutsDialog from "./ShortcutsDialog.vue";
+import UpdateActions from "./UpdateActions.vue";
 
 /**
  * Settings (plan Q23): the account, security activity, language, clipboard, shortcuts, quick unlock
@@ -405,6 +407,22 @@ const doSignOut = async () => {
           {{ t("Off until MurmurVault restarts. This couldn't be saved.") }}
         </p>
       </div>
+    </section>
+
+    <!-- Updates (plan Q8): in place on macOS, the Microsoft Store on Windows -->
+    <section v-if="updates" class="space-y-2" data-test="settings-updates">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Updates") }}</h2>
+      <p class="text-sm">{{ t("Version :version", { version: updates.current }) }}</p>
+      <p v-if="updates.channel === 'github' && updates.available" class="text-sm" data-test="settings-update-available">
+        {{ t("MurmurVault :version is available.", { version: updates.available }) }}
+      </p>
+      <p v-if="updates.channel === 'store'" class="text-xs text-muted-foreground">
+        {{ t("MurmurVault updates through the Microsoft Store.") }}
+      </p>
+      <p v-if="updates.channel === 'none'" class="text-xs text-muted-foreground" data-test="settings-update-none">
+        {{ t("This build doesn't update itself.") }}
+      </p>
+      <UpdateActions />
     </section>
 
     <!-- On the web -->

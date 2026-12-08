@@ -14,6 +14,8 @@
     "allow-crypto-selftest",
     "allow-check-update",
     "allow-install-update",
+    "allow-update-status",
+    "allow-update-open-store",
     "allow-session-status",
     "allow-sign-in",
     "allow-sign-in-cancel",

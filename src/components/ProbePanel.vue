@@ -125,6 +125,7 @@ const copyReport = async () => {
         Installed version {{ status.app_version }}. The feed is signed with the release minisign key.
       </p>
       <div class="mt-2 flex gap-2">
+        <!-- Release builds only: probe builds are .dev and answer E_UPDATE_UNSUPPORTED. -->
         <button @click="run('check_update', checkUpdate)">Check for update</button>
         <button @click="run('install_update', installUpdate)">Install update and relaunch</button>
       </div>

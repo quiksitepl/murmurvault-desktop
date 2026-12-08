@@ -106,6 +106,8 @@ pub fn run() {
         commands::crypto_selftest,
         updates::check_update,
         updates::install_update,
+        updates::update_status,
+        updates::update_open_store,
         commands::set_autotype_text,
         commands::autotype_after_delay,
         commands::set_capture_exclusion,
@@ -184,6 +186,8 @@ pub fn run() {
         commands::crypto_selftest,
         updates::check_update,
         updates::install_update,
+        updates::update_status,
+        updates::update_open_store,
         account::session_status,
         account::sign_in,
         account::sign_in_cancel,
@@ -302,6 +306,7 @@ pub fn run() {
             palette::init(app.handle());
             shortcuts::init(app.handle());
             activity::start_sweeper(app.handle());
+            updates::init(app.handle());
             shortcuts::register_all(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());

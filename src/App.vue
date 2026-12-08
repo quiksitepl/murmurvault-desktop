@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ProbePanel from "./components/ProbePanel.vue";
 import SignInView from "./components/SignInView.vue";
+import UpdateActions from "./components/UpdateActions.vue";
 import VaultShell from "./components/VaultShell.vue";
 import Button from "./ui/Button.vue";
 import { locale, pickLocale, setLocale, t } from "./lib/i18n";
@@ -15,6 +16,7 @@ import {
 } from "./lib/session";
 import { pickedLocale, settingsGet } from "./lib/settings";
 import { onClipboardClearFailed, onCopyClearedClipboard, pushTrayLabels } from "./lib/shell";
+import { checkUpdate, followUpdates, updates } from "./lib/updates";
 
 const status = ref<SessionStatus | null>(null);
 /** Changes with every new session: the vault view never outlives its session. */
@@ -30,6 +32,14 @@ const hotkeysFailed = ref<HotkeyStatus[]>([]);
 const hotkeysDismissed = ref(false);
 const actionName = (action: HotkeyStatus["action"]) => (action === "palette" ? t("Search palette") : t("Auto-type"));
 const unlisteners: Array<() => void> = [];
+/** The update version the person put off ("Later"); a newer one shows again. */
+const updateDismissed = ref<string | null>(null);
+const updateOffered = computed(() => {
+  const s = updates.value;
+  // The 426 notice offers the same actions: one place is enough then.
+  if (!s?.available || s.available === updateDismissed.value || status.value?.upgradeRequired) return null;
+  return s.available;
+});
 
 const apply = (next: SessionStatus) => {
   const before = status.value;
@@ -54,8 +64,20 @@ watch(
   { immediate: true },
 );
 
+// 426 (plan Q8 backstop): look for the update at once, so the notice can offer it.
+watch(
+  () => [status.value?.upgradeRequired === true, updates.value?.channel] as const,
+  ([refused, channel]) => {
+    if (refused && channel === "github" && !updates.value?.available) {
+      // Rust reports the result through the update event.
+      void checkUpdate().catch(() => {});
+    }
+  },
+);
+
 onMounted(async () => {
   unlisteners.push(await onSessionChanged(apply));
+  unlisteners.push(await followUpdates());
   unlisteners.push(await onClipboardClearFailed(() => (clearFailed.value = true)));
   unlisteners.push(await onCopyClearedClipboard(() => (copyCleared.value = true)));
   // The language picked here first: the first screen is already in it.
@@ -118,6 +140,19 @@ onBeforeUnmount(() => unlisteners.forEach((off) => off()));
     </div>
     <Button variant="outline" size="sm" data-test="hotkeys-failed-dismiss" @click="hotkeysDismissed = true">
       {{ t("OK") }}
+    </Button>
+  </div>
+  <div
+    v-if="updateOffered"
+    class="flex items-start gap-3 border-b border-border bg-background px-4 py-3"
+    data-test="update-available"
+  >
+    <div class="flex-1 space-y-2">
+      <p>{{ t("MurmurVault :version is available.", { version: updateOffered }) }}</p>
+      <UpdateActions />
+    </div>
+    <Button variant="ghost" size="sm" data-test="update-later" @click="updateDismissed = updateOffered">
+      {{ t("Later") }}
     </Button>
   </div>
   <ProbePanel v-if="probe && showProbe" @close="showProbe = false" />

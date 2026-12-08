@@ -17,6 +17,7 @@ import DeleteEntryDialog from "./DeleteEntryDialog.vue";
 import EntryDetail from "./EntryDetail.vue";
 import EntryEditor from "./EntryEditor.vue";
 import SettingsView from "./SettingsView.vue";
+import UpdateActions from "./UpdateActions.vue";
 import type { Item } from "../lib/unlock";
 
 const props = defineProps<{ status: SessionStatus; probe: boolean }>();
@@ -237,8 +238,13 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
           {{ t("On the web") }}
         </button>
       </div>
-      <div v-if="props.status.upgradeRequired" class="m-3 mb-0 rounded-md bg-warning-surface p-3 text-xs text-warning">
-        {{ t("This version of the app is no longer supported. Update the app.") }}
+      <div
+        v-if="props.status.upgradeRequired"
+        class="m-3 mb-0 space-y-2 rounded-md bg-warning-surface p-3 text-xs text-warning"
+        data-test="upgrade-required"
+      >
+        <p>{{ t("This version of the app is no longer supported. Update the app.") }}</p>
+        <UpdateActions />
       </div>
 
       <header v-if="current" class="flex items-center gap-2 px-4 pt-4 pb-2">
