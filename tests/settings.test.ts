@@ -378,6 +378,24 @@ describe("settings", () => {
     expect(w.find('[data-test="settings-error"]').exists()).toBe(true);
   });
 
+  it("shows a privacy change only once Rust confirms it", async () => {
+    let answer: (saved: boolean) => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings({ crashReports: true });
+      if (cmd === "settings_set_crash_reports") return new Promise<boolean>((resolve) => (answer = resolve));
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    const crash = w.find<HTMLInputElement>('[data-test="crash-reports"]');
+    await crash.setValue(false);
+    await flushPromises();
+    expect(calls("settings_set_crash_reports")).toEqual([{ on: false }]);
+    expect(crash.element.checked).toBe(true);
+    answer(true);
+    await flushPromises();
+    expect(crash.element.checked).toBe(false);
+  });
+
   it("shows crash reports off for this run when the opt-out couldn't be saved, on a later visit too", async () => {
     invoke.mockImplementation(async (cmd: string) =>
       cmd === "settings_get" ? settings({ crashReports: false, crashReportsUnsaved: true }) : undefined,

@@ -115,6 +115,12 @@ impl Settings {
         self.slot().stored.crash_reports
     }
 
+    /// Whether changes reach the disk (no app-data folder: kept for this
+    /// run only).
+    fn persists(&self) -> bool {
+        self.slot().file.is_some()
+    }
+
     fn update(&self, f: impl FnOnce(&mut Stored)) -> Result<(), CommandError> {
         let mut inner = self.slot();
         let mut next = inner.stored.clone();
@@ -224,7 +230,8 @@ pub async fn settings_get(
         capture_exclusion: stored.capture_exclusion,
         capture_exclusion_failed: settings.capture_failed.load(Ordering::SeqCst),
         crash_reports: crate::crash::enabled(),
-        crash_reports_unsaved: stored.crash_reports != crate::crash::enabled(),
+        // Off for this run, but the next run may start with them on.
+        crash_reports_unsaved: !crate::crash::enabled() && (stored.crash_reports || !settings.persists()),
     })
 }
 
@@ -292,7 +299,7 @@ pub async fn settings_set_crash_reports<R: Runtime>(
     // run); on only once stored.
     if !on {
         apply().await?;
-        return Ok(settings.update(|s| s.crash_reports = false).is_ok());
+        return Ok(settings.update(|s| s.crash_reports = false).is_ok() && settings.persists());
     }
     settings.update(|s| s.crash_reports = true)?;
     apply().await?;

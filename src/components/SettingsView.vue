@@ -100,22 +100,30 @@ const captureFailed = ref(false);
 const crashUnsaved = ref(false);
 /** One privacy save at a time: a quick second click waits for the first to land. */
 const privacyBusy = ref(false);
-/** A failed change shows the state as it was (Rust changed nothing), then what Rust says holds. */
+/**
+ * Shows only what Rust confirmed: the box stays as it was until Rust answers (a click alone changes
+ * nothing). A failed change leaves it as it was (Rust changed nothing), then shows what Rust says
+ * holds.
+ */
 const toggle = (
+  ev: Event,
   state: typeof captureExclusion,
   save: (on: boolean) => Promise<void>,
   { saved = () => {}, failed = async () => {} }: { saved?: () => void; failed?: () => Promise<void> } = {},
 ) =>
   guard(async () => {
-    if (state.value === null || privacyBusy.value) return;
-    privacyBusy.value = true;
+    const box = ev.target as HTMLInputElement;
+    if (state.value === null) return;
     const before = state.value;
-    state.value = !before;
+    // The click ticked the box already: back until Rust says.
+    box.checked = before;
+    if (privacyBusy.value) return;
+    privacyBusy.value = true;
     try {
       await save(!before);
+      state.value = !before;
       saved();
     } catch (e) {
-      state.value = before;
       await failed();
       throw e;
     } finally {
@@ -134,13 +142,14 @@ const reread = async () => {
   crashReports.value = s.crashReports;
   crashUnsaved.value = s.crashReportsUnsaved;
 };
-const toggleCapture = () =>
-  toggle(captureExclusion, settingsSetCaptureExclusion, {
+const toggleCapture = (ev: Event) =>
+  toggle(ev, captureExclusion, settingsSetCaptureExclusion, {
     saved: () => (captureFailed.value = false),
     failed: () => reloadPrivacy(() => (captureFailed.value = true)),
   });
-const toggleCrashReports = () =>
+const toggleCrashReports = (ev: Event) =>
   toggle(
+    ev,
     crashReports,
     // An opt-out that holds for this run but couldn't be saved: shown off, and said.
     async (on) => {
