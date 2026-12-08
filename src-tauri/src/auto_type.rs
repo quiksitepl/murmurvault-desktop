@@ -107,7 +107,7 @@ impl From<CommandError> for Notice {
 }
 
 /// What the logins are matched against.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Matching {
     /// Not a known browser: the window title.
     Title,
@@ -137,6 +137,28 @@ impl Matching {
     /// Every match goes through the picker, even a single one.
     pub fn confirm(&self) -> bool {
         matches!(self, Self::TitleConfirmed)
+    }
+
+    /// The site matches were made for, checked again before typing once
+    /// the palette has handed focus back ([`still_on_site`]).
+    fn site(&self) -> Option<Zeroizing<String>> {
+        match self {
+            Self::Site(domain) => Some(domain.clone()),
+            Self::Title | Self::TitleConfirmed => None,
+        }
+    }
+
+    /// After an unlock in the palette: what the page shows now, except
+    /// that a site read at the chord stands when the address can't be read
+    /// now. Windows reads it through the focused element, which is the
+    /// palette's while it is in front; the site is checked again before
+    /// typing, once the page has the focus back. Anything else read now
+    /// wins: the page may have changed during the unlock.
+    pub fn after_unlock(at_chord: &Self, now: Self) -> Self {
+        match (at_chord, now) {
+            (Self::Site(domain), Self::TitleConfirmed) => Self::Site(domain.clone()),
+            (_, now) => now,
+        }
     }
 
     /// The search the palette opens with when nothing matches.
@@ -189,6 +211,8 @@ pub fn decide(any_unlocked: bool, mut candidates: Vec<Candidate>, confirm: bool)
 
 /// The notice the picker shows for matches that must be confirmed.
 const URL_UNKNOWN: &str = "URL_UNKNOWN";
+/// The page is no longer on the site a login was matched for.
+const PAGE_CHANGED: &str = "PAGE_CHANGED";
 
 /// Logins of every unlocked vault matching the target (`matching`, and
 /// `title` for the title modes), with whether anything is unlocked. `None`
@@ -310,7 +334,7 @@ fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Tar
         return crate::palette::open_with(app, None);
     };
     match decide(any, found, matching.confirm()) {
-        Decision::Unlock => crate::palette::open_unlock(app, Waiting { target, slot }),
+        Decision::Unlock => crate::palette::open_unlock(app, Waiting { target, slot, matching }),
         // The title stays in Rust and the palette's own webview.
         Decision::Search => crate::palette::open_search(app, matching.query(target.title()), Notice::code("NO_MATCH")),
         Decision::Type(c) => {
@@ -318,20 +342,24 @@ fn chord<R: Runtime>(app: &AppHandle<R>, slot: FlightGuard, captured: Result<Tar
                 crate::palette::open_notice(app, n);
             }
         }
-        Decision::Pick(cs) => crate::palette::open_picker(app, Picker::new(target, slot, cs), None),
-        Decision::Confirm(cs) => {
-            crate::palette::open_picker(app, Picker::new(target, slot, cs), Some(Notice::code(URL_UNKNOWN)))
-        }
+        Decision::Pick(cs) => crate::palette::open_picker(app, Picker::new(target, slot, cs, matching.site()), None),
+        Decision::Confirm(cs) => crate::palette::open_picker(
+            app,
+            Picker::new(target, slot, cs, None),
+            Some(Notice::code(URL_UNKNOWN)),
+        ),
     }
 }
 
 /// The capture and the single-flight slot, held while the palette asks for
 /// an unlock (nothing was unlocked when the chord was pressed); dropped
 /// (slot freed) when it closes. Once a vault unlocks there, [`resume`]
-/// matches the title and goes on as the chord does.
+/// matches the target again and goes on as the chord does.
 pub struct Waiting {
     target: Target,
     slot: FlightGuard,
+    /// What the chord matched by ([`Matching::after_unlock`]).
+    matching: Matching,
 }
 
 /// An unlock in the palette succeeded (`palette_resume`). When the palette,
@@ -356,10 +384,11 @@ pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
         crate::palette::wait_for_focus(&handle, generation);
         let title = waiting.target.title_now();
         let title = title.as_deref().map(String::as_str);
-        let matching = {
+        let now = {
             let page = waiting.target.page_now();
             Matching::of(page.browser, page.url.as_deref().map(String::as_str))
         };
+        let matching = Matching::after_unlock(&waiting.matching, now);
         let found = handle
             .try_state::<Vaults>()
             .and_then(|vaults| candidates(&vaults, &matching, title));
@@ -367,10 +396,10 @@ pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
             Some((any, found)) => decide(any, found, matching.confirm()),
             None => Decision::Unlock,
         };
-        (waiting, matching.query(title), decision)
+        (waiting, matching.query(title), matching.site(), decision)
     })
     .await;
-    let Ok((waiting, query, decision)) = decided else {
+    let Ok((waiting, query, site, decision)) = decided else {
         return;
     };
     match decision {
@@ -383,8 +412,10 @@ pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
             }
             let handle = app.clone();
             let spawned = std::thread::Builder::new().name("autotype".into()).spawn(move || {
-                let Waiting { target, slot: _slot } = waiting;
-                if let Err(n) = type_picked(&handle, &target, &c) {
+                let Waiting {
+                    target, slot: _slot, ..
+                } = waiting;
+                if let Err(n) = type_picked(&handle, &target, &c, site.as_deref().map(String::as_str)) {
                     crate::palette::open_notice(&handle, n);
                 }
             });
@@ -393,10 +424,11 @@ pub async fn resume<R: Runtime>(app: &AppHandle<R>, generation: u64) {
             }
         }
         Decision::Pick(cs) => {
-            crate::palette::picker_as(app, generation, Picker::new(waiting.target, waiting.slot, cs), None);
+            let picker = Picker::new(waiting.target, waiting.slot, cs, site);
+            crate::palette::picker_as(app, generation, picker, None);
         }
         Decision::Confirm(cs) => {
-            let picker = Picker::new(waiting.target, waiting.slot, cs);
+            let picker = Picker::new(waiting.target, waiting.slot, cs, None);
             crate::palette::picker_as(app, generation, picker, Some(Notice::code(URL_UNKNOWN)));
         }
     }
@@ -412,14 +444,18 @@ pub struct Picker {
     target: Target,
     _slot: FlightGuard,
     candidates: Vec<Candidate>,
+    /// The site the candidates were matched for: the page must still be
+    /// on it when the chosen one is typed.
+    site: Option<Zeroizing<String>>,
 }
 
 impl Picker {
-    pub fn new(target: Target, slot: FlightGuard, candidates: Vec<Candidate>) -> Self {
+    pub fn new(target: Target, slot: FlightGuard, candidates: Vec<Candidate>, site: Option<Zeroizing<String>>) -> Self {
         Self {
             target,
             _slot: slot,
             candidates,
+            site,
         }
     }
 
@@ -510,10 +546,16 @@ pub fn from_palette<R: Runtime>(app: &AppHandle<R>, run: PaletteRun, c: Candidat
         let result = match run {
             PaletteRun::Picked(picker) => match picker.candidate(c.vault, c.id) {
                 // Typed as matched, under the unlock it was matched under.
-                Some(matched) => type_picked(&handle, &picker.target, matched),
+                Some(matched) => {
+                    let site = picker.site.as_deref().map(String::as_str);
+                    type_picked(&handle, &picker.target, matched, site)
+                }
                 None => Err(Notice::code("E_VALIDATION")),
             },
-            PaletteRun::Captured(Waiting { target, slot: _slot }) => type_picked(&handle, &target, &c),
+            // Chosen in a search: by the person, not by a match.
+            PaletteRun::Captured(Waiting {
+                target, slot: _slot, ..
+            }) => type_picked(&handle, &target, &c, None),
             PaletteRun::Over(previous) => match flight.try_begin() {
                 None => Err(Notice::from(&AutoTypeError::Busy)),
                 Some(_slot) => type_over(&handle, previous, &c),
@@ -528,13 +570,47 @@ pub fn from_palette<R: Runtime>(app: &AppHandle<R>, run: PaletteRun, c: Candidat
     }
 }
 
-fn type_picked<R: Runtime>(app: &AppHandle<R>, target: &Target, c: &Candidate) -> Result<(), Notice> {
+/// Type `c` into `target` once the palette has handed focus back. `site`:
+/// `c` was matched for that site; the page must still be on it.
+fn type_picked<R: Runtime>(
+    app: &AppHandle<R>,
+    target: &Target,
+    c: &Candidate,
+    site: Option<&str>,
+) -> Result<(), Notice> {
     let vaults = app.try_state::<Vaults>().ok_or_else(|| Notice::code("E_LOCKED"))?;
+    if let Some(site) = site {
+        still_on_site(target, site)?;
+    }
     let options = Options {
         focus_wait: FOCUS_BACK,
         ..Options::default()
     };
     type_candidate(&vaults, target, c, options, Kinds::Logins).map(|_| ())
+}
+
+/// The captured browser's page is still on `site`, read once the app is in
+/// front again (up to [`FOCUS_BACK`]; Windows reads the page through the
+/// focused element). The picker or an unlock may have been open a while,
+/// and on Windows the captured window stays the same across navigations.
+/// Another site, or no readable address in time: `PAGE_CHANGED`, nothing
+/// typed. Typing still checks the field before every key.
+fn still_on_site(target: &Target, site: &str) -> Result<(), Notice> {
+    let start = std::time::Instant::now();
+    loop {
+        if murmurvault_input::focus::frontmost().is_some_and(|f| f.pid == target.info.pid) {
+            let page = target.page_now();
+            match Matching::of(page.browser, page.url.as_deref().map(String::as_str)) {
+                Matching::Site(now) if now.as_str() == site => return Ok(()),
+                Matching::Site(_) => return Err(Notice::code(PAGE_CHANGED)),
+                Matching::Title | Matching::TitleConfirmed => {}
+            }
+        }
+        if start.elapsed() >= FOCUS_BACK {
+            return Err(Notice::code(PAGE_CHANGED));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Wait for `previous` to be in front again, capture its focused field and
@@ -701,6 +777,41 @@ mod tests {
         assert!(Matching::TitleConfirmed.confirm());
         assert!(!Matching::Title.confirm());
         assert!(!site("github.com").confirm());
+    }
+
+    #[test]
+    fn after_an_unlock_the_page_read_now_wins_unless_its_address_is_unreadable() {
+        // Windows: the palette has the focus, so the address can't be read
+        // now; the chord's site stands (and is checked before typing).
+        assert_eq!(
+            Matching::after_unlock(&site("github.com"), Matching::TitleConfirmed),
+            site("github.com")
+        );
+        // The page moved to another site during the unlock.
+        assert_eq!(
+            Matching::after_unlock(&site("github.com"), site("evil.example")),
+            site("evil.example")
+        );
+        // An unreadable address at the chord never becomes trusted later,
+        // and a title match never becomes a site.
+        assert_eq!(
+            Matching::after_unlock(&Matching::TitleConfirmed, Matching::TitleConfirmed),
+            Matching::TitleConfirmed
+        );
+        assert_eq!(
+            Matching::after_unlock(&Matching::Title, site("github.com")),
+            site("github.com")
+        );
+        assert_eq!(
+            Matching::after_unlock(&site("github.com"), Matching::Title),
+            Matching::Title
+        );
+        assert_eq!(
+            site("github.com").site().as_deref().map(String::as_str),
+            Some("github.com")
+        );
+        assert_eq!(Matching::TitleConfirmed.site(), None);
+        assert_eq!(Matching::Title.site(), None);
     }
 
     #[test]

@@ -521,20 +521,44 @@ impl Target {
 /// call itself "github.com — Sign in").
 #[derive(Default)]
 pub struct Page {
-    /// The target app is a known web browser ([`is_browser_bundle`],
-    /// [`is_browser_exe`]).
+    /// The target shows web content, so its title can't be trusted: a
+    /// known web browser ([`is_browser_bundle`], [`is_browser_exe`]), on
+    /// macOS any app whose field sits in a web area, or an app that could
+    /// not be identified (fails closed).
     pub browser: bool,
     /// In a browser: the address of the frame that holds the focused field,
-    /// as the browser reports it through accessibility. `None`: not a
+    /// as the browser reports it through accessibility. A frame without an
+    /// address of its own (`about:blank`, `about:srcdoc`: it has its
+    /// embedder's origin) gives way to the frame around it; any other
+    /// frame's address is never replaced by an outer one's. `None`: not a
     /// browser, the focus is outside a page (the address bar), or the
-    /// address could not be read. Never an outer frame's address. Never
-    /// logged or sent anywhere by this crate; wiped on drop.
+    /// address could not be read. Never logged or sent anywhere by this
+    /// crate; this copy is wiped on drop (the OS's own copies are not).
     pub url: Option<Zeroizing<String>>,
 }
 
+/// Whether a frame's address is one it has no origin of its own for, so
+/// the frame around it says where it is: `about:blank` and `about:srcdoc`
+/// frames run with their embedder's origin.
+// macOS and Windows only; the rule is unit-tested on every OS.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) fn inherits_origin(url: &str) -> bool {
+    url.trim()
+        .get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("about:"))
+}
+
+/// How far up from the field the page is looked for, and for how long:
+/// the walk asks the browser once or twice per step, and a hung browser
+/// must not hold the auto-type slot.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const MAX_PARENTS: usize = 64;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const PAGE_BUDGET: Duration = Duration::from_millis(1000);
+
 /// Known browsers by bundle id (macOS). Each matches itself and its
 /// channels (`com.google.Chrome.beta`, `com.microsoft.edgemac.Canary`).
-const BROWSER_BUNDLES: [&str; 15] = [
+const BROWSER_BUNDLES: [&str; 24] = [
     "com.apple.Safari",
     "com.apple.SafariTechnologyPreview",
     "com.google.Chrome",
@@ -546,6 +570,15 @@ const BROWSER_BUNDLES: [&str; 15] = [
     "company.thebrowser.Browser",
     "com.operasoftware.Opera",
     "com.operasoftware.OperaGX",
+    "com.operasoftware.OperaNext",
+    "com.operasoftware.OperaDeveloper",
+    "com.duckduckgo.macos.browser",
+    "company.thebrowser.dia",
+    "org.torproject.torbrowser",
+    "net.mullvad.mullvadbrowser",
+    "net.waterfox.waterfox",
+    "io.gitlab.librewolf-community",
+    "org.mozilla.librewolf",
     "com.vivaldi.Vivaldi",
     "org.chromium.Chromium",
     "com.kagi.kagimacOS",
@@ -553,7 +586,8 @@ const BROWSER_BUNDLES: [&str; 15] = [
 ];
 
 /// Whether a macOS bundle id is a known web browser (or one of its
-/// channels). Unknown browsers fall back to title matching.
+/// channels). Others are still treated as browsers when their field sits
+/// in a web area; the list covers their own fields (the address bar).
 // macOS only; the rule is unit-tested on every OS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn is_browser_bundle(id: &str) -> bool {
@@ -567,7 +601,7 @@ pub(crate) fn is_browser_bundle(id: &str) -> bool {
 }
 
 /// Known browsers by executable name (Windows).
-const BROWSER_EXES: [&str; 7] = [
+const BROWSER_EXES: [&str; 12] = [
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",
@@ -575,6 +609,11 @@ const BROWSER_EXES: [&str; 7] = [
     "opera.exe",
     "vivaldi.exe",
     "arc.exe",
+    "chromium.exe",
+    "zen.exe",
+    "librewolf.exe",
+    "waterfox.exe",
+    "duckduckgo.exe",
 ];
 
 /// Whether a Windows executable path is a known web browser (by its file
@@ -1325,6 +1364,8 @@ mod tests {
             "com.brave.Browser.nightly",
             "company.thebrowser.Browser",
             "com.operasoftware.OperaGX",
+            "com.operasoftware.OperaNext",
+            "com.duckduckgo.macos.browser",
             "com.vivaldi.Vivaldi",
             "org.chromium.Chromium",
             "com.kagi.kagimacOS.RC",
@@ -1345,12 +1386,27 @@ mod tests {
     }
 
     #[test]
+    fn only_frames_without_an_origin_of_their_own_defer_to_their_embedder() {
+        assert!(inherits_origin("about:blank"));
+        assert!(inherits_origin("about:srcdoc"));
+        assert!(inherits_origin(" ABOUT:blank#x"));
+        assert!(!inherits_origin("https://evil.example/"));
+        assert!(!inherits_origin("blob:https://evil.example/1"));
+        assert!(!inherits_origin("data:text/html,x"));
+        assert!(!inherits_origin("about"));
+        assert!(!inherits_origin(""));
+    }
+
+    #[test]
     fn browsers_by_exe_name() {
         assert!(is_browser_exe(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
         assert!(is_browser_exe(
             r"C:\Program Files (x86)\Microsoft\Edge\Application\MSEDGE.EXE"
         ));
         assert!(is_browser_exe("firefox.exe"));
+        assert!(is_browser_exe(
+            r"C:\Users\me\AppData\Local\Chromium\Application\chromium.exe"
+        ));
         assert!(!is_browser_exe(r"C:\Windows\notepad.exe"));
         assert!(!is_browser_exe(r"C:\tools\notchrome.exe"));
         assert!(!is_browser_exe(r"C:\chrome.exe\app.exe"));

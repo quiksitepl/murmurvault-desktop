@@ -7,8 +7,9 @@
 //! single-character SendInput (residual race: docs/m0-report.md).
 
 use std::mem::size_of;
+use std::time::Instant;
 
-use windows::core::PWSTR;
+use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL,
@@ -22,7 +23,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationValuePattern,
+    UIA_DocumentControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
@@ -34,7 +36,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use zeroize::Zeroizing;
 
-use super::{is_browser_exe, AbortReason, AutoTypeError, Event, Focus, Page, Platform, Status};
+use super::{
+    inherits_origin, is_browser_exe, AbortReason, AutoTypeError, Event, Focus, Page, Platform, Status, MAX_PARENTS,
+    PAGE_BUDGET,
+};
 
 /// Foreground window and its thread's focused control, as integers so they
 /// can cross threads. `None` when either cannot be read.
@@ -184,15 +189,30 @@ impl Drop for ComGuard {
     }
 }
 
-/// How far up from the field the page is looked for.
-const MAX_PARENTS: usize = 64;
+/// A Document's address (its Value pattern).
+///
+/// # Safety
+/// COM is initialised on this thread.
+unsafe fn value_of(document: &IUIAutomationElement) -> Option<Zeroizing<String>> {
+    // SAFETY: live UIA element; errors come back as `Err`.
+    let value: IUIAutomationValuePattern = unsafe { document.GetCurrentPatternAs(UIA_ValuePatternId) }.ok()?;
+    // SAFETY: as above.
+    let url = Zeroizing::new(unsafe { value.CurrentValue() }.ok()?.to_string());
+    (!url.trim().is_empty()).then_some(url)
+}
+
+/// How long one UI Automation call may wait for the browser.
+const UIA_TIMEOUT_MS: u32 = 500;
 
 /// The address of the page that holds the focused element, through UI
 /// Automation: the focused element must belong to `pid`; the nearest
 /// Document control above it (the frame that holds the field) gives its
-/// Value, which Chromium and Firefox set to the page address. `None` when
-/// the focus is outside a page (the address bar), in another process, or
-/// anything cannot be read; an outer frame is never used instead.
+/// Value, which Chromium and Firefox set to the page address. A frame
+/// without an origin of its own ([`inherits_origin`]) gives way to the
+/// Document around it. `None` when the focus is outside a page (the
+/// address bar), in another process (after an unlock in the palette the
+/// palette has it), or anything cannot be read within [`PAGE_BUDGET`]; an
+/// outer frame's address is never used instead of a frame's own.
 fn document_url(pid: i32) -> Option<Zeroizing<String>> {
     // SAFETY: plain call. S_OK and S_FALSE are balanced by the guard; a
     // thread already in a single-threaded apartment can still use UIA.
@@ -204,6 +224,15 @@ fn document_url(pid: i32) -> Option<Zeroizing<String>> {
     }
     // SAFETY: COM is initialised on this thread.
     let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    if let Ok(timeouts) = automation.cast::<IUIAutomation2>() {
+        // SAFETY: live UIA object. Without them a hung browser blocks for
+        // the default (minutes) while the auto-type slot is held.
+        unsafe {
+            let _ = timeouts.SetConnectionTimeout(UIA_TIMEOUT_MS);
+            let _ = timeouts.SetTransactionTimeout(UIA_TIMEOUT_MS);
+        }
+    }
+    let start = Instant::now();
     // SAFETY: live UIA objects; every call returns an error or an owned
     // interface.
     unsafe {
@@ -213,10 +242,14 @@ fn document_url(pid: i32) -> Option<Zeroizing<String>> {
         }
         let walker = automation.ControlViewWalker().ok()?;
         for _ in 0..MAX_PARENTS {
+            if start.elapsed() >= PAGE_BUDGET {
+                return None;
+            }
             if current.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
-                let value: IUIAutomationValuePattern = current.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
-                let url = Zeroizing::new(value.CurrentValue().ok()?.to_string());
-                return (!url.trim().is_empty()).then_some(url);
+                match value_of(&current) {
+                    Some(url) if inherits_origin(&url) => {}
+                    url => return url,
+                }
             }
             current = walker.GetParentElement(&current).ok()?;
         }
@@ -226,10 +259,11 @@ fn document_url(pid: i32) -> Option<Zeroizing<String>> {
 
 pub fn page(captured: &Captured) -> Page {
     let pid = captured.focus.pid;
+    // An app that can't be identified counts as a browser (fails closed).
     let browser = u32::try_from(pid)
         .ok()
         .and_then(exe_path)
-        .is_some_and(|path| is_browser_exe(&path));
+        .is_none_or(|path| is_browser_exe(&path));
     let url = if browser { document_url(pid) } else { None };
     Page { browser, url }
 }

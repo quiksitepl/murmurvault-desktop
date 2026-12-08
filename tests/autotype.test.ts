@@ -40,16 +40,19 @@ describe("auto-type notices", () => {
 
   it("say why a browser page's match must be chosen", () => {
     expect(noticeMessage(notice("URL_UNKNOWN"))).toBe(
-      "MurmurVault couldn't read this page's address, so it won't type on its own. Choose the login to type.",
+      "MurmurVault couldn't read this page's address. Check that you're on the right site, then choose the login to type.",
     );
     expect(needsPermission(notice("URL_UNKNOWN"))).toBe(false);
+    expect(noticeMessage(notice("PAGE_CHANGED"))).toBe(
+      "The page is no longer on the site this login matched, so nothing was typed. Press the shortcut again.",
+    );
   });
 
   it("are translated", () => {
     setLocale("pl");
     expect(noticeMessage(notice("BUSY"))).toBe("Autowpisywanie już trwa.");
     expect(noticeMessage(notice("URL_UNKNOWN"))).toBe(
-      "MurmurVault nie mógł odczytać adresu tej strony, więc nie wpisze niczego sam. Wybierz login do wpisania.",
+      "MurmurVault nie mógł odczytać adresu tej strony. Sprawdź, czy to właściwa witryna, i wybierz login do wpisania.",
     );
   });
 });
