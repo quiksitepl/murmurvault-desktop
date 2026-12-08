@@ -348,10 +348,20 @@ impl<R: Remote> Syncer<R> {
         F: FnOnce(u64) -> Fut,
         Fut: Future<Output = Result<bool>>,
     {
+        self.flight(slot, true, work).await
+    }
+
+    /// [`Self::single_flight`]; `share` false never takes another run's
+    /// result: the work always runs (after any run in progress).
+    async fn flight<F, Fut>(&self, slot: &Slot, share: bool, work: F) -> Result<bool>
+    where
+        F: FnOnce(u64) -> Fut,
+        Fut: Future<Output = Result<bool>>,
+    {
         let generation = self.session.generation();
         let seen = slot.done.load(Ordering::Acquire);
         let mut last = slot.run.lock().await;
-        if slot.done.load(Ordering::Acquire) != seen {
+        if share && slot.done.load(Ordering::Acquire) != seen {
             if let Some((g, result)) = last.as_ref() {
                 if *g == generation {
                     return result.clone();
@@ -518,6 +528,15 @@ impl<R: Remote> Syncer<R> {
     pub async fn sync(&self, r: VaultRef) -> Result<bool> {
         let slot = self.slot(r);
         self.single_flight(&slot, |generation| self.sync_now(generation, r))
+            .await
+    }
+
+    /// [`Self::sync`] whose request goes out after this call: a sync
+    /// already out when an entry was written may not have its change, so a
+    /// write waits for it and then runs its own.
+    pub async fn sync_fresh(&self, r: VaultRef) -> Result<bool> {
+        let slot = self.slot(r);
+        self.flight(&slot, false, |generation| self.sync_now(generation, r))
             .await
     }
 
@@ -881,6 +900,33 @@ mod tests {
         let (a, b, c) = tokio::join!(s.sync(r), s.sync(r), s.sync(r));
         assert!(a.unwrap() && b.unwrap() && c.unwrap());
         assert_eq!(fake.calls.load(Ordering::SeqCst) - before, 1);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_sync_after_a_write_never_takes_an_older_answer() {
+        let fake = Arc::new(Fake::default());
+        *fake.vaults.lock().unwrap() = vec![Ok(vec![vault(1, 0)])];
+        *fake.team.lock().unwrap() = vec![Err(not_found())];
+        *fake.syncs.lock().unwrap() = vec![
+            Ok(vsync(vault(1, 0), vec![soft(1, "a")], vec![1], "c1")),
+            Ok(vsync(vault(1, 0), vec![soft(2, "b")], vec![1, 2], "c2")),
+        ];
+        let (s, _) = syncer(&fake);
+        s.refresh_lists().await.unwrap();
+        let before = fake.calls.load(Ordering::SeqCst);
+        *fake.delay.lock().unwrap() = Some(Duration::from_millis(100));
+        let r = VaultRef::private(1);
+        // A sync was already out when the write landed: the write's own
+        // sync waits for it, then asks again.
+        let (old, fresh) = tokio::join!(s.sync(r), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            s.sync_fresh(r).await
+        });
+        assert!(old.unwrap() && fresh.unwrap());
+        assert_eq!(fake.calls.load(Ordering::SeqCst) - before, 2);
+        assert_eq!(*fake.since.lock().unwrap(), vec![None, Some("c1".to_string())]);
+        let ids: Vec<u64> = s.cache().secrets(r).unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![2, 1]);
     }
 
     #[tokio::test]

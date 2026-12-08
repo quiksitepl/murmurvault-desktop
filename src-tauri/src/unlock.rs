@@ -348,6 +348,23 @@ pub async fn vault_unlock_passphrase(
     install(&vaults, vault, &admitted, snap, derive, same_passphrase_terms).await
 }
 
+/// Confirm the person with the vault's passphrase before a delete (plan
+/// Q15): Argon2id with the stored params, one derivation at a time like an
+/// unlock. The key it gives is returned for the caller to compare with the
+/// resident one; nothing is installed.
+pub(crate) async fn confirm_with_passphrase(
+    state: VaultState,
+    passphrase: SecretString,
+) -> Result<LockedKey, CommandError> {
+    let _one = DERIVING.acquire().await.map_err(|_| locked())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        keyring::derive_with_passphrase(&state, passphrase.expose().as_bytes())
+    })
+    .await
+    .map_err(|_| CommandError::from(UnlockError::Crypto))?
+    .map_err(CommandError::from)
+}
+
 /// What a passkey unlock with `credential` depends on: the verifier and
 /// that passkey's wrap (salt and wrapped key).
 fn passkey_terms<'a>(state: &'a VaultState, credential: &str) -> (&'a str, Option<(&'a str, &'a str)>) {

@@ -7,7 +7,7 @@
 
 use murmurvault_client::types::{ApiSecret, SecretPayload, VaultRef, VaultState};
 use murmurvault_core::keys::Key32;
-use murmurvault_core::record::{SecretString, SoftRecord, TopMeta};
+use murmurvault_core::record::{RecordDoc, SecretString, SoftRecord, TopMeta};
 use murmurvault_core::team::{self, EntryKeys, MemberScope, TeamKeyContext};
 use murmurvault_core::{private, Cipher, CryptoError};
 use serde::Serialize;
@@ -15,6 +15,23 @@ use serde::Serialize;
 /// The secret types the web knows. Rows of any other type are skipped
 /// (like the web and mobile).
 pub const SECRET_TYPES: [&str; 4] = ["api_key", "login", "recovery_codes", "secure_note"];
+
+/// The fields of each secret type, in the web's order (murmurvault
+/// `resources/js/vault/secretTypes.ts`), and whether the web masks them.
+pub fn fields_of(kind: &str) -> &'static [(&'static str, bool)] {
+    match kind {
+        "api_key" => &[("value", true), ("notes", false)],
+        "login" => &[
+            ("username", false),
+            ("password", true),
+            ("url", false),
+            ("notes", false),
+        ],
+        "recovery_codes" => &[("codes", true)],
+        "secure_note" => &[("body", true)],
+        _ => &[],
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,14 +138,14 @@ impl<'a> Opener<'a> {
         Ok(Opener::Team(opened?))
     }
 
-    fn cipher(c: &murmurvault_client::types::CipherDto) -> Cipher {
+    pub(crate) fn cipher(c: &murmurvault_client::types::CipherDto) -> Cipher {
         Cipher {
             ct: c.ct.clone(),
             nonce: c.nonce.clone(),
         }
     }
 
-    fn data_key(ctx: &TeamKeyContext, row: &ApiSecret) -> Result<Key32, CryptoError> {
+    pub(crate) fn data_key(ctx: &TeamKeyContext, row: &ApiSecret) -> Result<Key32, CryptoError> {
         team::secret_key_for(
             ctx,
             EntryKeys {
@@ -164,6 +181,29 @@ impl<'a> Opener<'a> {
                 let dek = Self::data_key(ctx, row)?;
                 team::open_top_meta(&dek, ctx.vault_id, &row.uid, &Self::cipher(meta))
             }
+        }
+    }
+
+    /// A row's record as an edit reads it (soft: the whole record; top:
+    /// the meta), every key kept and nothing repaired
+    /// ([`murmurvault_core::record::parse_doc`]).
+    pub fn open_doc(&self, row: &ApiSecret) -> Result<RecordDoc, CryptoError> {
+        match (&row.payload, self) {
+            (SecretPayload::Soft(c), Self::Private(k)) if row.tier == "soft" => {
+                private::open_soft_doc(k, &row.uid, &Self::cipher(c))
+            }
+            (SecretPayload::Soft(c), Self::Team(ctx)) if row.tier == "soft" => {
+                let dek = Self::data_key(ctx, row)?;
+                team::open_soft_doc(&dek, ctx.vault_id, &row.uid, &Self::cipher(c))
+            }
+            (SecretPayload::Top { meta, .. }, Self::Private(k)) if row.tier == "top" => {
+                private::open_top_meta_doc(k, &row.uid, &Self::cipher(meta))
+            }
+            (SecretPayload::Top { meta, .. }, Self::Team(ctx)) if row.tier == "top" => {
+                let dek = Self::data_key(ctx, row)?;
+                team::open_top_meta_doc(&dek, ctx.vault_id, &row.uid, &Self::cipher(meta))
+            }
+            _ => Err(CryptoError::Record),
         }
     }
 
@@ -214,6 +254,19 @@ impl<'a> Opener<'a> {
 pub fn row_revision(row: &ApiSecret) -> String {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(row).unwrap_or_default();
+    Sha256::digest(&bytes)[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// An opaque revision of a row's content only (tier and ciphertext), not
+/// its keys: an edit checks this, so a key or grant change made meanwhile
+/// (a rekey, access given or removed) doesn't refuse it; the edit is built
+/// over the row's current keys.
+pub fn content_revision(row: &ApiSecret) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&(&row.tier, &row.payload)).unwrap_or_default();
     Sha256::digest(&bytes)[..16]
         .iter()
         .map(|b| format!("{b:02x}"))

@@ -23,7 +23,7 @@ use crate::aead::{self, Cipher};
 use crate::encoding::{from_b64, from_b64_array, to_b64};
 use crate::kdf::kdf_derive;
 use crate::keys::{Key32, KEY_LEN};
-use crate::record::{self, Fields, SoftRecord, TopMeta};
+use crate::record::{self, Fields, RecordDoc, SoftRecord, TopMeta};
 use crate::{CryptoError, Result};
 
 pub const TEAM_FORMAT: &str = "t1";
@@ -381,6 +381,61 @@ pub fn open_soft(data_key: &Key32, vault_id: u64, uid: &str, payload: &Cipher) -
 pub fn open_top_meta(data_key: &Key32, vault_id: u64, uid: &str, meta: &Cipher) -> Result<TopMeta> {
     let plaintext = aead::decrypt(data_key, meta, Some(&aad::top_meta(vault_id, uid)))?;
     record::parse(&plaintext)
+}
+
+/// [`open_soft`] for an edit: every key kept, nothing repaired
+/// ([`record::parse_doc`]).
+pub fn open_soft_doc(data_key: &Key32, vault_id: u64, uid: &str, payload: &Cipher) -> Result<RecordDoc> {
+    let plaintext = aead::decrypt(data_key, payload, Some(&aad::soft(vault_id, uid)))?;
+    record::parse_doc(&plaintext)
+}
+
+/// [`open_top_meta`] for a rename: every key kept, nothing repaired.
+pub fn open_top_meta_doc(data_key: &Key32, vault_id: u64, uid: &str, meta: &Cipher) -> Result<RecordDoc> {
+    let plaintext = aead::decrypt(data_key, meta, Some(&aad::top_meta(vault_id, uid)))?;
+    record::parse_doc(&plaintext)
+}
+
+/// Web `sealRecord(dek, record, teamAad.soft(vaultId, uid))`: a soft
+/// entry's payload under its data key, from already-serialised JSON.
+pub fn seal_soft<R: RngCore + CryptoRng>(
+    rng: &mut R,
+    data_key: &Key32,
+    vault_id: u64,
+    uid: &str,
+    json: &[u8],
+) -> Cipher {
+    aead::encrypt(rng, data_key, json, Some(&aad::soft(vault_id, uid)))
+}
+
+/// Web `sealRecord(dek, meta, teamAad.topMeta(vaultId, uid))`: a top
+/// entry's renamed meta under its data key.
+pub fn seal_top_meta<R: RngCore + CryptoRng>(
+    rng: &mut R,
+    data_key: &Key32,
+    vault_id: u64,
+    uid: &str,
+    json: &[u8],
+) -> Cipher {
+    aead::encrypt(rng, data_key, json, Some(&aad::top_meta(vault_id, uid)))
+}
+
+/// Web `wrapKey(vaultKey, dek, teamAad.key(vaultId, uid, keyVersion))`: an
+/// entry's data key for every entire-vault member (`key_wrapped`).
+pub fn wrap_data_key<R: RngCore + CryptoRng>(
+    rng: &mut R,
+    vault_key: &Key32,
+    data_key: &Key32,
+    vault_id: u64,
+    uid: &str,
+    key_version: u64,
+) -> String {
+    aead::wrap(
+        rng,
+        vault_key,
+        data_key.expose(),
+        Some(&aad::key(vault_id, uid, key_version)),
+    )
 }
 
 /// Web `openVaultTopKey(topSeed, vault)`.

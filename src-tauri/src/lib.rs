@@ -24,6 +24,7 @@ mod shortcuts;
 mod unlock;
 mod updates;
 mod vaults;
+mod writes;
 
 use std::sync::Mutex;
 
@@ -138,6 +139,11 @@ pub fn run() {
         entries::vault_entry_copy,
         entries::vault_entry_autotype,
         entries::vault_entry_open_url,
+        writes::vault_entry_edit_form,
+        writes::vault_entry_new_uid,
+        writes::vault_entry_create,
+        writes::vault_entry_update,
+        writes::vault_entry_delete,
         palette::palette_state,
         palette::palette_search,
         palette::palette_autotype,
@@ -185,6 +191,11 @@ pub fn run() {
         entries::vault_entry_copy,
         entries::vault_entry_autotype,
         entries::vault_entry_open_url,
+        writes::vault_entry_edit_form,
+        writes::vault_entry_new_uid,
+        writes::vault_entry_create,
+        writes::vault_entry_update,
+        writes::vault_entry_delete,
         palette::palette_state,
         palette::palette_search,
         palette::palette_autotype,

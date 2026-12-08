@@ -64,6 +64,16 @@ const MESSAGES: Record<string, () => string> = {
   E_QUICK_STALE: () =>
     t("This vault changed since quick unlock was set up. Unlock another way and turn it on again."),
   E_QUICK_FAILED: () => t("Quick unlock failed. Try again or use your passphrase."),
+  E_TEAM_KEYS_CHANGED: () =>
+    t("The vault keys or who can access this entry changed. The vault was reloaded; try again."),
+  E_TEAM_NOT_ALLOWED: () => t("Your access to this team vault does not allow that."),
+  E_TEAM_NO_VAULT_KEY: () => t("Only people with access to the entire vault can do this."),
+  E_TEAM_NO_ENTRY_KEY: () => t("You have no key for this entry."),
+  E_RECORD_UNSUPPORTED: () => t("This entry has content the app can't edit safely. Edit it on the web."),
+  E_TOO_LONG: () => t("This is too long to save. Shorten it."),
+  E_NAME_REQUIRED: () => t("Give the secret a name."),
+  E_SAVED_OTHER_TYPE: () => t("An earlier try already saved this secret, as another type. Close the form to see it."),
+  E_VALIDATION: () => t("The app could not prepare this secret for saving. Nothing was sent."),
 };
 
 /** Human text for any thrown value; null for a cancelled sign-in. */

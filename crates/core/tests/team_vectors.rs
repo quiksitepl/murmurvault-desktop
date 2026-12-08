@@ -263,6 +263,9 @@ fn decrypts_every_entry_through_both_access_paths() {
             let record = team::open_soft(&via_vault_key, vault_id, uid, &cipher(&x["payload"])).unwrap();
             let expected: SoftRecord = serde_json::from_value(x["expected"].clone()).unwrap();
             assert_eq!(record, expected);
+            // An edit's read: the same record, every key kept.
+            let doc = team::open_soft_doc(&via_vault_key, vault_id, uid, &cipher(&x["payload"])).unwrap();
+            assert_eq!(serde_json::to_value(&doc).unwrap(), x["expected"]);
             // Neither the private-vault AAD nor another team tier opens it.
             let private_aad = murmurvault_core::private::aad_for(uid, murmurvault_core::private::Tier::Soft);
             assert_eq!(
@@ -283,6 +286,8 @@ fn decrypts_every_entry_through_both_access_paths() {
             let meta = team::open_top_meta(&via_vault_key, vault_id, uid, &cipher(&x["payload"]["meta"])).unwrap();
             let expected: TopMeta = serde_json::from_value(x["expected"].clone()).unwrap();
             assert_eq!(meta, expected);
+            let doc = team::open_top_meta_doc(&via_vault_key, vault_id, uid, &cipher(&x["payload"]["meta"])).unwrap();
+            assert_eq!(serde_json::to_value(&doc).unwrap(), x["expected"]);
         }
     }
 }
@@ -468,8 +473,9 @@ fn reproduces_the_web_generator_byte_for_byte() {
             "uid": soft_uid,
             "tier": "soft",
             "key_version": KEY_VERSION,
-            "payload": seal_record(&mut rng, &soft_dek, &soft["expected"], aad::soft(vault_id, &soft_uid)),
-            "key_wrapped": aead::wrap(&mut rng, &vault_key, soft_dek.expose(), Some(&aad::key(vault_id, &soft_uid, KEY_VERSION))),
+            // The desktop's own write helpers, so they are held to the web's bytes too.
+            "payload": team::seal_soft(&mut rng, &soft_dek, vault_id, &soft_uid, js_stringify(&soft["expected"]).as_bytes()),
+            "key_wrapped": team::wrap_data_key(&mut rng, &vault_key, &soft_dek, vault_id, &soft_uid, KEY_VERSION),
             "top_key_wrapped": null,
             "key_sealed": team::seal_key(&mut rng, &soft_dek, &context::secret(vault_id, &soft_uid), &box_pk).unwrap(),
             "top_key_sealed": null,
@@ -481,7 +487,7 @@ fn reproduces_the_web_generator_byte_for_byte() {
             "tier": "top",
             "key_version": KEY_VERSION,
             "payload": {
-                "meta": seal_record(&mut rng, &top_dek, &top["expected"], aad::top_meta(vault_id, &top_uid)),
+                "meta": team::seal_top_meta(&mut rng, &top_dek, vault_id, &top_uid, js_stringify(&top["expected"]).as_bytes()),
                 "value": seal_record(&mut rng, &top_value_key, &top["expected_value"], aad::top_value(vault_id, &top_uid)),
             },
             "key_wrapped": aead::wrap(&mut rng, &vault_key, top_dek.expose(), Some(&aad::key(vault_id, &top_uid, KEY_VERSION))),

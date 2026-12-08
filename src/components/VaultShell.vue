@@ -13,7 +13,10 @@ import Button from "../ui/Button.vue";
 import Icon from "../ui/Icon.vue";
 import TextInput from "../ui/TextInput.vue";
 import AppSidebar from "./AppSidebar.vue";
+import DeleteEntryDialog from "./DeleteEntryDialog.vue";
 import EntryDetail from "./EntryDetail.vue";
+import EntryEditor from "./EntryEditor.vue";
+import type { Item } from "../lib/unlock";
 
 const props = defineProps<{ status: SessionStatus; probe: boolean }>();
 const emit = defineEmits<{ probe: [] }>();
@@ -117,6 +120,76 @@ useInAppShortcuts((action) => {
   return detail.value?.run(action) ?? false;
 });
 
+// Writes (plan Q23): what the vault lets this person do. Always everything
+// in a Private vault; the server's `team.can` in a team one (it checks again).
+const summaryOf = (r: VaultRef) => shell.allVaults.value.find((v) => sameVault(v, r)) ?? null;
+const may = (r: VaultRef, what: "create" | "edit" | "delete") => {
+  const v = summaryOf(r);
+  if (!v) return false;
+  return v.kind === "private" || !!v.team?.can?.[what];
+};
+const canCreate = computed(() => isOpen.value && selected.value !== null && may(selected.value, "create"));
+
+/** The editor in the detail column: a new entry, or an edit of one. */
+const editor = ref<{ vault: VaultRef; item: Item | null } | null>(null);
+const editorView = ref<InstanceType<typeof EntryEditor> | null>(null);
+/** The entry whose delete is being confirmed. */
+const deleting = ref<{ vault: VaultRef; item: Item } | null>(null);
+const notice = ref<string | null>(null);
+
+/** Run `next` once the open editor (if any) is left: it asks first when something was typed. */
+const leaveEditor = (next: () => void) => {
+  if (!editor.value || !editorView.value) {
+    editor.value = null;
+    return next();
+  }
+  editorView.value.confirmLeave(() => {
+    editor.value = null;
+    next();
+  });
+};
+const selectVault = (r: VaultRef) => leaveEditor(() => shell.select(r));
+const openRow = (vault: VaultRef, id: number) => leaveEditor(() => shell.openItem(vault, id));
+const newEntry = () => {
+  const r = selected.value;
+  if (!r || !canCreate.value) return;
+  leaveEditor(() => {
+    notice.value = null;
+    editor.value = { vault: { kind: r.kind, id: r.id }, item: null };
+  });
+};
+const editEntry = () => {
+  const shown = shownItem.value;
+  if (!shown || !may(shown.vault, "edit")) return;
+  notice.value = null;
+  editor.value = { vault: shown.vault, item: shown.item };
+};
+const onSaved = (id: number, synced: boolean) => {
+  const vault = editor.value?.vault;
+  editor.value = null;
+  if (!vault) return;
+  shell.openItem(vault, id);
+  // Not synced since (offline meanwhile): it shows once the next sync lands.
+  // Synced: the list re-reads on the sync's event and shows it.
+  if (!synced && !shownItem.value) notice.value = t("Saved. It shows here once the vault has synced.");
+};
+const onDeleted = () => {
+  deleting.value = null;
+  shell.clearItem();
+};
+// A vault that locks takes its editor and delete question with it: the
+// typed values go, and nothing is saved or deleted under a later unlock.
+watch(
+  () => shell.unlocked.value,
+  () => {
+    if (editor.value && !shell.isUnlocked(editor.value.vault)) editor.value = null;
+    if (deleting.value && !shell.isUnlocked(deleting.value.vault)) deleting.value = null;
+  },
+);
+watch(shownItem, (s) => {
+  if (s) notice.value = null;
+});
+
 // Any input in the window while a vault is open keeps it unlocked.
 const onActivity = () => touch(isOpen.value ? selected.value : null);
 </script>
@@ -133,7 +206,7 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
       :unlocked="unlocked"
       :me="status.me"
       :probe="probe"
-      @select="shell.select"
+      @select="selectVault"
       @lock-all="shell.lockAll"
       @sign-out="guard(signOut)"
       @manage-on-web="guard(() => openWeb({ page: 'home' }))"
@@ -164,6 +237,17 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
             {{ t("Team vault") }} · {{ current.team.ownerName }}
           </p>
         </div>
+        <Button
+          v-if="canCreate"
+          variant="ghost"
+          size="icon"
+          data-test="new-entry"
+          :title="t('New secret')"
+          :aria-label="t('New secret')"
+          @click="newEntry"
+        >
+          <Icon name="plus" />
+        </Button>
         <Button
           v-if="!pending"
           variant="ghost"
@@ -294,7 +378,7 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
               data-test="item-row"
               class="flex w-full items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-accent"
               :class="isShown(r.vault, r.item.id) ? 'bg-accent' : ''"
-              @click="shell.openItem(r.vault, r.item.id)"
+              @click="openRow(r.vault, r.item.id)"
             >
               <Icon :name="typeOf(r.item.type).icon" class="text-muted-foreground" />
               <span class="min-w-0 flex-1">
@@ -357,18 +441,45 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
 
     <!-- Detail column -->
     <section class="min-w-0 overflow-y-auto p-6" data-test="detail">
+      <EntryEditor
+        v-if="editor"
+        ref="editorView"
+        :key="`${editor.vault.kind}:${editor.vault.id}:${shell.unlockCount(editor.vault)}:${editor.item?.id ?? 'new'}:${editor.item?.revision ?? ''}`"
+        :vault="editor.vault"
+        :item="editor.item"
+        @saved="onSaved"
+        @close="editor = null"
+      />
       <EntryDetail
-        v-if="shownItem"
+        v-else-if="shownItem"
         ref="detail"
         :key="`${shownItem.vault.kind}:${shownItem.vault.id}:${shownItem.item.id}:${shownItem.item.revision}:${shell.unlockCount(shownItem.vault)}`"
         :vault="shownItem.vault"
         :item="shownItem.item"
         :vault-name="shell.vaultName(shownItem.vault)"
         :updated="formatDate(shownItem.item.updatedAt)"
+        :can-edit="may(shownItem.vault, 'edit')"
+        :can-delete="may(shownItem.vault, 'delete')"
+        @edit="editEntry"
+        @delete="deleting = { vault: shownItem.vault, item: shownItem.item }"
       />
+      <p v-else-if="notice" class="mt-24 text-center text-muted-foreground" role="status" data-test="saved-notice">
+        {{ notice }}
+      </p>
       <p v-else class="mt-24 text-center text-muted-foreground">
         {{ isOpen ? t("Select an entry to see its details.") : "" }}
       </p>
     </section>
+
+    <DeleteEntryDialog
+      v-if="deleting"
+      :key="`${deleting.vault.kind}:${deleting.vault.id}:${deleting.item.id}:${shell.unlockCount(deleting.vault)}`"
+      :vault="deleting.vault"
+      :item="deleting.item"
+      :team="deleting.vault.kind === 'team'"
+      :quick-method="shell.quickOn(deleting.vault) && quickAvailable ? quickMethod : null"
+      @deleted="onDeleted"
+      @close="deleting = null"
+    />
   </div>
 </template>

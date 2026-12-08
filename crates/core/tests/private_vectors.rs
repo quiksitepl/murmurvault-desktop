@@ -188,6 +188,9 @@ fn soft_payloads_decrypt_under_mk_with_uid_soft_aad() {
             serde_json::to_value(&record).unwrap(),
             c["expected"]["plaintext"]["json"]
         );
+        // An edit's read: the same record, every key kept.
+        let doc = private::open_soft_doc(&mk, uid, &payload).unwrap();
+        assert_eq!(serde_json::to_value(&doc).unwrap(), c["expected"]["plaintext"]["json"]);
 
         assert_eq!(
             aead::decrypt(&mk, &payload, Some(&aad_for(uid, Tier::Top))).unwrap_err(),
@@ -223,6 +226,10 @@ fn top_meta_under_mk_and_value_under_tk_with_uid_top_aad() {
         let expected_value: Fields =
             serde_json::from_value(c["expected"]["value"]["plaintext"]["json"].clone()).unwrap();
         assert_eq!(private::open_top_meta(&mk, uid, &meta).unwrap(), expected_meta);
+        assert_eq!(
+            serde_json::to_value(private::open_top_meta_doc(&mk, uid, &meta).unwrap()).unwrap(),
+            c["expected"]["meta"]["plaintext"]["json"]
+        );
         assert_eq!(private::open_top_value(&tk, uid, &value).unwrap(), expected_value);
 
         assert!(aead::decrypt(&mk, &value, Some(&aad)).is_err());
