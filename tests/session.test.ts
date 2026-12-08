@@ -15,6 +15,7 @@ import App from "../src/App.vue";
 import SignInView from "../src/components/SignInView.vue";
 import { locale, setLocale as setUiLocale } from "../src/lib/i18n";
 import { isCommandError, openWeb, setLocale, signIn, type SessionStatus } from "../src/lib/session";
+import { pickedLocale } from "../src/lib/settings";
 
 const signedOut: SessionStatus = {
   revision: 1,
@@ -42,6 +43,7 @@ beforeEach(() => {
   invoke.mockReset();
   listeners.clear();
   setUiLocale("en");
+  pickedLocale.value = null;
 });
 
 /** A backend that answers the shell's startup reads. */

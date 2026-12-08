@@ -18,6 +18,35 @@ pub struct Me {
     pub features: Vec<String>,
 }
 
+/// SecurityEventResource: one row of the account's activity trail. Labels
+/// are the client's job; `event` is a stable machine name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecurityEvent {
+    pub id: u64,
+    pub event: String,
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub meta: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+/// A page of `security-activity` (Laravel's paginator, 20 per page).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ActivityPage {
+    pub data: Vec<SecurityEvent>,
+    pub meta: PageMeta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct PageMeta {
+    pub current_page: u32,
+    pub last_page: u32,
+}
+
 /// MobileDeviceResource (desktop tokens use the same resource).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Device {

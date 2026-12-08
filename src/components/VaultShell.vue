@@ -16,6 +16,7 @@ import AppSidebar from "./AppSidebar.vue";
 import DeleteEntryDialog from "./DeleteEntryDialog.vue";
 import EntryDetail from "./EntryDetail.vue";
 import EntryEditor from "./EntryEditor.vue";
+import SettingsView from "./SettingsView.vue";
 import type { Item } from "../lib/unlock";
 
 const props = defineProps<{ status: SessionStatus; probe: boolean }>();
@@ -148,7 +149,14 @@ const leaveEditor = (next: () => void) => {
     next();
   });
 };
-const selectVault = (r: VaultRef) => leaveEditor(() => shell.select(r));
+/** The vaults (list and entry) or Settings, in the two columns right of the sidebar. */
+const page = ref<"vaults" | "settings">("vaults");
+const selectVault = (r: VaultRef) =>
+  leaveEditor(() => {
+    page.value = "vaults";
+    shell.select(r);
+  });
+const openSettings = () => leaveEditor(() => (page.value = "settings"));
 const openRow = (vault: VaultRef, id: number) => leaveEditor(() => shell.openItem(vault, id));
 const newEntry = () => {
   const r = selected.value;
@@ -206,7 +214,9 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
       :unlocked="unlocked"
       :me="status.me"
       :probe="probe"
+      :settings-open="page === 'settings'"
       @select="selectVault"
+      @settings="openSettings"
       @lock-all="shell.lockAll"
       @sign-out="guard(signOut)"
       @manage-on-web="guard(() => openWeb({ page: 'home' }))"
@@ -214,6 +224,7 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
       @probe="emit('probe')"
     />
 
+    <template v-if="page === 'vaults'">
     <!-- List column -->
     <section class="flex min-h-0 flex-col border-r border-border">
       <div
@@ -469,6 +480,10 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
       <p v-else class="mt-24 text-center text-muted-foreground">
         {{ isOpen ? t("Select an entry to see its details.") : "" }}
       </p>
+    </section>
+    </template>
+    <section v-else class="col-span-2 min-w-0 overflow-y-auto p-6" data-test="settings-page">
+      <SettingsView :me="status.me" :shell="shell" />
     </section>
 
     <DeleteEntryDialog

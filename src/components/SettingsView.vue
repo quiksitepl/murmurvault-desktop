@@ -1,0 +1,309 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { errorMessage } from "../lib/errors";
+import { LOCALES, type Locale, locale, setLocale, t } from "../lib/i18n";
+import { type Me, openWeb, signOut } from "../lib/session";
+import {
+  accountSetLocale,
+  type LaunchAtLogin,
+  pickedLocale,
+  settingsGet,
+  settingsOpenLoginItems,
+  settingsSetClipboard,
+  settingsSetLaunchAtLogin,
+} from "../lib/settings";
+import type { useVaultShell } from "../lib/vaultShell";
+import type { VaultRef, VaultSummary } from "../lib/vaults";
+import Button from "../ui/Button.vue";
+import Icon from "../ui/Icon.vue";
+import SecurityActivity from "./SecurityActivity.vue";
+import ShortcutsDialog from "./ShortcutsDialog.vue";
+
+/**
+ * Settings (plan Q23): the account, security activity, language, clipboard, shortcuts, quick unlock
+ * per vault, launch at login, links to the web, sign out. Management the API doesn't have opens the
+ * web (Q1).
+ */
+const props = defineProps<{ me: Me | null; shell: ReturnType<typeof useVaultShell> }>();
+
+const page = ref<"settings" | "activity">("settings");
+const error = ref<string | null>(null);
+const showShortcuts = ref(false);
+
+const guard = async (fn: () => Promise<unknown>) => {
+  error.value = null;
+  try {
+    await fn();
+  } catch (e) {
+    error.value = errorMessage(e);
+  }
+};
+
+// Language: switched here at once; the account gets it too (the server's emails follow).
+const LOCALE_NAMES: Record<Locale, string> = { en: "English", pl: "Polski", de: "Deutsch" };
+const localeNotSynced = ref(false);
+const chooseLocale = async (l: Locale) => {
+  pickedLocale.value = l;
+  setLocale(l);
+  localeNotSynced.value = false;
+  try {
+    const { synced } = await accountSetLocale(l);
+    // A newer choice may have been made meanwhile: it reports for itself.
+    if (pickedLocale.value === l) localeNotSynced.value = !synced;
+  } catch (e) {
+    if (pickedLocale.value === l) error.value = errorMessage(e);
+  }
+};
+
+// Clipboard (plan Q16).
+const clipboardSecs = ref<number | null>(null);
+const clipboardChoices = ref<number[]>([]);
+const clipboardLabel = (secs: number) => {
+  switch (secs) {
+    case 0:
+      return t("Never (until the vault locks)");
+    case 10:
+      return t("After 10 seconds");
+    case 30:
+      return t("After 30 seconds");
+    case 60:
+      return t("After 1 minute");
+    case 120:
+      return t("After 2 minutes");
+    default:
+      return `${secs} s`;
+  }
+};
+const chooseClipboard = (secs: number) =>
+  guard(async () => {
+    const before = clipboardSecs.value;
+    clipboardSecs.value = secs;
+    try {
+      await settingsSetClipboard(secs);
+    } catch (e) {
+      clipboardSecs.value = before;
+      throw e;
+    }
+  });
+
+// Launch at login (default off).
+const launch = ref<LaunchAtLogin | null>(null);
+const launchBusy = ref(false);
+const toggleLaunch = async () => {
+  if (launchBusy.value || launch.value === null) return;
+  launchBusy.value = true;
+  await guard(async () => {
+    launch.value = await settingsSetLaunchAtLogin(launch.value === "off");
+  });
+  launchBusy.value = false;
+};
+
+onMounted(() =>
+  guard(async () => {
+    const s = await settingsGet();
+    clipboardSecs.value = s.clipboardClearSecs;
+    clipboardChoices.value = s.clipboardChoices;
+    launch.value = s.launchAtLogin;
+    // Still on its way since an earlier visit.
+    if (s.localeUnsynced) localeNotSynced.value = true;
+  }),
+);
+
+// Quick unlock per vault: on only from an unlocked vault (it needs the vault's key), off any time.
+const quickMethod = computed(() =>
+  props.shell.quick.value?.method === "windowsHello" ? "Windows Hello" : "Touch ID",
+);
+/** Vaults that can be opened: Private, and team memberships that are active. */
+const openable = computed<VaultSummary[]>(() =>
+  props.shell.allVaults.value.filter((v) => !v.team || v.team.status !== "pending"),
+);
+const quickOn = (v: VaultRef) => props.shell.quickOn(v);
+const enableQuick = (v: VaultSummary) =>
+  props.shell.enableQuickFor(
+    { kind: v.kind, id: v.id },
+    t("turn on :method for the vault “:name”", { method: quickMethod.value, name: v.name }),
+  );
+const disableQuick = (v: VaultSummary) => props.shell.disableQuickFor({ kind: v.kind, id: v.id });
+
+// Security activity: a vault with quick unlock on and usable confirms with it.
+const activityQuick = computed(() => {
+  if (!props.shell.quickAvailable.value) return null;
+  const v = openable.value.find((x) => quickOn(x));
+  return v ? { vault: { kind: v.kind, id: v.id } as VaultRef, method: quickMethod.value } : null;
+});
+const vaultKey = (v: VaultRef) => `${v.kind}:${v.id}`;
+
+const signingOut = ref(false);
+const doSignOut = async () => {
+  if (signingOut.value) return;
+  signingOut.value = true;
+  await guard(signOut);
+  signingOut.value = false;
+};
+</script>
+
+<template>
+  <SecurityActivity
+    v-if="page === 'activity'"
+    :vaults="openable"
+    :quick="activityQuick"
+    @back="page = 'settings'"
+  />
+  <div v-else class="mx-auto max-w-2xl space-y-6" data-test="settings">
+    <h1 class="text-lg font-semibold">{{ t("Settings") }}</h1>
+    <p v-if="error" class="rounded-md bg-destructive/10 p-3 text-sm text-destructive" role="alert" data-test="settings-error">
+      {{ error }}
+    </p>
+
+    <!-- Account -->
+    <section class="space-y-2">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Account") }}</h2>
+      <div class="space-y-3 rounded-lg border border-border p-4">
+        <div>
+          <div class="font-medium">{{ me?.name }}</div>
+          <div class="text-sm text-muted-foreground">{{ me?.email }}</div>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" data-test="open-activity" @click="page = 'activity'">
+            <Icon name="shield" />
+            {{ t("Security activity") }}
+          </Button>
+          <Button variant="ghost" size="sm" @click="guard(() => openWeb({ page: 'settingsAuthentication' }))">
+            <Icon name="external" />
+            {{ t("Not you? Review signed-in devices on the web") }}
+          </Button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Language -->
+    <section class="space-y-2">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Language") }}</h2>
+      <div class="flex gap-2" role="radiogroup" :aria-label="t('Language')">
+        <button
+          v-for="l in LOCALES"
+          :key="l"
+          type="button"
+          role="radio"
+          :aria-checked="l === locale"
+          :data-test="`locale-${l}`"
+          class="h-9 flex-1 rounded-md border border-border text-sm font-medium"
+          :class="l === locale ? 'bg-primary text-primary-foreground' : 'hover:bg-accent'"
+          @click="chooseLocale(l)"
+        >
+          {{ LOCALE_NAMES[l] }}
+        </button>
+      </div>
+      <p v-if="localeNotSynced" class="text-sm text-warning" data-test="locale-not-synced">
+        {{ t("Saved on this computer. Emails keep the old language until you are online.") }}
+      </p>
+    </section>
+
+    <!-- Clipboard -->
+    <section class="space-y-2">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Clipboard") }}</h2>
+      <label class="block space-y-1 text-sm">
+        <span class="text-muted-foreground">{{ t("Clear a copied value") }}</span>
+        <select
+          class="h-9 w-full rounded-md border border-input bg-transparent px-2 text-sm"
+          data-test="clipboard-secs"
+          :value="clipboardSecs ?? ''"
+          :disabled="clipboardSecs === null"
+          @change="chooseClipboard(Number(($event.target as HTMLSelectElement).value))"
+        >
+          <option v-for="secs in clipboardChoices" :key="secs" :value="secs">{{ clipboardLabel(secs) }}</option>
+        </select>
+      </label>
+      <p class="text-xs text-muted-foreground">
+        {{ t("Only if the clipboard still holds it. Locking the vault clears it too.") }}
+      </p>
+    </section>
+
+    <!-- Shortcuts -->
+    <section class="space-y-2">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Keyboard shortcuts") }}</h2>
+      <Button variant="outline" size="sm" data-test="settings-shortcuts" @click="showShortcuts = true">
+        <Icon name="keyboard" />
+        {{ t("Change keyboard shortcuts") }}
+      </Button>
+    </section>
+
+    <!-- Quick unlock -->
+    <section class="space-y-2" data-test="settings-quick">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ quickMethod }}</h2>
+      <p v-if="!shell.quickAvailable.value" class="text-sm text-muted-foreground">
+        {{ t(":method is not available on this computer.", { method: quickMethod }) }}
+      </p>
+      <ul v-else class="divide-y divide-border rounded-lg border border-border">
+        <li v-for="v in openable" :key="vaultKey(v)" class="flex items-center gap-3 px-4 py-2" :data-test="`quick-${vaultKey(v)}`">
+          <span class="min-w-0 flex-1 truncate">{{ v.name }}</span>
+          <template v-if="quickOn(v)">
+            <span class="text-xs text-success">{{ t("On") }}</span>
+            <Button variant="ghost" size="sm" :disabled="shell.quickBusy.value" @click="disableQuick(v)">
+              {{ t("Turn off") }}
+            </Button>
+          </template>
+          <Button
+            v-else-if="shell.isUnlocked(v)"
+            variant="outline"
+            size="sm"
+            :disabled="shell.quickBusy.value"
+            @click="enableQuick(v)"
+          >
+            {{ t("Turn on") }}
+          </Button>
+          <span v-else class="text-xs text-muted-foreground">{{ t("Unlock the vault to turn it on.") }}</span>
+        </li>
+      </ul>
+      <p v-if="shell.error.value" class="text-sm text-destructive" role="alert">{{ shell.error.value }}</p>
+    </section>
+
+    <!-- Launch at login -->
+    <section v-if="launch !== null && launch !== 'unsupported'" class="space-y-2" data-test="settings-launch">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Startup") }}</h2>
+      <label class="flex items-center gap-3 text-sm">
+        <input
+          type="checkbox"
+          data-test="launch-at-login"
+          :checked="launch === 'on' || launch === 'needsApproval'"
+          :disabled="launchBusy || launch === 'blocked'"
+          @change="toggleLaunch"
+        />
+        {{ t("Open MurmurVault when you sign in to this computer") }}
+      </label>
+      <p v-if="launch === 'needsApproval'" class="text-sm text-warning">
+        {{ t("Allow MurmurVault in System Settings → Login Items.") }}
+        <button type="button" class="underline" @click="guard(settingsOpenLoginItems)">{{ t("Open System Settings") }}</button>
+      </p>
+      <p v-if="launch === 'blocked'" class="text-sm text-muted-foreground">
+        {{ t("Turned off in Task Manager → Startup apps. Turn it on there.") }}
+      </p>
+    </section>
+
+    <!-- On the web -->
+    <section class="space-y-2">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("On the web") }}</h2>
+      <div class="flex flex-wrap gap-2">
+        <Button variant="ghost" size="sm" @click="guard(() => openWeb({ page: 'settings' }))">
+          <Icon name="external" />
+          {{ t("Account settings") }}
+        </Button>
+        <Button variant="ghost" size="sm" @click="guard(() => openWeb({ page: 'accountDeletion' }))">
+          <Icon name="external" />
+          {{ t("Delete account") }}
+        </Button>
+        <Button variant="ghost" size="sm" @click="guard(() => openWeb({ page: 'privacy' }))">
+          <Icon name="external" />
+          {{ t("Privacy policy") }}
+        </Button>
+      </div>
+    </section>
+
+    <Button variant="outline" data-test="settings-sign-out" :disabled="signingOut" @click="doSignOut">
+      <Icon name="log-out" />
+      {{ t("Sign out") }}
+    </Button>
+
+    <ShortcutsDialog v-if="showShortcuts" @close="showShortcuts = false" />
+  </div>
+</template>

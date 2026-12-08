@@ -264,8 +264,7 @@ export function useVaultShell() {
       !offerDismissed.value.some((v) => sameVault(v, selected.value!)),
   );
 
-  const changeQuick = async (change: (r: VaultRef) => Promise<void>) => {
-    const r = selected.value;
+  const changeQuick = async (change: (r: VaultRef) => Promise<void>, r: VaultRef | null = selected.value) => {
     if (!r || quickBusy.value) return;
     quickBusy.value = true;
     error.value = null;
@@ -282,6 +281,9 @@ export function useVaultShell() {
   const enableQuick = (prompt: string) => changeQuick((r) => quickUnlockEnable(r, prompt));
   /** Turn it off for the selected vault (no prompt). */
   const disableQuick = () => changeQuick(quickUnlockDisable);
+  /** The same for any vault (Settings): on needs it unlocked. */
+  const enableQuickFor = (r: VaultRef, prompt: string) => changeQuick((v) => quickUnlockEnable(v, prompt), r);
+  const disableQuickFor = (r: VaultRef) => changeQuick(quickUnlockDisable, r);
   const dismissOffer = () => {
     const r = selected.value;
     if (r) offerDismissed.value = [...offerDismissed.value, { kind: r.kind, id: r.id }];
@@ -384,6 +386,8 @@ export function useVaultShell() {
     unlockQuick,
     enableQuick,
     disableQuick,
+    enableQuickFor,
+    disableQuickFor,
     dismissOffer,
     lock,
     lockAll,
