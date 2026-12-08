@@ -254,7 +254,10 @@ pub async fn settings_set_capture_exclusion<R: Runtime>(
 pub async fn settings_set_crash_reports(settings: State<'_, Settings>, on: bool) -> Result<(), CommandError> {
     let _one = settings.toggling.lock().await;
     settings.update(|s| s.crash_reports = on)?;
-    crate::crash::set_enabled(on);
+    // Waits for a report being sent to be cancelled: off the async threads.
+    tauri::async_runtime::spawn_blocking(move || crate::crash::set_enabled(on))
+        .await
+        .map_err(|_| code("E_CRASH_REPORTS"))?;
     Ok(())
 }
 

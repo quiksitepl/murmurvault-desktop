@@ -15,9 +15,11 @@
 //!
 //! The SDK starts with the app either way, so a later opt-in covers every
 //! thread; until the person opts in, every event is dropped before it is
-//! built into a report. Each report queued carries the consent it was made
-//! under ([`CONSENT`]); turning reports off (or off and on) drops the ones
-//! still waiting. Reports go out through the app's own rustls client
+//! built into a report. Each report carries the consent it was accepted
+//! under ([`CONSENT`]), from [`gate`] to the moment it is sent; turning
+//! reports off (or off and on) drops the ones still waiting, cancels the
+//! one being sent, and returns only once none is ([`SENDING`]). Reports go
+//! out through the app's own rustls client
 //! ([`ReportClient`]), never through the webview.
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -41,6 +43,17 @@ include!(concat!(env!("OUT_DIR"), "/error_codes.rs"));
 static CONSENT: Mutex<(bool, u64)> = Mutex::new((false, 0));
 static GUARD: OnceLock<ClientInitGuard> = OnceLock::new();
 
+/// Held while a report is being sent: a change of consent waits for it, so
+/// once reports are turned off nothing made before can still go out.
+static SENDING: Mutex<()> = Mutex::new(());
+
+/// How often a report being sent checks that it may still go.
+const RECHECK: Duration = Duration::from_millis(100);
+
+/// The consent an event was accepted under, from [`gate`] to the transport
+/// (which drops it with everything else, [`scrub`]).
+const MADE_UNDER: &str = "murmurvault.consent";
+
 /// Webview reports taken per run, at most.
 const WEBVIEW_LIMIT: u32 = 50;
 static WEBVIEW_REPORTS: AtomicU32 = AtomicU32::new(0);
@@ -62,11 +75,26 @@ fn consent() -> (bool, u64) {
     *CONSENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Blocks while a report is being sent, until it is cancelled (at most
+/// about [`RECHECK`]): when this returns, no report made under the earlier
+/// consent is being sent or can be.
 pub fn set_enabled(on: bool) {
-    let mut consent = CONSENT.lock().unwrap_or_else(|e| e.into_inner());
-    if consent.0 != on {
-        *consent = (on, consent.1 + 1);
+    let changed = {
+        let mut consent = CONSENT.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = consent.0 != on;
+        if changed {
+            *consent = (on, consent.1 + 1);
+        }
+        changed
+    };
+    if changed {
+        drop(SENDING.lock().unwrap_or_else(|e| e.into_inner()));
     }
+}
+
+/// Still the consent a report was made under.
+fn may_send(made_under: u64) -> bool {
+    consent() == (true, made_under)
 }
 
 fn enabled() -> bool {
@@ -100,9 +128,32 @@ fn options() -> ClientOptions {
     options
 }
 
-/// Nothing leaves until the person opts in; then only the allow-list.
+/// Nothing leaves until the person opts in; then only the allow-list,
+/// marked with the consent it was accepted under.
 fn gate(event: Event<'static>) -> Option<Event<'static>> {
-    enabled().then(|| scrub(event))
+    let (on, made_under) = consent();
+    on.then(|| {
+        let mut event = scrub(event);
+        event.extra.insert(MADE_UNDER.into(), made_under.into());
+        event
+    })
+}
+
+/// The report for an envelope: its event only (no sessions, client reports
+/// or other items), scrubbed again, with the consent [`gate`] accepted it
+/// under; none if that consent no longer holds.
+fn job(envelope: &Envelope) -> Option<(u64, Vec<u8>)> {
+    let event = envelope.items().find_map(|item| match item {
+        EnvelopeItem::Event(event) => Some(event),
+        _ => None,
+    })?;
+    let made_under = event.extra.get(MADE_UNDER)?.as_u64()?;
+    if !may_send(made_under) {
+        return None;
+    }
+    let mut body = Vec::new();
+    Envelope::from(scrub((**event).clone())).to_writer(&mut body).ok()?;
+    Some((made_under, body))
 }
 
 /// One of the app's own error codes, never free text that looks like one.
@@ -209,10 +260,21 @@ impl Reporter {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
             let client = target.as_ref().and_then(|(_, _, agent)| ReportClient::new(agent).ok());
             for (made_under, body) in rx {
-                // Still the consent it was made under, right before it goes.
-                let still = consent() == (true, made_under);
-                if let (true, Some(runtime), Some(client), Some((url, auth, _))) = (still, &runtime, &client, &target) {
-                    let _ = runtime.block_on(client.post(url, auth, "application/x-sentry-envelope", body));
+                if let (Some(runtime), Some(client), Some((url, auth, _))) = (&runtime, &client, &target) {
+                    let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+                    // Still the consent it was made under, right before it
+                    // goes and while it goes: an opt-out cancels it.
+                    if may_send(made_under) {
+                        runtime.block_on(async {
+                            let mut post =
+                                std::pin::pin!(client.post(url, auth, "application/x-sentry-envelope", body));
+                            while tokio::time::timeout(RECHECK, &mut post).await.is_err() {
+                                if !may_send(made_under) {
+                                    return;
+                                }
+                            }
+                        });
+                    }
                 }
                 let (count, changed) = &*done;
                 let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
@@ -229,23 +291,10 @@ impl Reporter {
 
 impl Transport for Reporter {
     fn send_envelope(&self, envelope: Envelope) {
-        // Turned off since the event was built: not sent.
-        let (on, made_under) = consent();
-        if !on {
-            return;
-        }
-        // The event only, in an envelope of its own (no sessions, client
-        // reports or other items), scrubbed again on the way out.
-        let Some(event) = envelope.items().find_map(|item| match item {
-            EnvelopeItem::Event(event) => Some(scrub((**event).clone())),
-            _ => None,
-        }) else {
+        // Turned off (or off and on) since the event was accepted: not sent.
+        let Some((made_under, body)) = job(&envelope) else {
             return;
         };
-        let mut body = Vec::new();
-        if Envelope::from(event).to_writer(&mut body).is_err() {
-            return;
-        }
         let (count, _) = &*self.waiting;
         let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
         if *count >= QUEUE {
@@ -328,6 +377,20 @@ mod tests {
         set_enabled(true);
         assert_eq!(gate(event()).and_then(|e| e.message).as_deref(), Some("E_CLIPBOARD"));
         assert!(!crash_report("not a code".into()));
+
+        // Accepted, then off and on before the transport takes it: dropped.
+        let accepted = gate(event()).unwrap();
+        let (made_under, _) = job(&Envelope::from(accepted.clone())).expect("still the same consent");
+        set_enabled(false);
+        assert!(job(&Envelope::from(accepted.clone())).is_none(), "off");
+        set_enabled(true);
+        assert!(job(&Envelope::from(accepted)).is_none(), "off and on again");
+        assert!(!may_send(made_under), "queued before: not sent");
+        let (_, body) = job(&Envelope::from(gate(event()).unwrap())).expect("a new one is");
+        assert!(
+            !String::from_utf8_lossy(&body).contains(MADE_UNDER),
+            "the mark stays here"
+        );
         set_enabled(false);
 
         set_enabled(true);

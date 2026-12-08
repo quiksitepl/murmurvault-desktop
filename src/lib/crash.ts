@@ -29,12 +29,17 @@ let sent = 0;
 
 export const reportError = (e: unknown) => {
   if (sent >= LIMIT) return;
-  // Counted only when Rust took it (reports on): errors before an opt-in don't use up the limit.
+  // A slot is taken before asking (a burst can't pass the limit) and given back when Rust didn't
+  // take the report (reports off): errors before an opt-in don't use up the limit.
+  sent++;
+  const giveBack = () => {
+    sent--;
+  };
   void invoke<boolean>("crash_report", { code: errorCode(e) })
     .then((taken) => {
-      if (taken) sent++;
+      if (!taken) giveBack();
     })
-    .catch(() => {});
+    .catch(giveBack);
 };
 
 /** Uncaught errors of this window: Vue's, the page's and unhandled promise rejections. */

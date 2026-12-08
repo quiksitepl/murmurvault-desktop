@@ -31,6 +31,8 @@ fn error_codes() {
     }
     let mut codes = BTreeSet::new();
     for file in files {
+        // Each file too: an edit inside a directory doesn't always change it.
+        println!("cargo:rerun-if-changed={}", file.display());
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };

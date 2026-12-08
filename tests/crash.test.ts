@@ -44,9 +44,11 @@ describe("crash reports from the webview", () => {
 
   it("stop after ten taken, and errors while reports are off don't count", async () => {
     invoke.mockResolvedValue(false);
-    for (let i = 0; i < 20; i++) reportError(new Error("off"));
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let i = 0; i < 20; i++) {
+      reportError(new Error("off"));
+      await Promise.resolve();
+      await Promise.resolve();
+    }
     expect(sent()).toHaveLength(20);
     invoke.mockClear();
     invoke.mockResolvedValue(true);
@@ -55,6 +57,12 @@ describe("crash reports from the webview", () => {
       await Promise.resolve();
       await Promise.resolve();
     }
+    expect(sent()).toHaveLength(10);
+  });
+
+  it("don't pass the limit in a burst of errors before Rust answers", () => {
+    invoke.mockReturnValue(new Promise(() => {}));
+    for (let i = 0; i < 20; i++) reportError(new Error("burst"));
     expect(sent()).toHaveLength(10);
   });
 });
