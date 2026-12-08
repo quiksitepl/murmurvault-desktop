@@ -127,6 +127,30 @@ pub(crate) async fn send<B: Serialize>(
 }
 
 /// [`send`] with any `{data}` answer.
+/// [`call`] with a body and an answer, plus the server's time when it
+/// answered (its `Date`, Unix seconds; `None` when missing or unreadable).
+pub(crate) async fn call_dated<T: serde::de::DeserializeOwned, B: Serialize>(
+    vaults: &Vaults,
+    generation: u64,
+    method: Method,
+    path: String,
+    body: &B,
+) -> Result<(T, Option<u64>), ApiError> {
+    let session = &vaults.session;
+    let bearer = match session.credential() {
+        Some((g, bearer)) if g == generation => bearer,
+        _ => return Err(ApiError::new(murmurvault_client::ErrorCode::SignedOut)),
+    };
+    let result = session
+        .api()
+        .send_data_dated::<T, B>(&bearer, method, &path, body)
+        .await;
+    if let Err(e) = &result {
+        session.on_error(generation, e);
+    }
+    result
+}
+
 pub(crate) async fn call<T: serde::de::DeserializeOwned, B: Serialize>(
     vaults: &Vaults,
     generation: u64,

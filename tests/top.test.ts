@@ -200,6 +200,30 @@ describe("EntryDetail of a top entry", () => {
     expect(w.find("[data-test=top-reveal]").exists()).toBe(true);
   });
 
+  it("drops a secret still on its way when the entry seals", async () => {
+    let shown: Entry = revealed;
+    let answer: (v: string) => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "vault_entry") return shown;
+      if (cmd === "vault_entry_reveal") return new Promise((resolve) => (answer = resolve));
+      if (cmd === "vault_top_status") return status();
+      return null;
+    });
+    const w = mount(EntryDetail, { props: { vault, item, vaultName: "Personal", updated: null } });
+    await flushPromises();
+    await w.get("[data-test=reveal-password]").trigger("click");
+    await flushPromises();
+    // The window ends while Show waits for Rust; its answer comes after.
+    shown = sealed;
+    listeners.get("top-reveal-changed")?.({ payload: vault });
+    await flushPromises();
+    answer("pw");
+    await flushPromises();
+    expect(w.find("[data-test=field-password]").exists()).toBe(false);
+    // Not kept in the view's state either.
+    expect((w.vm as unknown as { revealed: Record<string, string> }).revealed).toEqual({});
+  });
+
   it("stops showing revealed values when reading again fails", async () => {
     let read: () => Entry = () => revealed;
     invoke.mockImplementation(async (cmd: string) => {

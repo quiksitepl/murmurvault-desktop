@@ -55,6 +55,16 @@ const now = ref(Date.now());
 /** Reads overlap (the countdown's end, an event, a reveal): only the latest one is shown. */
 let reads = 0;
 
+/** One reveal per field in flight; Hide cancels it (a late answer can't undo Hide). */
+const revealing = new Map<string, number>();
+let asks = 0;
+
+/** Shown values go, and so do answers still on their way (a late one can't bring them back). */
+const dropRevealed = () => {
+  revealed.value = {};
+  revealing.clear();
+};
+
 const load = async () => {
   const mine = ++reads;
   try {
@@ -62,14 +72,14 @@ const load = async () => {
     if (!alive || mine !== reads) return;
     entry.value = answer;
     error.value = null;
-    revealed.value = {};
+    dropRevealed();
     revealedUntil.value = answer.revealedFor === null ? null : Date.now() + answer.revealedFor * 1000;
     now.value = Date.now();
   } catch (e) {
     if (!alive || mine !== reads) return;
     // A top entry's values may be gone in Rust (window over, a lock): don't keep showing them.
     if (props.item.tier === "top") {
-      revealed.value = {};
+      dropRevealed();
       revealedUntil.value = null;
       if (entry.value) entry.value = { ...entry.value, fields: [], unlock: null, revealedFor: null };
     }
@@ -84,6 +94,7 @@ const tick = setInterval(() => {
   now.value = Date.now();
   if (revealedUntil.value !== null && revealedUntil.value <= now.value) {
     revealedUntil.value = null;
+    dropRevealed();
     void load();
   }
 }, 1000);
@@ -94,21 +105,20 @@ const topSealed = computed(() => props.item.tier === "top" && entry.value?.revea
 
 // Rust dropped this vault's revealed values (window over, or auto-type typed this one).
 const unlisten = onTopRevealChanged((vault) => {
-  if (alive && vault.kind === props.vault.kind && vault.id === props.vault.id && props.item.tier === "top") void load();
+  if (alive && vault.kind === props.vault.kind && vault.id === props.vault.id && props.item.tier === "top") {
+    dropRevealed();
+    void load();
+  }
 });
 
 const hideTop = async () => {
-  revealed.value = {};
+  dropRevealed();
   try {
     await vaultEntryHideTop(props.vault, props.item.id);
   } finally {
     if (alive) await load();
   }
 };
-
-/** One reveal per field in flight; Hide cancels it (a late answer can't undo Hide). */
-const revealing = new Map<string, number>();
-let asks = 0;
 
 const toggle = async (key: string) => {
   error.value = null;

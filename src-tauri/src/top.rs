@@ -18,8 +18,9 @@
 //! server refuses (`reveal_window_closed`) closes it here too.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use murmurvault_client::http::Method;
 use murmurvault_client::types::{RevealWindow, TopValue, VaultKind, VaultRef, VaultState};
@@ -35,15 +36,14 @@ use crate::account::CommandError;
 use crate::native_auth::PrfAssertion;
 use crate::unlock::{code, locked};
 use crate::vaults::Vaults;
-use crate::writes::{call, with_vault};
+use crate::writes::{call, call_dated, with_vault};
 
 /// The webview hears that a vault's revealed values went (window over,
 /// lock): `{ kind, id }`.
 pub const TOP_EVENT: &str = "top-reveal-changed";
 
 /// How much earlier than the server this computer closes the window: the
-/// verify answer's time on the way back, and the server's `Date` in whole
-/// seconds.
+/// sweeper's tick, and the webview's countdown on its own timer.
 const MARGIN: Duration = Duration::from_secs(3);
 /// The shortest reveal window a vault can have (the server's 30-900 s).
 const SHORTEST: Duration = Duration::from_secs(30);
@@ -54,8 +54,13 @@ impl From<TopError> for CommandError {
     }
 }
 
+/// Names each window opened: a value released in one is never kept in a
+/// later one.
+static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
+
 /// One vault's open reveal window and what was revealed in it.
 struct Window {
+    id: u64,
     /// The vault unlock it was opened under: another unlock ends it.
     unlock: u64,
     until: Instant,
@@ -260,30 +265,22 @@ pub async fn vault_reveal_verify(
     let body = CodeBody { code: &entered };
     // The server's window started no earlier than this.
     let asked = Instant::now();
-    let window = call::<RevealWindow, _>(
+    let (window, date) = call_dated::<RevealWindow, _>(
         &vaults,
         generation,
         Method::POST,
         reveal_path(vault, "reveal/verify"),
-        Some(&body),
+        &body,
     )
     .await
     .map_err(CommandError::from)?;
-    let received = Instant::now();
-    // The server's time now, from this answer's `Date`: its end is read on
-    // its clock, whatever this computer's says.
-    let local = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let server_now = local.saturating_add_signed(vaults.session.api().server_clock_skew_secs());
-    let ends = window.as_ref().and_then(|w| unix_seconds(&w.window_expires_at));
-    let until = window_until(asked, received, state.top_window_seconds.into(), ends, server_now);
+    let ends = unix_seconds(&window.window_expires_at);
+    let until = window_until(asked, state.top_window_seconds.into(), ends, date)
+        .ok_or_else(|| self::code("E_REVEAL_WINDOW_CLOSED"))?;
     // Still the unlock the code was entered under: a lock meanwhile ends it.
-    if !vaults.keyring.unlocked_at(vault, unlock) {
+    if !open_until(vault, unlock, until, || vaults.keyring.unlocked_at(vault, unlock)) {
         return Err(locked());
     }
-    open_until(vault, unlock, until);
     Ok(WindowView {
         seconds: until
             .saturating_duration_since(Instant::now())
@@ -292,45 +289,61 @@ pub async fn vault_reveal_verify(
     })
 }
 
-/// When a window just opened ends here, never after the server's: the
-/// vault's setting as cached, counted from before the code was sent
-/// (`asked`), or the time left until the server's end on the server's
-/// clock (`server_now`, from the answer's `Date`), counted from when the
-/// answer came (`received`), whichever is sooner; less [`MARGIN`] (the
-/// `Date` header's whole seconds), and at least a second. An end that can
-/// not be read (not UTC, malformed) counts as the shortest window the
-/// server allows ([`SHORTEST`]): the cached setting may be older than a
+/// When a window just opened ends here, never after the server's; `None`
+/// when it has (nearly) ended already.
+///
+/// Everything counts from `asked`, before the code was sent: the server
+/// opened its window after that, and its time then was before its answer's
+/// `Date` (`date`, whole seconds, so up to one more). The time left is the
+/// server's end (`ends`) less that `Date` and the second, on the server's
+/// own clock (this computer's never enters it), capped by the vault's
+/// setting as cached, less [`MARGIN`]. Without a readable end or `Date`
+/// (not UTC, a proxy dropped the header), the shortest window the server
+/// allows ([`SHORTEST`]) stands in: the cached setting may be older than a
 /// shorter one set since.
-fn window_until(asked: Instant, received: Instant, setting_secs: u64, ends: Option<u64>, server_now: u64) -> Instant {
-    let left = ends.map_or(SHORTEST, |ends| Duration::from_secs(ends.saturating_sub(server_now)));
-    let until = (asked + Duration::from_secs(setting_secs)).min(received + left);
-    until
+fn window_until(asked: Instant, setting_secs: u64, ends: Option<u64>, date: Option<u64>) -> Option<Instant> {
+    let left = match (ends, date) {
+        (Some(ends), Some(date)) => Duration::from_secs(ends.checked_sub(date)?.checked_sub(1)?),
+        _ => SHORTEST,
+    };
+    let length = left
+        .min(Duration::from_secs(setting_secs))
         .checked_sub(MARGIN)
-        .unwrap_or(received)
-        .max(received + Duration::from_secs(1))
+        .filter(|d| !d.is_zero())?;
+    Some(asked + length)
 }
 
-/// Open the window of `vault` under `unlock` until `until`. A second code
+/// Open the window of `vault` under `unlock` until `until`, if `unlock` is
+/// still the vault's (`current`, asked under the store's lock: a lock or
+/// another unlock either came first and nothing opens, or comes after and
+/// its keyring hook, [`clear_from`], closes this window). A second code
 /// while one is open: the same window, longer. One that has ended (the
 /// sweeper not yet run) or belongs to another unlock starts over, and what
 /// it revealed goes: the sweeper tells the webview.
-fn open_until(vault: VaultRef, unlock: u64, until: Instant) {
-    all(|w| match w.open.get_mut(&vault) {
-        Some(open) if open.unlock == unlock && open.until > Instant::now() => open.until = until,
-        _ => {
-            let old = w.open.insert(
-                vault,
-                Window {
-                    unlock,
-                    until,
-                    values: HashMap::new(),
-                },
-            );
-            if old.is_some_and(|old| !old.values.is_empty()) {
-                w.changed.push(vault);
+fn open_until(vault: VaultRef, unlock: u64, until: Instant, current: impl FnOnce() -> bool) -> bool {
+    all(|w| {
+        if !current() {
+            return false;
+        }
+        match w.open.get_mut(&vault) {
+            Some(open) if open.unlock == unlock && open.until > Instant::now() => open.until = until,
+            _ => {
+                let old = w.open.insert(
+                    vault,
+                    Window {
+                        id: NEXT_WINDOW.fetch_add(1, Ordering::Relaxed),
+                        unlock,
+                        until,
+                        values: HashMap::new(),
+                    },
+                );
+                if old.is_some_and(|old| !old.values.is_empty()) {
+                    w.changed.push(vault);
+                }
             }
         }
-    });
+        true
+    })
 }
 
 /// Seconds since the Unix epoch of an ISO 8601 UTC time as the server
@@ -395,9 +408,8 @@ pub async fn vault_entry_reveal_top<R: Runtime>(
     revision: String,
 ) -> Result<(), CommandError> {
     let unlock = vaults.keyring.unlock_of(vault).ok_or_else(locked)?;
-    if open_window(vault, unlock, |_| ()).is_none() {
-        return Err(code("E_REVEAL_WINDOW_CLOSED"));
-    }
+    // The window this reveal runs in: what it releases is kept only there.
+    let opened = open_window(vault, unlock, |w| w.id).ok_or_else(|| code("E_REVEAL_WINDOW_CLOSED"))?;
     let (generation, (salt, ids)) = with_vault(&vaults, vault, Some(unlock), |snap, _| {
         let row = crate::writes::row_at(snap, id, &revision)?;
         if row.tier != "top" {
@@ -428,11 +440,19 @@ pub async fn vault_entry_reveal_top<R: Runtime>(
         Ok(top::open(opener, &snap.state, row, &key, &value)?)
     })?;
     drop(assertion);
-    // Kept only in the window it was released in, under this same unlock.
-    open_window(vault, unlock, |w| {
-        w.values.insert(id, (revision.clone(), record));
-    })
-    .ok_or_else(|| code("E_REVEAL_WINDOW_CLOSED"))
+    // Kept only in the window it was released in, under this same unlock
+    // (asked under the store's lock, as when a window opens).
+    let kept = open_window(vault, unlock, |w| {
+        let same = w.id == opened && vaults.keyring.unlocked_at(vault, unlock);
+        if same {
+            w.values.insert(id, (revision.clone(), record));
+        }
+        same
+    });
+    match kept {
+        Some(true) => Ok(()),
+        _ => Err(code("E_REVEAL_WINDOW_CLOSED")),
+    }
 }
 
 /// Drop what was revealed of entry `id` (after auto-type typed it, plan
@@ -484,6 +504,7 @@ mod tests {
             all.insert(
                 vault,
                 Window {
+                    id: NEXT_WINDOW.fetch_add(1, Ordering::Relaxed),
                     unlock,
                     until: Instant::now() + for_,
                     values: [(9, ("r9".to_string(), record()))].into(),
@@ -514,40 +535,36 @@ mod tests {
     #[test]
     fn a_window_never_outlasts_the_servers() {
         let asked = Instant::now();
-        let received = asked + Duration::from_secs(2);
-        let secs = |until: Instant| until.duration_since(asked).as_secs();
-        // The server's end on its own clock, 1000 now: 60 s left.
+        let secs = |until: Option<Instant>| until.map(|u| u.duration_since(asked).as_secs());
+        // The server answered at 1000 on its clock, its window ending at
+        // 1180: 179 s from before the code was sent, less the margin.
+        assert_eq!(secs(window_until(asked, 180, Some(1_180), Some(1_000))), Some(176));
         assert_eq!(
-            secs(window_until(asked, received, 180, Some(1_060), 1_000)),
-            59,
-            "the server's end"
-        );
-        assert_eq!(
-            secs(window_until(asked, received, 40, Some(1_060), 1_000)),
-            37,
+            secs(window_until(asked, 40, Some(1_180), Some(1_000))),
+            Some(37),
             "the setting is sooner"
         );
-        // A setting cut from 900 to 30 since the last sync, whatever this
-        // computer's clock says: the server's clock decides.
-        assert_eq!(secs(window_until(asked, received, 900, Some(1_030), 1_000)), 29);
+        // A setting cut from 900 to 30 since the last sync: the server's
+        // end decides, on its own clock.
+        assert_eq!(secs(window_until(asked, 900, Some(1_030), Some(1_000))), Some(26));
+        // Over, or too close to it: nothing opens.
+        assert_eq!(secs(window_until(asked, 180, Some(1_000), Some(1_000))), None, "ended");
+        assert_eq!(secs(window_until(asked, 180, Some(900), Some(1_000))), None, "past");
         assert_eq!(
-            secs(window_until(asked, received, 180, Some(1_000), 1_000)),
-            3,
-            "ended: a second"
+            secs(window_until(asked, 180, Some(1_004), Some(1_000))),
+            None,
+            "within the margin"
         );
+        // No readable end or no Date: the shortest window the server allows.
         assert_eq!(
-            secs(window_until(asked, received, 180, Some(900), 1_000)),
-            3,
-            "past: a second"
+            secs(window_until(asked, 900, None, Some(1_000))),
+            Some(27),
+            "unreadable end"
         );
+        assert_eq!(secs(window_until(asked, 900, Some(1_900), None)), Some(27), "no Date");
         assert_eq!(
-            secs(window_until(asked, received, 900, None, 1_000)),
-            29,
-            "unreadable: the shortest"
-        );
-        assert_eq!(
-            secs(window_until(asked, received, 2, Some(1_060), 1_000)),
-            3,
+            secs(window_until(asked, 2, Some(1_060), Some(1_000))),
+            None,
             "below the margin"
         );
     }
@@ -556,22 +573,33 @@ mod tests {
     fn a_new_code_extends_an_open_window_and_replaces_an_ended_one() {
         let vault = VaultRef::private(103);
         opened(vault, 7, Duration::from_secs(60));
-        open_until(vault, 7, Instant::now() + Duration::from_secs(120));
+        let first = open_window(vault, 7, |w| w.id).unwrap();
+        assert!(open_until(vault, 7, Instant::now() + Duration::from_secs(120), || true));
         let (_, left) = revealed(vault, 7, 9, "r9").expect("extended, values kept");
         assert!((118..=120).contains(&left));
+        assert_eq!(open_window(vault, 7, |w| w.id), Some(first), "the same window");
         assert!(all(|w| !w.changed.contains(&vault)));
 
         // Ended, the sweeper not yet run: a new window, without the values.
+        // A reveal released in the old one is not kept in it (another id).
         opened(vault, 7, Duration::ZERO);
-        open_until(vault, 7, Instant::now() + Duration::from_secs(60));
-        assert!(open_window(vault, 7, |_| ()).is_some());
+        let ended = all(|w| w.open[&vault].id);
+        assert!(open_until(vault, 7, Instant::now() + Duration::from_secs(60), || true));
+        assert!(open_window(vault, 7, |w| w.id != ended).unwrap());
         assert!(revealed(vault, 7, 9, "r9").is_none());
         assert!(all(|w| w.changed.contains(&vault)), "the webview hears it");
+
+        // A lock that came first: nothing opens.
+        let locked = VaultRef::private(108);
+        assert!(!open_until(locked, 7, Instant::now() + Duration::from_secs(60), || {
+            false
+        }));
+        assert!(open_window(locked, 7, |_| ()).is_none());
 
         // Another unlock's window starts over too.
         let other = VaultRef::private(104);
         opened(other, 1, Duration::from_secs(60));
-        open_until(other, 2, Instant::now() + Duration::from_secs(60));
+        assert!(open_until(other, 2, Instant::now() + Duration::from_secs(60), || true));
         assert!(revealed(other, 2, 9, "r9").is_none());
         assert!(open_window(other, 2, |_| ()).is_some());
     }
