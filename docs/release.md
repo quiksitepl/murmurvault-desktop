@@ -80,6 +80,12 @@ Rotating takes a transition release, and time:
 3. Then delete `UPDATER_TRANSITION_PUBKEY` and put the new private key in
    the secrets. Later releases are signed with it.
 
+Stable and pre-release copies follow separate feeds (below). A stable
+transition release doesn't reach copies on the pre-release feed, so if
+anyone runs pre-releases, publish a pre-release transition too (signed
+with the old key, carrying the new public key) and keep it current on
+`feed-prerelease` for the same waiting period before step 3.
+
 ## Cutting a release
 
 1. Merge everything into `main`, with CI green.

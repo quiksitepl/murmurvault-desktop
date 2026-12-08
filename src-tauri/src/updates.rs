@@ -172,14 +172,25 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
             let _ = check(&app).await;
             // Wall-clock time: Tokio's clock stops while the Mac sleeps, so
             // a plain 6 h sleep would mean 6 h awake.
-            // A clock set back (elapsed() fails) checks at the next wake
-            // instead of waiting for the clock to catch up.
             let last = std::time::SystemTime::now();
-            while matches!(last.elapsed(), Ok(e) if e < CHECK_EVERY) {
+            let mut prev = last;
+            loop {
                 tokio::time::sleep(WAKE_EVERY).await;
+                let now = std::time::SystemTime::now();
+                if due(last, prev, now) {
+                    break;
+                }
+                prev = now;
             }
         }
     });
+}
+
+/// Whether the next background check is due at wall-clock `now`: 6 h after
+/// the `last` check, or at once when the clock went back since the previous
+/// wake (`prev`), since the elapsed time can't be known then.
+fn due(last: std::time::SystemTime, prev: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now < prev || now.duration_since(last).is_ok_and(|e| e >= CHECK_EVERY)
 }
 
 /// Ask the feed. Only one check at a time: a second caller gets the state as
@@ -337,6 +348,18 @@ mod tests {
             Channel::None
         );
         assert_eq!(channel_for(false, false, id, true, true), Channel::None);
+    }
+
+    #[test]
+    fn background_check_follows_the_wall_clock() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |h: u64| UNIX_EPOCH + Duration::from_secs(1_000_000 + h * 3600);
+        // Not yet, then due after 6 h (sleep included: wall clock).
+        assert!(!due(at(0), at(0), at(5)));
+        assert!(due(at(0), at(5), at(6)));
+        // Clock set back, even to after the last check: check at once.
+        assert!(due(at(0), at(5), at(3)));
+        assert!(due(at(10), at(10), at(2)));
     }
 
     #[test]
