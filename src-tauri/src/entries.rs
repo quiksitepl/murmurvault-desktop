@@ -5,8 +5,8 @@
 //! fields the web shows unmasked (username, URL, notes), and a secret
 //! field's value only on an explicit reveal of that one field. Copy never
 //! routes the value through the webview: Rust decrypts it and writes the
-//! clipboard with the OS's sensitive markers, then clears it after
-//! `CLIPBOARD_CLEAR_SECS` (or when the vault locks) if the clipboard still
+//! clipboard with the OS's sensitive markers, then clears it after the
+//! delay set in Settings (or when the vault locks) if the clipboard still
 //! holds it.
 //!
 //! Every read names the entry revision the view shows (an opaque digest of
@@ -25,9 +25,6 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::account::CommandError;
 use crate::vaults::Vaults;
-
-/// Auto-clear after a copy (plan Q16 default; a setting later).
-pub const CLIPBOARD_CLEAR_SECS: u64 = 30;
 
 pub(crate) use murmurvault_vault::index::fields_of;
 
@@ -432,6 +429,10 @@ pub(crate) fn copy_field<R: Runtime>(
     pick: impl Fn(&SoftRecord) -> Result<&'static str, CommandError>,
 ) -> Result<Copied, CommandError> {
     let window = app.get_webview_window("main");
+    // Read once: a change in Settings applies to the next copy.
+    let clear_after_secs = app
+        .try_state::<crate::settings::Settings>()
+        .map_or(crate::settings::CLIPBOARD_DEFAULT, |s| s.clipboard_clear_secs());
     let same_unlock = |now: u64| {
         if now != unlock {
             return Err(CommandError::from(UnlockError::Superseded));
@@ -477,7 +478,7 @@ pub(crate) fn copy_field<R: Runtime>(
         let value = value.ok_or_else(|| error("E_NOTHING_TO_COPY"))?;
         copy.publish(
             SecretString::new(value.expose().to_string()),
-            CLIPBOARD_CLEAR_SECS,
+            clear_after_secs,
             Some((vault, now)),
         )
         .map_err(|_| error("E_CLIPBOARD"))
@@ -495,9 +496,7 @@ pub(crate) fn copy_field<R: Runtime>(
         return Err(error("E_CLIPBOARD_CLEARED"));
     }
     published?;
-    Ok(Copied {
-        clear_after_secs: CLIPBOARD_CLEAR_SECS,
-    })
+    Ok(Copied { clear_after_secs })
 }
 
 #[cfg(test)]

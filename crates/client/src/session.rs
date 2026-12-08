@@ -34,7 +34,7 @@ use crate::error::{ApiError, ErrorCode, Result};
 use crate::http::{ApiClient, Bearer};
 use crate::loopback::{Callback, Listener, Pages};
 use crate::token_store::TokenStore;
-use crate::types::{IssueTokenBody, IssuedToken, Me};
+use crate::types::{ActivityPage, IssueTokenBody, IssuedToken, Me};
 use crate::{env, pkce};
 
 /// How long the app waits for the browser to come back. The person may
@@ -685,6 +685,49 @@ impl Session {
         result
     }
 
+    /// Store `locale` as the account language (`PUT me/locale`), so the
+    /// server's emails (reveal codes, security notices) follow the app. The
+    /// answer's account replaces the session's.
+    pub async fn update_locale(&self, locale: &str) -> Result<Me> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            locale: &'a str,
+        }
+        let (generation, bearer) = self.credential().ok_or(ApiError::new(ErrorCode::SignedOut))?;
+        let result = self
+            .api
+            .send_data::<Me, _>(&bearer, reqwest::Method::PUT, "me/locale", &Body { locale })
+            .await;
+        match &result {
+            Ok(me) => {
+                let changed = {
+                    let mut inner = self.lock();
+                    if inner.generation != generation {
+                        return result;
+                    }
+                    let before = inner.status.clone();
+                    inner.status.me = Some(me.clone());
+                    (inner.status != before).then(|| inner.publish())
+                };
+                self.emit(changed);
+            }
+            Err(e) => self.on_error(generation, e),
+        }
+        result
+    }
+
+    /// Page `page` (from 1) of the account's security activity, newest
+    /// first.
+    pub async fn security_activity(&self, page: u32) -> Result<ActivityPage> {
+        let page = page.max(1).to_string();
+        let api = Arc::clone(&self.api);
+        self.authorized(|bearer| async move {
+            api.get::<ActivityPage>(&bearer, "security-activity", &[("page", page.as_str())])
+                .await
+        })
+        .await
+    }
+
     /// Browser sign-in (plan Q13). `open` launches the default browser on
     /// the authorize URL. Starting a new attempt cancels the previous one.
     /// Refused while a wipe of the previous account is unfinished.
@@ -1237,6 +1280,42 @@ mod tests {
         assert!(s.generation() > generation);
         assert!(s.store.load().unwrap().is_none());
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn the_account_language_is_stored_and_activity_read_a_page_at_a_time() {
+        let me_de =
+            json!({"data": {"id": 1, "name": "A", "email": "a@example.com", "locale": "de", "has_passkeys": true}})
+                .to_string();
+        let page = json!({
+            "data": [{"id": 7, "event": "login.succeeded", "ip": "192.0.2.1", "user_agent": "UA", "meta": {"device": "Mac"}, "created_at": "2026-12-08T10:00:00+00:00"}],
+            "links": {"next": null},
+            "meta": {"current_page": 2, "last_page": 2, "per_page": 20, "total": 21}
+        })
+        .to_string();
+        let server = MockServer::start(vec![(200, "", me_de), (200, "", page)]).await;
+        let (s, _) = session(&server);
+        s.store.save("t").unwrap();
+        s.boot();
+        let me = s.update_locale("de").await.unwrap();
+        assert_eq!(me.locale.as_deref(), Some("de"));
+        assert_eq!(s.status().me.and_then(|m| m.locale).as_deref(), Some("de"));
+        let page = s.security_activity(2).await.unwrap();
+        assert_eq!(page.meta.current_page, 2);
+        assert_eq!(page.meta.last_page, 2);
+        assert_eq!(page.data[0].event, "login.succeeded");
+        assert_eq!(
+            page.data[0].meta.as_ref().and_then(|m| m.get("device")),
+            Some(&json!("Mac"))
+        );
+        let requests = server.requests.lock().await;
+        assert!(requests[0].starts_with("PUT /api/v1/me/locale "), "{}", requests[0]);
+        assert!(requests[0].ends_with(r#"{"locale":"de"}"#));
+        assert!(
+            requests[1].starts_with("GET /api/v1/security-activity?page=2 "),
+            "{}",
+            requests[1]
+        );
     }
 
     #[tokio::test]

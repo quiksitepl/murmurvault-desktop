@@ -4,6 +4,7 @@
 //! webview never holds keys; in this spike it only shows probe results.
 
 mod account;
+mod activity;
 mod auto_type;
 mod clipboard;
 mod commands;
@@ -19,6 +20,7 @@ mod probe_log;
 mod quick_unlock;
 mod quit;
 mod selftest;
+mod settings;
 mod shell;
 mod shortcuts;
 mod top;
@@ -150,6 +152,14 @@ pub fn run() {
         top::vault_reveal_verify,
         top::vault_entry_reveal_top,
         top::vault_entry_hide_top,
+        settings::settings_get,
+        settings::settings_set_clipboard,
+        settings::settings_set_launch_at_login,
+        settings::settings_open_login_items,
+        settings::account_set_locale,
+        activity::security_activity_confirm,
+        activity::security_activity,
+        activity::security_activity_close,
         palette::palette_state,
         palette::palette_search,
         palette::palette_autotype,
@@ -207,6 +217,14 @@ pub fn run() {
         top::vault_reveal_verify,
         top::vault_entry_reveal_top,
         top::vault_entry_hide_top,
+        settings::settings_get,
+        settings::settings_set_clipboard,
+        settings::settings_set_launch_at_login,
+        settings::settings_open_login_items,
+        settings::account_set_locale,
+        activity::security_activity_confirm,
+        activity::security_activity,
+        activity::security_activity_close,
         palette::palette_state,
         palette::palette_search,
         palette::palette_autotype,
@@ -262,6 +280,8 @@ pub fn run() {
             shell::init(app.handle()).map_err(|e| format!("tray init failed: {e}"))?;
             palette::init(app.handle());
             shortcuts::init(app.handle());
+            settings::init(app.handle());
+            app.manage(activity::ActivityGate::default());
             shortcuts::register_all(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());

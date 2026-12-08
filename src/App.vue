@@ -13,6 +13,7 @@ import {
   type SessionStatus,
   setLocale as sendLocale,
 } from "./lib/session";
+import { accountSetLocale, pickedLocale, settingsGet } from "./lib/settings";
 import { onClipboardClearFailed, onCopyClearedClipboard, pushTrayLabels } from "./lib/shell";
 
 const status = ref<SessionStatus | null>(null);
@@ -38,11 +39,20 @@ const apply = (next: SessionStatus) => {
   status.value = after;
 };
 
-// The account's language (set on the web), else the OS language.
+// The language picked in Settings here, else the account's (set on the web), else the OS language.
 watch(
-  () => status.value?.me?.locale,
-  (account) => setLocale(pickLocale(account, navigator.languages)),
+  () => [pickedLocale.value, status.value?.me?.locale] as const,
+  ([picked, account]) => setLocale(pickLocale(picked ?? account, navigator.languages)),
   { immediate: true },
+);
+// A language picked here while offline (or on another account's session) reaches the account once
+// the server answers with another one.
+watch(
+  () => [status.value?.state, status.value?.me?.locale] as const,
+  ([state, account]) => {
+    const picked = pickedLocale.value;
+    if (state === "signedIn" && picked && account !== picked) void accountSetLocale(picked).catch(() => {});
+  },
 );
 watch(
   locale,
@@ -57,6 +67,9 @@ onMounted(async () => {
   unlisteners.push(await onSessionChanged(apply));
   unlisteners.push(await onClipboardClearFailed(() => (clearFailed.value = true)));
   unlisteners.push(await onCopyClearedClipboard(() => (copyCleared.value = true)));
+  // The language picked here first: the first screen is already in it.
+  const settings = await settingsGet().catch(() => null);
+  if (settings?.locale && pickedLocale.value === null) pickedLocale.value = settings.locale;
   apply(await sessionStatus());
   const probed = await probeStatus().catch(() => null);
   probe.value = probed?.probe_build === true;

@@ -927,6 +927,12 @@ fn open_row(keys: &WorkKeys, row: &ApiSecret) -> Result<index::Item, CryptoError
     }
 }
 
+/// Whether `key` is the key of the vault `state` describes (it opens the
+/// verifier): a confirmation that leaves the vault locked.
+pub fn is_key_of(state: &VaultState, key: &Key32) -> bool {
+    opens_verifier(key, &state.verifier)
+}
+
 /// Whether `key` opens the vault's verifier. Opening copies the key into
 /// cipher state on the stack: that happens in its own frame, wiped as soon
 /// as it returns, before the answer is acted on (a mismatch returns early,

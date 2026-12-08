@@ -14,6 +14,8 @@ const props = defineProps<{
   unlocked: VaultRef[];
   me: Me | null;
   probe: boolean;
+  /** Settings is shown (no vault row is the current page then). */
+  settingsOpen?: boolean;
 }>();
 const emit = defineEmits<{
   select: [vault: VaultRef];
@@ -21,13 +23,14 @@ const emit = defineEmits<{
   signOut: [];
   manageOnWeb: [];
   createVault: [];
+  settings: [];
   probe: [];
 }>();
 
 const showShortcuts = ref(false);
 
 const isUnlocked = (v: VaultRef) => props.unlocked.some((u) => sameVault(u, v));
-const isSelected = (v: VaultRef) => props.selected !== null && sameVault(props.selected, v);
+const isSelected = (v: VaultRef) => !props.settingsOpen && props.selected !== null && sameVault(props.selected, v);
 const teamVaults = computed(() => (props.lists?.teamAvailable ? props.lists.teamVaults : []));
 const groups = computed(() => [
   { key: "private", label: t("Private vaults"), vaults: props.lists?.vaults ?? [] },
@@ -104,6 +107,18 @@ const subtitle = (v: VaultSummary) => (v.team ? (v.team.status === "pending" ? t
       >
         <Icon name="keyboard" />
         {{ t("Keyboard shortcuts") }}
+      </Button>
+      <Button
+        variant="ghost"
+        size="sm"
+        class="w-full justify-start"
+        data-test="open-settings"
+        :aria-current="settingsOpen ? 'page' : undefined"
+        :class="settingsOpen ? 'bg-sidebar-accent font-medium' : ''"
+        @click="emit('settings')"
+      >
+        <Icon name="settings" />
+        {{ t("Settings") }}
       </Button>
       <Button variant="ghost" size="sm" class="w-full justify-start" @click="emit('manageOnWeb')">
         <Icon name="external" />

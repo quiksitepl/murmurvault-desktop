@@ -15,6 +15,7 @@ import App from "../src/App.vue";
 import SignInView from "../src/components/SignInView.vue";
 import { locale, setLocale as setUiLocale } from "../src/lib/i18n";
 import { isCommandError, openWeb, setLocale, signIn, type SessionStatus } from "../src/lib/session";
+import { pickedLocale } from "../src/lib/settings";
 
 const signedOut: SessionStatus = {
   revision: 1,
@@ -42,6 +43,7 @@ beforeEach(() => {
   invoke.mockReset();
   listeners.clear();
   setUiLocale("en");
+  pickedLocale.value = null;
 });
 
 /** A backend that answers the shell's startup reads. */
@@ -155,6 +157,24 @@ describe("App", () => {
     expect(invoke).toHaveBeenCalledWith("tray_labels", {
       labels: { open: "Otwórz MurmurVault", lockAll: "Zablokuj wszystkie sejfy", quit: "Zakończ MurmurVault" },
     });
+  });
+
+  it("gives the account the language picked here once the server answers with another", async () => {
+    backend(signedIn, {
+      settings_get: () => ({ clipboardClearSecs: 30, clipboardChoices: [30], locale: "de", launchAtLogin: "off" }),
+      account_set_locale: () => ({ synced: true }),
+    });
+    mount(App);
+    await flushPromises();
+    expect(locale.value).toBe("de");
+    expect(invoke).toHaveBeenCalledWith("account_set_locale", { locale: "de" });
+  });
+
+  it("leaves the account's language alone when nothing was picked here", async () => {
+    backend(signedIn);
+    mount(App);
+    await flushPromises();
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "account_set_locale")).toBe(false);
   });
 
   it("says which global shortcuts the OS refused, never silently", async () => {

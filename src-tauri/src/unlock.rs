@@ -135,6 +135,7 @@ pub fn sync_unlocked<R: Runtime>(app: &AppHandle<R>) {
 
 /// Lock every vault (OS screen lock, sleep, user switch, quit).
 pub fn lock_all<R: Runtime>(app: &AppHandle<R>, reason: LockReason) {
+    crate::activity::close(app);
     if let Some(vaults) = app.try_state::<Vaults>() {
         vaults.keyring.lock_all(reason);
     }
