@@ -49,7 +49,10 @@
       <Extensions>
         <!-- Launch at login (Settings), off until the person turns it on.
              TaskId must match TASK_ID in src-tauri/src/settings.rs. -->
-        <uap5:Extension Category="windows.startupTask">
+        <uap5:Extension
+          Category="windows.startupTask"
+          Executable="murmurvault-desktop.exe"
+          EntryPoint="Windows.FullTrustApplication">
           <uap5:StartupTask TaskId="MurmurVaultStartup" Enabled="false" DisplayName="MurmurVault" />
         </uap5:Extension>
       </Extensions>

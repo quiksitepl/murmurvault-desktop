@@ -142,6 +142,29 @@ describe("security activity", () => {
     await flushPromises();
     expect(w.find('[data-test="activity-locked"]').exists()).toBe(true);
     expect(w.text()).not.toContain("Account password changed");
+
+    // Confirmed again: the list loads (the dropped page left nothing stuck).
+    await w.find('[data-test="activity-passphrase"]').setValue("pw");
+    await w.find('[data-test="activity-passphrase-form"]').trigger("submit");
+    await flushPromises();
+    expect(w.text()).toContain("Account password changed");
+  });
+
+  it("stays locked when Rust closes it while the person confirms", async () => {
+    const confirming = deferred<void>();
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "security_activity_confirm") return confirming.promise;
+      if (cmd === "security_activity") return { events: [event(1, "login.failed")], nextPage: null };
+    });
+    const w = mount(SecurityActivity, { props: { vaults: [vault(1, "Private")], quick: null } });
+    await flushPromises();
+    await w.find('[data-test="activity-passphrase"]').setValue("pw");
+    await w.find('[data-test="activity-passphrase-form"]').trigger("submit");
+    listeners.get("security-activity-closed")!({ payload: null });
+    confirming.resolve();
+    await flushPromises();
+    expect(w.find('[data-test="activity-locked"]').exists()).toBe(true);
+    expect(calls("security_activity")).toEqual([]);
   });
 
   it("locks again when a page is refused for want of the gate", async () => {

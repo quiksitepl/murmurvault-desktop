@@ -4,9 +4,11 @@
 //! passphrase), like the mobile app.
 //!
 //! The confirmation opens a gate here, in Rust: the list is fetched only
-//! while it is open. It closes when the view goes, on any lock of all
-//! vaults (screen lock, sleep, the tray), with the session, and after
-//! [`IDLE`] without a page asked.
+//! while it is open. It closes when the view goes, on any vault lock
+//! (manual, idle, screen lock, sleep, the tray), with the session, and
+//! after [`IDLE`] without a page asked (a timer closes it then, and the view
+//! hears it). Every close starts a new gate revision: a confirmation or a
+//! page that began before it is refused.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -25,6 +27,8 @@ use crate::vaults::Vaults;
 
 /// How long the gate stays open without a page asked.
 const IDLE: Duration = Duration::from_secs(5 * 60);
+/// How often the idle limit is looked at.
+const SWEEP: Duration = Duration::from_secs(5);
 
 struct Open {
     /// The session it was confirmed in: a new sign-in asks again.
@@ -33,50 +37,108 @@ struct Open {
 }
 
 #[derive(Default)]
-pub struct ActivityGate(Mutex<Option<Open>>);
+struct Gate {
+    /// Bumped by every close.
+    revision: u64,
+    open: Option<Open>,
+}
+
+#[derive(Default)]
+pub struct ActivityGate(Mutex<Gate>);
 
 impl ActivityGate {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Open>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Gate> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn open(&self, generation: u64) {
-        *self.slot() = Some(Open {
+    /// The revision a confirmation starts in.
+    fn revision(&self) -> u64 {
+        self.slot().revision
+    }
+
+    /// Open for `generation`, unless the gate closed since `revision` (a
+    /// lock or the view going while the person confirmed).
+    fn open(&self, generation: u64, revision: u64) -> bool {
+        let mut gate = self.slot();
+        if gate.revision != revision {
+            return false;
+        }
+        gate.open = Some(Open {
             generation,
             until: Instant::now() + IDLE,
         });
+        true
     }
 
-    /// Open for `generation` now; each page asked keeps it open longer.
-    fn admit(&self, generation: u64) -> bool {
-        let mut slot = self.slot();
-        match &mut *slot {
+    /// Open for `generation` now: the revision a page asked now is fetched
+    /// in. Each page asked keeps it open longer.
+    fn admit(&self, generation: u64) -> Option<u64> {
+        let mut gate = self.slot();
+        match &mut gate.open {
             Some(open) if open.generation == generation && open.until > Instant::now() => {
                 open.until = Instant::now() + IDLE;
-                true
+                Some(gate.revision)
             }
             _ => {
-                *slot = None;
-                false
+                if gate.open.is_some() {
+                    Self::shut(&mut gate);
+                }
+                None
             }
         }
     }
 
+    /// Still open in `revision` (a page fetched in it may be shown).
+    fn still(&self, revision: u64) -> bool {
+        let gate = self.slot();
+        gate.revision == revision && gate.open.is_some()
+    }
+
+    fn shut(gate: &mut Gate) {
+        gate.revision += 1;
+        gate.open = None;
+    }
+
     fn close(&self) {
-        *self.slot() = None;
+        Self::shut(&mut self.slot());
+    }
+
+    /// Close it if its idle limit passed; whether it did.
+    fn expire(&self) -> bool {
+        let mut gate = self.slot();
+        let over = gate.open.as_ref().is_some_and(|o| o.until <= Instant::now());
+        if over {
+            Self::shut(&mut gate);
+        }
+        over
     }
 }
 
-/// The webview hears the activity closed (every vault locked at once).
+/// The webview hears the activity closed (a lock, or the idle limit).
 pub const CLOSED_EVENT: &str = "security-activity-closed";
 
-/// Every vault locked at once: the activity closes too, and its view goes
-/// back to asking.
+/// A vault locked: the activity closes too, and its view goes back to
+/// asking.
 pub fn close<R: Runtime>(app: &AppHandle<R>) {
     if let Some(gate) = app.try_state::<ActivityGate>() {
         gate.close();
         let _ = app.emit(CLOSED_EVENT, ());
     }
+}
+
+/// Close the activity once its idle limit passes, so a list on screen
+/// doesn't stay there.
+pub fn start_sweeper<R: Runtime>(app: &AppHandle<R>) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(SWEEP);
+        loop {
+            tick.tick().await;
+            if handle.try_state::<ActivityGate>().is_some_and(|g| g.expire()) {
+                let _ = handle.emit(CLOSED_EVENT, ());
+            }
+        }
+    });
 }
 
 /// How the person confirms it is them.
@@ -104,6 +166,7 @@ pub async fn security_activity_confirm<R: Runtime>(
     gate: State<'_, ActivityGate>,
     confirm: GateConfirm,
 ) -> Result<(), CommandError> {
+    let revision = gate.revision();
     let (generation, bearer) = vaults
         .session
         .credential()
@@ -121,11 +184,11 @@ pub async fn security_activity_confirm<R: Runtime>(
             crate::unlock::confirm_with_passphrase(state, passphrase).await?;
         }
     }
-    // Still the session it was confirmed in.
-    if vaults.session.credential().map(|(g, _)| g) != Some(generation) {
+    // Still the session it was confirmed in, and nothing closed the gate
+    // meanwhile.
+    if vaults.session.credential().map(|(g, _)| g) != Some(generation) || !gate.open(generation, revision) {
         return Err(locked());
     }
-    gate.open(generation);
     Ok(())
 }
 
@@ -171,10 +234,12 @@ pub async fn security_activity(
     page: u32,
 ) -> Result<ActivityView, CommandError> {
     let generation = vaults.session.credential().map(|(g, _)| g).ok_or_else(gate_closed)?;
-    if !gate.admit(generation) {
+    let revision = gate.admit(generation).ok_or_else(gate_closed)?;
+    let answer = vaults.session.security_activity(generation, page).await?;
+    // Closed while it was fetched (a lock, the view gone): not shown.
+    if !gate.still(revision) {
         return Err(gate_closed());
     }
-    let answer = vaults.session.security_activity(page).await?;
     let next_page = (answer.meta.current_page < answer.meta.last_page).then(|| answer.meta.current_page + 1);
     Ok(ActivityView {
         events: answer.data.into_iter().map(EventView::from).collect(),
@@ -195,17 +260,37 @@ mod tests {
     #[test]
     fn the_gate_opens_for_one_session_and_closes() {
         let gate = ActivityGate::default();
-        assert!(!gate.admit(1), "closed until confirmed");
-        gate.open(1);
-        assert!(gate.admit(1));
-        assert!(!gate.admit(2), "another session");
-        assert!(!gate.admit(1), "and that closed it");
-        gate.open(1);
+        assert!(gate.admit(1).is_none(), "closed until confirmed");
+        assert!(gate.open(1, gate.revision()));
+        let revision = gate.admit(1).unwrap();
+        assert!(gate.still(revision));
+        assert!(gate.admit(2).is_none(), "another session");
+        assert!(gate.admit(1).is_none(), "and that closed it");
+        assert!(!gate.still(revision));
+        assert!(gate.open(1, gate.revision()));
         gate.close();
-        assert!(!gate.admit(1));
-        // Idle too long.
-        gate.open(1);
-        gate.slot().as_mut().unwrap().until = Instant::now();
-        assert!(!gate.admit(1));
+        assert!(gate.admit(1).is_none());
+        // Idle too long: the timer closes it.
+        assert!(gate.open(1, gate.revision()));
+        assert!(!gate.expire());
+        gate.slot().open.as_mut().unwrap().until = Instant::now();
+        assert!(gate.expire());
+        assert!(gate.admit(1).is_none());
+        assert!(!gate.expire(), "once");
+    }
+
+    #[test]
+    fn a_close_refuses_what_began_before_it() {
+        let gate = ActivityGate::default();
+        // A lock while the person confirmed: the confirmation opens nothing.
+        let began = gate.revision();
+        gate.close();
+        assert!(!gate.open(1, began));
+        assert!(gate.admit(1).is_none());
+        // A page fetched across a close is not shown.
+        assert!(gate.open(1, gate.revision()));
+        let fetching = gate.admit(1).unwrap();
+        gate.close();
+        assert!(!gate.still(fetching));
     }
 }

@@ -52,6 +52,8 @@ const closed = (e: unknown) => isCommandError(e) && e.code === "E_ACTIVITY_LOCKE
 const shut = () => {
   generation++;
   open.value = false;
+  // A page still on its way is dropped; the next confirmation loads again.
+  loading.value = false;
   events.value = [];
   nextPage.value = 1;
   listError.value = null;
@@ -82,9 +84,11 @@ const confirmed = async (confirm: () => Promise<void>) => {
   if (asking.value) return;
   asking.value = true;
   gateError.value = null;
+  const mine = generation;
   try {
     await confirm();
-    if (!alive) return;
+    // Closed while the person confirmed (Rust refuses that too).
+    if (!alive || mine !== generation) return;
     open.value = true;
     void more();
   } catch (e) {

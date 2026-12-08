@@ -4,13 +4,18 @@
 //!
 //! The language is also the account's (`PUT me/locale`), so the server's
 //! emails follow it; the choice made here wins on this computer even when
-//! that write fails (offline), like the mobile app.
+//! that write fails (offline), like the mobile app. A failed write is sent
+//! again, to the same account only, once the session answers with another
+//! language.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State};
+
+use murmurvault_client::session::{State as SessionState, Status};
+use murmurvault_client::Session;
 
 use crate::account::{Account, CommandError, LOCALES};
 use crate::unlock::code;
@@ -27,6 +32,9 @@ struct Stored {
     /// The language picked in Settings here; `None` follows the account's,
     /// else the OS's.
     locale: Option<String>,
+    /// The account `locale` could not be sent to yet (offline): sent again
+    /// when it is signed in here next.
+    locale_unsynced_for: Option<u64>,
 }
 
 impl Default for Stored {
@@ -34,6 +42,7 @@ impl Default for Stored {
         Self {
             clipboard_clear_secs: CLIPBOARD_DEFAULT,
             locale: None,
+            locale_unsynced_for: None,
         }
     }
 }
@@ -47,6 +56,9 @@ impl Stored {
         }
         if self.locale.as_deref().is_some_and(|l| !LOCALES.contains(&l)) {
             self.locale = None;
+        }
+        if self.locale.is_none() {
+            self.locale_unsynced_for = None;
         }
         self
     }
@@ -132,6 +144,7 @@ pub enum LaunchAtLogin {
     On,
     /// macOS: registered, waiting for the person in System Settings → Login
     /// Items.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     NeedsApproval,
     /// Windows: turned off in Task Manager (or by policy); only there can it
     /// be turned on again.
@@ -168,9 +181,10 @@ pub async fn settings_get(settings: State<'_, Settings>) -> Result<SettingsView,
 }
 
 /// How long a copied value stays on the clipboard (one of
-/// [`CLIPBOARD_CHOICES`]); applies to the next copy.
+/// [`CLIPBOARD_CHOICES`]); applies to the next copy. Async: the file is
+/// written off the main thread.
 #[tauri::command]
-pub fn settings_set_clipboard(settings: State<'_, Settings>, secs: u64) -> Result<(), CommandError> {
+pub async fn settings_set_clipboard(settings: State<'_, Settings>, secs: u64) -> Result<(), CommandError> {
     if !CLIPBOARD_CHOICES.contains(&secs) {
         return Err(code("E_VALIDATION"));
     }
@@ -213,13 +227,79 @@ pub async fn account_set_locale(
     }
     settings.update(|s| s.locale = Some(locale.clone()))?;
     account.session.api().set_locale(&locale);
-    let _one = settings.sending_locale.lock().await;
-    if settings.slot().stored.locale.as_deref() != Some(locale.as_str()) {
-        // A newer choice is on its way: it reports for both.
-        return Ok(LocaleSaved { synced: true });
-    }
-    let synced = account.session.update_locale(&locale).await.is_ok();
+    // Superseded by a newer choice while it waited: that one reports for
+    // both.
+    let synced = send_locale(&account.session, &settings, &locale).await.unwrap_or(true);
     Ok(LocaleSaved { synced })
+}
+
+/// Send `locale` to the account, one write at a time. Whether it got there;
+/// `None`: a newer choice replaced it while it waited (not sent). A failed
+/// write is remembered for the account it was meant for.
+async fn send_locale(session: &Session, settings: &Settings, locale: &str) -> Option<bool> {
+    let _one = settings.sending_locale.lock().await;
+    if settings.slot().stored.locale.as_deref() != Some(locale) {
+        return None;
+    }
+    let account = session.status().me.map(|m| m.id);
+    let synced = session.update_locale(locale).await.is_ok();
+    // Not saved: still sent next time, which is harmless.
+    let _ = settings.update(|s| {
+        if s.locale.as_deref() == Some(locale) {
+            s.locale_unsynced_for = if synced { None } else { account };
+        }
+    });
+    Some(synced)
+}
+
+/// What a new session status means for a language not yet sent.
+#[derive(Debug, PartialEq, Eq)]
+enum Unsynced {
+    Nothing,
+    /// The account has it now (set on the web, or sent meanwhile).
+    Arrived,
+    Send(String),
+}
+
+fn unsynced(stored: &Stored, status: &Status) -> Unsynced {
+    let (Some(locale), Some(account)) = (&stored.locale, stored.locale_unsynced_for) else {
+        return Unsynced::Nothing;
+    };
+    match &status.me {
+        Some(me) if status.state == SessionState::SignedIn && me.id == account => {
+            if me.locale.as_deref() == Some(locale.as_str()) {
+                Unsynced::Arrived
+            } else {
+                Unsynced::Send(locale.clone())
+            }
+        }
+        // Another account, or signed out: never sent there.
+        _ => Unsynced::Nothing,
+    }
+}
+
+/// The session changed: a language this account didn't get yet is sent
+/// again.
+pub fn on_session_change<R: Runtime>(app: &AppHandle<R>, status: &Status) {
+    let Some(settings) = app.try_state::<Settings>() else {
+        return;
+    };
+    let stored = settings.slot().stored.clone();
+    match unsynced(&stored, status) {
+        Unsynced::Nothing => {}
+        Unsynced::Arrived => {
+            let _ = settings.update(|s| s.locale_unsynced_for = None);
+        }
+        Unsynced::Send(locale) => {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let (Some(settings), Some(account)) = (handle.try_state::<Settings>(), handle.try_state::<Account>())
+                {
+                    send_locale(&account.session, &settings, &locale).await;
+                }
+            });
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -252,8 +332,9 @@ mod login {
         let now = of(unsafe { service.status() });
         match done {
             Ok(()) => Ok(now),
-            // Registered, waiting for approval: an answer, not a failure.
-            Err(_) if on && now == LaunchAtLogin::NeedsApproval => Ok(now),
+            // Already on, or registered and waiting for approval: an
+            // answer, not a failure.
+            Err(_) if on && matches!(now, LaunchAtLogin::On | LaunchAtLogin::NeedsApproval) => Ok(now),
             // Already off.
             Err(_) if !on && now == LaunchAtLogin::Off => Ok(now),
             Err(_) => Err(code("E_LAUNCH_AT_LOGIN")),
@@ -363,5 +444,55 @@ mod tests {
         assert_eq!(again.clipboard_clear_secs, 120);
         assert_eq!(again.locale.as_deref(), Some("de"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_language_not_sent_yet_goes_to_its_own_account_only() {
+        let me = |id: u64, locale: &str| murmurvault_client::types::Me {
+            id,
+            name: "A".into(),
+            email: "a@example.com".into(),
+            locale: Some(locale.into()),
+            has_passkeys: false,
+            features: vec![],
+        };
+        let status = |state: SessionState, me: Option<murmurvault_client::types::Me>| Status {
+            revision: 1,
+            state,
+            me,
+            frozen_until: None,
+            upgrade_required: false,
+            signed_out_reason: None,
+            server: "staging.murmurvault.com".into(),
+            signing_in: false,
+            wipe_pending: false,
+        };
+        let stored = Stored {
+            locale: Some("pl".into()),
+            locale_unsynced_for: Some(7),
+            ..Stored::default()
+        };
+        let signed_in = |m| status(SessionState::SignedIn, Some(m));
+        assert_eq!(unsynced(&stored, &signed_in(me(7, "en"))), Unsynced::Send("pl".into()));
+        assert_eq!(unsynced(&stored, &signed_in(me(7, "pl"))), Unsynced::Arrived);
+        assert_eq!(
+            unsynced(&stored, &signed_in(me(8, "en"))),
+            Unsynced::Nothing,
+            "another account"
+        );
+        assert_eq!(
+            unsynced(&stored, &status(SessionState::SignedOut, None)),
+            Unsynced::Nothing
+        );
+        // Sent already: the account's own language (set on the web since)
+        // is left alone.
+        let sent = Stored {
+            locale_unsynced_for: None,
+            ..stored.clone()
+        };
+        assert_eq!(unsynced(&sent, &signed_in(me(7, "en"))), Unsynced::Nothing);
+        // No language picked here: nothing to send.
+        let none = load(Some(r#"{"localeUnsyncedFor": 7}"#));
+        assert_eq!(none.locale_unsynced_for, None);
     }
 }

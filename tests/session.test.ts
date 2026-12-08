@@ -159,24 +159,6 @@ describe("App", () => {
     });
   });
 
-  it("gives the account the language picked here once the server answers with another", async () => {
-    backend(signedIn, {
-      settings_get: () => ({ clipboardClearSecs: 30, clipboardChoices: [30], locale: "de", launchAtLogin: "off" }),
-      account_set_locale: () => ({ synced: true }),
-    });
-    mount(App);
-    await flushPromises();
-    expect(locale.value).toBe("de");
-    expect(invoke).toHaveBeenCalledWith("account_set_locale", { locale: "de" });
-  });
-
-  it("leaves the account's language alone when nothing was picked here", async () => {
-    backend(signedIn);
-    mount(App);
-    await flushPromises();
-    expect(invoke.mock.calls.some(([cmd]) => cmd === "account_set_locale")).toBe(false);
-  });
-
   it("says which global shortcuts the OS refused, never silently", async () => {
     backend(signedOut, {
       probe_status: () => ({

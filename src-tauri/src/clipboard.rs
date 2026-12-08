@@ -739,12 +739,17 @@ impl SensitiveCopy {
         staged.fill(text)?;
         let staged = self.staged.take().ok_or("E_COPY_OVER")?;
         let (mark, mut info) = staged.finish()?;
-        if clear_after_secs != 0 {
+        // A vault's value is recorded even with no timer (Settings: never):
+        // its vault's lock and quit still clear it.
+        if clear_after_secs != 0 || vault.is_some() {
+            let due = (clear_after_secs != 0)
+                .then(|| Instant::now().checked_add(Duration::from_secs(clear_after_secs)))
+                .flatten();
             *pending() = Some(Pending {
                 id: self.in_flight.0,
                 vault,
                 mark,
-                due: Instant::now().checked_add(Duration::from_secs(clear_after_secs)),
+                due,
                 tries: 0,
             });
             CHANGED.notify_all();
@@ -1010,6 +1015,20 @@ mod tests {
         assert_eq!(pending().as_ref().map(|p| p.tries), Some(0));
         // Due now: the worker takes it at once.
         assert_eq!(next_due(), 8);
+        *pending() = None;
+    }
+
+    #[test]
+    fn a_copy_kept_until_its_vault_locks_is_cleared_by_the_lock() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let vault = VaultRef::private(4);
+        // Settings: never cleared by time. Recorded, not scheduled.
+        record(10, Some((vault, 3)), None);
+        clear_from(vault, |_| true);
+        assert_eq!(due_of(10), None, "still unlocked");
+        clear_from(vault, |_| false);
+        assert!(due_of(10).is_some_and(|d| d <= Instant::now()));
+        assert_eq!(next_due(), 10);
         *pending() = None;
     }
 

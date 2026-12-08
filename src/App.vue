@@ -13,7 +13,7 @@ import {
   type SessionStatus,
   setLocale as sendLocale,
 } from "./lib/session";
-import { accountSetLocale, pickedLocale, settingsGet } from "./lib/settings";
+import { pickedLocale, settingsGet } from "./lib/settings";
 import { onClipboardClearFailed, onCopyClearedClipboard, pushTrayLabels } from "./lib/shell";
 
 const status = ref<SessionStatus | null>(null);
@@ -44,15 +44,6 @@ watch(
   () => [pickedLocale.value, status.value?.me?.locale] as const,
   ([picked, account]) => setLocale(pickLocale(picked ?? account, navigator.languages)),
   { immediate: true },
-);
-// A language picked here while offline (or on another account's session) reaches the account once
-// the server answers with another one.
-watch(
-  () => [status.value?.state, status.value?.me?.locale] as const,
-  ([state, account]) => {
-    const picked = pickedLocale.value;
-    if (state === "signedIn" && picked && account !== picked) void accountSetLocale(picked).catch(() => {});
-  },
 );
 watch(
   locale,

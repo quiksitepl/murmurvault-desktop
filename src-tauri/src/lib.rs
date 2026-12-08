@@ -282,6 +282,7 @@ pub fn run() {
             shortcuts::init(app.handle());
             settings::init(app.handle());
             app.manage(activity::ActivityGate::default());
+            activity::start_sweeper(app.handle());
             shortcuts::register_all(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());

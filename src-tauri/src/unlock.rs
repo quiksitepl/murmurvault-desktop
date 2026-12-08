@@ -86,6 +86,11 @@ pub fn forward_events<R: Runtime>(app: &AppHandle<R>, keyring: &Keyring) {
         crate::top::clear_from(vault, |unlock| {
             vaults.as_ref().is_some_and(|v| v.keyring.unlocked_at(vault, unlock))
         });
+        // Any lock (manual, idle, restricted, all) closes the security
+        // activity too.
+        if matches!(change, KeyringChange::Locked { .. }) {
+            crate::activity::close(&handle);
+        }
         let _ = handle.emit(KEYRING_EVENT, change);
     });
 }
@@ -133,7 +138,7 @@ pub fn sync_unlocked<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Lock every vault (OS screen lock, sleep, user switch, quit).
+/// Lock every vault (OS screen lock, sleep, user switch, quit, Lock all).
 pub fn lock_all<R: Runtime>(app: &AppHandle<R>, reason: LockReason) {
     crate::activity::close(app);
     if let Some(vaults) = app.try_state::<Vaults>() {
@@ -451,9 +456,11 @@ pub fn vault_lock(vaults: State<'_, Vaults>, vault: VaultRef) {
     vaults.keyring.lock(vault, LockReason::Manual);
 }
 
+/// Lock all (sidebar, palette): the security activity closes too, even
+/// with no vault unlocked.
 #[tauri::command]
-pub fn vault_lock_all(vaults: State<'_, Vaults>) {
-    vaults.keyring.lock_all(LockReason::Manual);
+pub fn vault_lock_all<R: Runtime>(app: AppHandle<R>) {
+    lock_all(&app, LockReason::Manual);
 }
 
 /// Activity in a vault (the UI calls it, throttled, while one is open).

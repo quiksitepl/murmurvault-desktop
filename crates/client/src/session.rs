@@ -717,15 +717,28 @@ impl Session {
     }
 
     /// Page `page` (from 1) of the account's security activity, newest
-    /// first.
-    pub async fn security_activity(&self, page: u32) -> Result<ActivityPage> {
+    /// first, of the session `generation` only: another session's (signed
+    /// out, or another account since) answers `SignedOut`, as does one that
+    /// changed while the page was fetched.
+    pub async fn security_activity(&self, generation: u64, page: u32) -> Result<ActivityPage> {
+        let signed_out = || ApiError::new(ErrorCode::SignedOut);
+        let (now, bearer) = self.credential().ok_or_else(signed_out)?;
+        if now != generation {
+            return Err(signed_out());
+        }
         let page = page.max(1).to_string();
-        let api = Arc::clone(&self.api);
-        self.authorized(|bearer| async move {
-            api.get::<ActivityPage>(&bearer, "security-activity", &[("page", page.as_str())])
-                .await
-        })
-        .await
+        let result = self
+            .api
+            .get::<ActivityPage>(&bearer, "security-activity", &[("page", page.as_str())])
+            .await;
+        drop(bearer);
+        if let Err(e) = &result {
+            self.on_error(generation, e);
+        }
+        if self.credential().map(|(g, _)| g) != Some(generation) {
+            return Err(signed_out());
+        }
+        result
     }
 
     /// Browser sign-in (plan Q13). `open` launches the default browser on
@@ -1300,7 +1313,12 @@ mod tests {
         let me = s.update_locale("de").await.unwrap();
         assert_eq!(me.locale.as_deref(), Some("de"));
         assert_eq!(s.status().me.and_then(|m| m.locale).as_deref(), Some("de"));
-        let page = s.security_activity(2).await.unwrap();
+        assert_eq!(
+            s.security_activity(s.generation() + 1, 2).await.unwrap_err().code,
+            ErrorCode::SignedOut,
+            "another session's: nothing sent"
+        );
+        let page = s.security_activity(s.generation(), 2).await.unwrap();
         assert_eq!(page.meta.current_page, 2);
         assert_eq!(page.meta.last_page, 2);
         assert_eq!(page.data[0].event, "login.succeeded");
