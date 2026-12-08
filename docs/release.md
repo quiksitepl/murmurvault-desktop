@@ -9,8 +9,10 @@ updates itself.
 | Platform | Package | Published to | Updates |
 | --- | --- | --- | --- |
 | macOS 15+ | Universal DMG, Developer ID signed, notarized and stapled | GitHub Releases | In the app, from `latest.json` on GitHub Releases (`tauri-plugin-updater`) |
+| Windows 10 22H2+, 11 | Unsigned `.msixbundle` (x64 + ARM64); the Store signs it | Microsoft Store (`9P5RKQ41XW0K`), uploaded by hand in Partner Center | The Store |
 
-The web `/download` page links the DMG.
+The web `/download` page links the DMG and the Store listing. There is no
+direct Windows download (plan Q4).
 
 ## The `release` environment
 
@@ -95,7 +97,9 @@ with the old key, carrying the new public key) and keep it current on
    the Actions tab on `main` with the version (it creates the tag).
 4. Approve the `release` environment when GitHub asks.
 
-The workflow:
+The workflow runs a macOS job and a Windows job. Approve both.
+
+The macOS job:
 
 1. checks the secrets and that the commit is on `main`;
 2. builds the universal app with the version set from the tag (the
@@ -107,6 +111,31 @@ The workflow:
 5. writes `latest.json` and checks the update archive's minisign signature;
 6. publishes the GitHub release with the DMG, the update archive, its
    signature and `latest.json`.
+
+The Windows job:
+
+1. builds the release exe for x64 and ARM64 (no installer, no probe code);
+2. stages each one with `scripts/msix.mjs`, which:
+   - refuses a probe build or an exe of the wrong architecture;
+   - refuses a manifest whose identity differs from the Partner Center
+     reservation (plan §5);
+   - sets the MSIX version to `X.Y.Z.0`;
+3. packs both into one unsigned `MurmurVault_<version>.msixbundle` with
+   `winapp`, and uploads it as the workflow artifact
+   `murmurvault-msix-<version>` (kept 90 days).
+
+### Store submission (by hand)
+
+1. Download the `murmurvault-msix-<version>` artifact from the run.
+2. In Partner Center → MurmurVault → a new submission → Packages, upload
+   the `.msixbundle`. Partner Center checks the identity and that the
+   version is higher than the last one.
+3. Update the listing text if it changed, then submit for certification.
+
+Only stable versions go to the Store. A pre-release maps to the same MSIX
+version as its stable release (`0.2.0-rc.1` and `0.2.0` are both
+`0.2.0.0`), so its artifact is named `…-sideload-only` and the run warns.
+Uploading it would make the Store refuse the real `0.2.0`.
 
 ## Stable and pre-release feeds
 

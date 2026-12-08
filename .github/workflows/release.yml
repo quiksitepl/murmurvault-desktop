@@ -1,11 +1,14 @@
-name: Release (macOS)
+name: Release
 
-# Signed, notarized macOS release + updater feed on GitHub Releases.
+# macOS: signed, notarized DMG + updater feed on GitHub Releases.
+# Windows: unsigned x64 + ARM64 MSIX bundle for a manual Partner Center
+# upload (the Store signs it); a workflow artifact, never a release asset
+# (plan Q4: no direct Windows download).
 #
 # Runs only from a v* tag push or a manual dispatch, never from pull
-# requests. The job uses the `release` environment: it waits for the
-# required reviewer, and only that environment holds the Apple and minisign
-# secrets.
+# requests. The platform jobs use the `release` environment: they wait for
+# the required reviewer, and only that environment holds the release
+# secrets. Process: docs/release.md.
 #
 # Versions with a pre-release part (e.g. 0.0.1-m0.1) are published as
 # GitHub pre-releases and use the pre-release update feed
@@ -34,8 +37,51 @@ env:
   REPO_URL: https://github.com/${{ github.repository }}
 
 jobs:
+  meta:
+    name: Version and commit
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      feed: ${{ steps.version.outputs.feed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # The release environment admits main and v* tags, but a tag can point
+      # at any commit: release only what is on main.
+      - name: Commit is on main
+        run: |
+          git fetch --no-tags origin main
+          rc=0
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || rc=$?
+          case "$rc" in
+            0) ;;
+            1) echo "::error::$GITHUB_SHA is not on main. Tag a commit from main."; exit 1 ;;
+            *) echo "::error::Could not compare $GITHUB_SHA with main (git exit $rc)."; exit 1 ;;
+          esac
+
+      - name: Version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then v="${GITHUB_REF_NAME#v}"; else v="${INPUT_VERSION#v}"; fi
+          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<<"$v" || { echo "bad version: $v" >&2; exit 1; }
+          case "$v" in *-*) pre=true; feed="$REPO_URL/releases/download/feed-prerelease/latest.json" ;;
+                       *) pre=false; feed="$REPO_URL/releases/latest/download/latest.json" ;; esac
+          {
+            echo "version=$v"
+            echo "tag=v$v"
+            echo "prerelease=$pre"
+            echo "feed=$feed"
+          } >> "$GITHUB_OUTPUT"
+
   macos:
     name: macOS universal (sign, notarize, staple, feed)
+    needs: meta
     runs-on: macos-15
     environment: release
     timeout-minutes: 90
@@ -66,41 +112,10 @@ jobs:
           fi
 
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      # The release environment admits main and v* tags, but a tag can point
-      # at any commit: release only what is on main.
-      - name: Commit is on main
-        run: |
-          git fetch --no-tags origin main
-          rc=0
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || rc=$?
-          case "$rc" in
-            0) ;;
-            1) echo "::error::$GITHUB_SHA is not on main. Tag a commit from main."; exit 1 ;;
-            *) echo "::error::Could not compare $GITHUB_SHA with main (git exit $rc)."; exit 1 ;;
-          esac
 
       # Before the build, so a failing install costs seconds, not a build.
       - name: Tools
         run: brew install minisign
-
-      - name: Version
-        id: version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then v="${GITHUB_REF_NAME#v}"; else v="${INPUT_VERSION#v}"; fi
-          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<<"$v" || { echo "bad version: $v" >&2; exit 1; }
-          case "$v" in *-*) pre=true; feed="$REPO_URL/releases/download/feed-prerelease/latest.json" ;;
-                       *) pre=false; feed="$REPO_URL/releases/latest/download/latest.json" ;; esac
-          {
-            echo "version=$v"
-            echo "tag=v$v"
-            echo "prerelease=$pre"
-            echo "feed=$feed"
-          } >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -162,8 +177,8 @@ jobs:
 
       - name: Channel config
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-          FEED: ${{ steps.version.outputs.feed }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          FEED: ${{ needs.meta.outputs.feed }}
         run: |
           # CFBundleVersion = run number: monotonic, numeric (the short version
           # string keeps the semver, pre-release part included).
@@ -213,8 +228,8 @@ jobs:
 
       - name: latest.json
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
           b=target/universal-apple-darwin/release/bundle/macos
           # shellcheck disable=SC2016 # JavaScript template literals, not shell.
@@ -259,9 +274,9 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          TAG: ${{ steps.version.outputs.tag }}
-          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
         run: |
           set -euo pipefail
           b=target/universal-apple-darwin/release/bundle
@@ -283,3 +298,76 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12" src-tauri/signing/release.provisionprofile
           if [ -n "${KEYCHAIN_PATH:-}" ]; then security delete-keychain "$KEYCHAIN_PATH" || true; fi
+
+  windows:
+    name: Windows MSIX bundle (x64 + ARM64, unsigned for the Store)
+    needs: meta
+    runs-on: windows-latest
+    environment: release
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: microsoft/setup-WinAppCli@v0.3
+
+      - name: Channel config
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          node -e 'require("fs").writeFileSync(process.argv[2], JSON.stringify({ version: process.argv[1] }))' \
+            "$VERSION" "$RUNNER_TEMP/channel.json"
+          cat "$RUNNER_TEMP/channel.json"
+
+      # Release profile, release feature set (no probe), no installer: the
+      # MSIX is the only Windows package.
+      - name: Build x64 and ARM64 (tauri)
+        run: |
+          for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+            npm run tauri -- build --no-bundle --target "$t" --config "$RUNNER_TEMP/channel.json"
+          done
+
+      # scripts/msix.mjs checks each exe (probe-free, right architecture)
+      # and the manifest identity (plan §5) before staging.
+      - name: Stage and pack
+        id: pack
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          out=msix/dist
+          node scripts/msix.mjs stage --exe target/x86_64-pc-windows-msvc/release/murmurvault-desktop.exe \
+            --arch x64 --version "$VERSION" --out "$out/x64"
+          node scripts/msix.mjs stage --exe target/aarch64-pc-windows-msvc/release/murmurvault-desktop.exe \
+            --arch arm64 --version "$VERSION" --out "$out/arm64"
+          # A pre-release maps to the same MSIX version as its stable release
+          # (scripts/msix.mjs): its bundle is for sideload tests only.
+          name="murmurvault-msix-$VERSION"
+          if [ "$PRERELEASE" = true ]; then
+            name="$name-sideload-only"
+            echo "::warning::Pre-release $VERSION: do not upload this bundle to Partner Center. It has the same MSIX version as the stable release, which the Store would then refuse."
+          fi
+          winapp pack "$out/x64" "$out/arm64" --no-sign --output "$out/MurmurVault_$VERSION.msixbundle"
+          ls -l "$out"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: msix/dist/*.msixbundle
+          if-no-files-found: error
+          retention-days: 90
