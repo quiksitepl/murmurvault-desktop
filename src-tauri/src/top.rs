@@ -42,8 +42,11 @@ use crate::writes::{call, with_vault};
 pub const TOP_EVENT: &str = "top-reveal-changed";
 
 /// How much earlier than the server this computer closes the window: the
-/// verify answer's time on the way back.
+/// verify answer's time on the way back, and the server's `Date` in whole
+/// seconds.
 const MARGIN: Duration = Duration::from_secs(3);
+/// The shortest reveal window a vault can have (the server's 30-900 s).
+const SHORTEST: Duration = Duration::from_secs(30);
 
 impl From<TopError> for CommandError {
     fn from(e: TopError) -> Self {
@@ -81,19 +84,40 @@ fn windows<T>(f: impl FnOnce(&mut HashMap<VaultRef, Window>) -> T) -> T {
 
 /// The open window of `vault` under `unlock`; an ended one is dropped.
 fn open_window<T>(vault: VaultRef, unlock: u64, f: impl FnOnce(&mut Window) -> T) -> Option<T> {
-    windows(|all| {
+    all(|w| {
         // Over: dropped. Another unlock's window is left to `clear_from`
         // (the caller may hold a stale unlock id).
-        if all.get(&vault).is_some_and(|w| w.until <= Instant::now()) {
-            all.remove(&vault);
+        if w.open.get(&vault).is_some_and(|w| w.until <= Instant::now()) {
+            remove(w, vault);
         }
-        all.get_mut(&vault).filter(|w| w.unlock == unlock).map(f)
+        w.open.get_mut(&vault).filter(|w| w.unlock == unlock).map(f)
     })
+}
+
+/// Drop the window of `vault`; if it had revealed anything, the sweeper
+/// tells the webview (its views of them seal).
+fn remove(w: &mut Windows, vault: VaultRef) -> bool {
+    let Some(old) = w.open.remove(&vault) else {
+        return false;
+    };
+    if !old.values.is_empty() {
+        w.changed.push(vault);
+    }
+    true
 }
 
 /// Close the window of `vault` (and drop what it revealed).
 fn close(vault: VaultRef) -> bool {
-    windows(|all| all.remove(&vault).is_some())
+    all(|w| remove(w, vault))
+}
+
+/// Entry `id` at `revision` is still revealed under `unlock`: a run typing
+/// it stops when its window ends or it is hidden.
+pub(crate) fn still_revealed(vault: VaultRef, unlock: u64, id: u64, revision: &str) -> bool {
+    open_window(vault, unlock, |w| {
+        w.values.get(&id).is_some_and(|(at, _)| at == revision)
+    })
+    .unwrap_or(false)
 }
 
 /// The keyring changed for `vault`: a window whose unlock is over closes.
@@ -234,10 +258,8 @@ pub async fn vault_reveal_verify(
     }
     let (generation, unlock, state) = state_of(&vaults, vault)?;
     let body = CodeBody { code: &entered };
-    // Counted from before the request: the server's window started no
-    // earlier than this.
+    // The server's window started no earlier than this.
     let asked = Instant::now();
-    let asked_at = SystemTime::now();
     let window = call::<RevealWindow, _>(
         &vaults,
         generation,
@@ -247,14 +269,20 @@ pub async fn vault_reveal_verify(
     )
     .await
     .map_err(CommandError::from)?;
-    let now = asked_at.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let received = Instant::now();
+    // The server's time now, from this answer's `Date`: its end is read on
+    // its clock, whatever this computer's says.
+    let local = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let server_now = local.saturating_add_signed(vaults.session.api().server_clock_skew_secs());
     let ends = window.as_ref().and_then(|w| unix_seconds(&w.window_expires_at));
-    let length = window_length(state.top_window_seconds.into(), ends, now);
+    let until = window_until(asked, received, state.top_window_seconds.into(), ends, server_now);
     // Still the unlock the code was entered under: a lock meanwhile ends it.
     if !vaults.keyring.unlocked_at(vault, unlock) {
         return Err(locked());
     }
-    let until = asked + length;
     open_until(vault, unlock, until);
     Ok(WindowView {
         seconds: until
@@ -264,18 +292,22 @@ pub async fn vault_reveal_verify(
     })
 }
 
-/// How long a window just opened lasts here: the vault's setting as cached,
-/// or the server's end if that is sooner (a setting changed since the last
-/// sync), less [`MARGIN`], and at least a second. A clock that disagrees
-/// with the server only ever shortens it; an end already past leaves the
-/// minimum. An end that can not be read (not UTC, malformed) leaves the
-/// cached setting.
-fn window_length(setting_secs: u64, ends: Option<u64>, now: u64) -> Duration {
-    let mut length = Duration::from_secs(setting_secs);
-    if let Some(ends) = ends {
-        length = length.min(Duration::from_secs(ends.saturating_sub(now)));
-    }
-    length.saturating_sub(MARGIN).max(Duration::from_secs(1))
+/// When a window just opened ends here, never after the server's: the
+/// vault's setting as cached, counted from before the code was sent
+/// (`asked`), or the time left until the server's end on the server's
+/// clock (`server_now`, from the answer's `Date`), counted from when the
+/// answer came (`received`), whichever is sooner; less [`MARGIN`] (the
+/// `Date` header's whole seconds), and at least a second. An end that can
+/// not be read (not UTC, malformed) counts as the shortest window the
+/// server allows ([`SHORTEST`]): the cached setting may be older than a
+/// shorter one set since.
+fn window_until(asked: Instant, received: Instant, setting_secs: u64, ends: Option<u64>, server_now: u64) -> Instant {
+    let left = ends.map_or(SHORTEST, |ends| Duration::from_secs(ends.saturating_sub(server_now)));
+    let until = (asked + Duration::from_secs(setting_secs)).min(received + left);
+    until
+        .checked_sub(MARGIN)
+        .unwrap_or(received)
+        .max(received + Duration::from_secs(1))
 }
 
 /// Open the window of `vault` under `unlock` until `until`. A second code
@@ -480,26 +512,44 @@ mod tests {
     }
 
     #[test]
-    fn a_window_lasts_the_setting_or_until_the_servers_end() {
-        let secs = |d: Duration| d.as_secs();
+    fn a_window_never_outlasts_the_servers() {
+        let asked = Instant::now();
+        let received = asked + Duration::from_secs(2);
+        let secs = |until: Instant| until.duration_since(asked).as_secs();
+        // The server's end on its own clock, 1000 now: 60 s left.
         assert_eq!(
-            secs(window_length(180, None, 1_000)),
-            177,
-            "unreadable end: the setting"
+            secs(window_until(asked, received, 180, Some(1_060), 1_000)),
+            59,
+            "the server's end"
         );
         assert_eq!(
-            secs(window_length(180, Some(1_300), 1_000)),
-            177,
+            secs(window_until(asked, received, 40, Some(1_060), 1_000)),
+            37,
             "the setting is sooner"
         );
+        // A setting cut from 900 to 30 since the last sync, whatever this
+        // computer's clock says: the server's clock decides.
+        assert_eq!(secs(window_until(asked, received, 900, Some(1_030), 1_000)), 29);
         assert_eq!(
-            secs(window_length(180, Some(1_060), 1_000)),
-            57,
-            "the server's end is sooner"
+            secs(window_until(asked, received, 180, Some(1_000), 1_000)),
+            3,
+            "ended: a second"
         );
-        assert_eq!(secs(window_length(180, Some(1_000), 1_000)), 1, "ended: the minimum");
-        assert_eq!(secs(window_length(180, Some(900), 1_000)), 1, "past: the minimum");
-        assert_eq!(secs(window_length(2, None, 1_000)), 1, "shorter than the margin");
+        assert_eq!(
+            secs(window_until(asked, received, 180, Some(900), 1_000)),
+            3,
+            "past: a second"
+        );
+        assert_eq!(
+            secs(window_until(asked, received, 900, None, 1_000)),
+            29,
+            "unreadable: the shortest"
+        );
+        assert_eq!(
+            secs(window_until(asked, received, 2, Some(1_060), 1_000)),
+            3,
+            "below the margin"
+        );
     }
 
     #[test]
@@ -534,6 +584,30 @@ mod tests {
         assert_eq!(unix_seconds("2024-02-29T23:59:59.123Z"), Some(1_709_251_199));
         assert_eq!(unix_seconds("2026-12-08T10:03:00+01:00"), None, "not UTC");
         assert_eq!(unix_seconds("garbage"), None);
+    }
+
+    #[test]
+    fn a_window_the_server_closed_tells_the_webview_and_stops_typing() {
+        let vault = VaultRef::private(105);
+        opened(vault, 2, Duration::from_secs(60));
+        assert!(still_revealed(vault, 2, 9, "r9"));
+        assert!(!still_revealed(vault, 2, 9, "r8"), "another revision");
+        assert!(!still_revealed(vault, 3, 9, "r9"), "another unlock");
+        assert!(close(vault));
+        assert!(!still_revealed(vault, 2, 9, "r9"));
+        assert!(all(|w| w.changed.contains(&vault)), "the webview hears it");
+
+        // Hidden while it types: the run stops.
+        let hidden = VaultRef::private(106);
+        opened(hidden, 2, Duration::from_secs(60));
+        forget(hidden, 9);
+        assert!(!still_revealed(hidden, 2, 9, "r9"));
+
+        // Over before the sweeper ran: dropped on the next look, and said.
+        let over = VaultRef::private(107);
+        opened(over, 2, Duration::ZERO);
+        assert!(!still_revealed(over, 2, 9, "r9"));
+        assert!(all(|w| w.changed.contains(&over)));
     }
 
     #[test]

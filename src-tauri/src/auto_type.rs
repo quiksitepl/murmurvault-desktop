@@ -512,7 +512,11 @@ fn type_candidate(
         Typed::Value(value) if kinds == Kinds::Any => vec![Step::Text(value.expose())],
         Typed::Value(_) => return Err(Notice::code("E_VALIDATION")),
     };
-    let still_unlocked = || vaults.keyring.unlocked_at(c.vault, c.unlock);
+    // A top entry stops too once its reveal ends (window over, Hide).
+    let still_unlocked = || {
+        vaults.keyring.unlocked_at(c.vault, c.unlock)
+            && (c.tier != Tier::Top || crate::top::still_revealed(c.vault, c.unlock, c.id, &c.revision))
+    };
     let report = autotype::type_sequence(target, &steps, options, &still_unlocked);
     drop(steps);
     drop(typed);
