@@ -390,10 +390,32 @@ describe("settings", () => {
     await crash.setValue(false);
     await flushPromises();
     expect(calls("settings_set_crash_reports")).toEqual([{ on: false }]);
+    // Pending: neither on nor off.
+    expect(crash.element.indeterminate).toBe(true);
     expect(crash.element.checked).toBe(true);
     answer(true);
     await flushPromises();
+    expect(crash.element.indeterminate).toBe(false);
     expect(crash.element.checked).toBe(false);
+  });
+
+  it("shows protection from capture as neither on nor off while it changes", async () => {
+    let answer: () => void = () => {};
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings();
+      if (cmd === "settings_set_capture_exclusion") return new Promise<void>((resolve) => (answer = resolve));
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    const capture = w.find<HTMLInputElement>('[data-test="capture-exclusion"]');
+    await capture.setValue(false);
+    await flushPromises();
+    expect(capture.element.indeterminate).toBe(true);
+    expect(capture.attributes("aria-busy")).toBe("true");
+    answer();
+    await flushPromises();
+    expect(capture.element.indeterminate).toBe(false);
+    expect(capture.element.checked).toBe(false);
   });
 
   it("shows crash reports off for this run when the opt-out couldn't be saved, on a later visit too", async () => {

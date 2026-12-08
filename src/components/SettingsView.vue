@@ -98,14 +98,19 @@ const crashReports = ref<boolean | null>(null);
 const captureFailed = ref(false);
 /** Crash reports are off for this run, but that couldn't be saved. */
 const crashUnsaved = ref(false);
-/** One privacy save at a time: a quick second click waits for the first to land. */
-const privacyBusy = ref(false);
+/**
+ * The privacy change Rust is applying: its box shows neither on nor off (Rust may have changed it
+ * already, or not yet). One at a time: a quick second click waits for the first to land.
+ */
+const pending = ref<"capture" | "crash" | null>(null);
+const privacyBusy = computed(() => pending.value !== null);
 /**
  * Shows only what Rust confirmed: the box stays as it was until Rust answers (a click alone changes
  * nothing). A failed change leaves it as it was (Rust changed nothing), then shows what Rust says
  * holds.
  */
 const toggle = (
+  which: "capture" | "crash",
   ev: Event,
   state: typeof captureExclusion,
   save: (on: boolean) => Promise<void>,
@@ -118,7 +123,7 @@ const toggle = (
     // The click ticked the box already: back until Rust says.
     box.checked = before;
     if (privacyBusy.value) return;
-    privacyBusy.value = true;
+    pending.value = which;
     try {
       await save(!before);
       state.value = !before;
@@ -127,7 +132,7 @@ const toggle = (
       await failed();
       throw e;
     } finally {
-      privacyBusy.value = false;
+      pending.value = null;
     }
   });
 /**
@@ -143,12 +148,13 @@ const reread = async () => {
   crashUnsaved.value = s.crashReportsUnsaved;
 };
 const toggleCapture = (ev: Event) =>
-  toggle(ev, captureExclusion, settingsSetCaptureExclusion, {
+  toggle("capture", ev, captureExclusion, settingsSetCaptureExclusion, {
     saved: () => (captureFailed.value = false),
     failed: () => reloadPrivacy(() => (captureFailed.value = true)),
   });
 const toggleCrashReports = (ev: Event) =>
   toggle(
+    "crash",
     ev,
     crashReports,
     // An opt-out that holds for this run but couldn't be saved: shown off, and said.
@@ -365,6 +371,8 @@ const doSignOut = async () => {
             type="checkbox"
             data-test="capture-exclusion"
             :checked="captureExclusion"
+            :indeterminate="pending === 'capture'"
+            :aria-busy="pending === 'capture'"
             :disabled="privacyBusy"
             @change="toggleCapture"
           />
@@ -383,6 +391,8 @@ const doSignOut = async () => {
             type="checkbox"
             data-test="crash-reports"
             :checked="crashReports ?? false"
+            :indeterminate="pending === 'crash'"
+            :aria-busy="pending === 'crash'"
             :disabled="privacyBusy"
             @change="toggleCrashReports"
           />
