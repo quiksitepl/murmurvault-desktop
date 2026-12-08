@@ -21,6 +21,8 @@ export type Settings = {
   clipboardChoices: number[];
   /** The language picked here; null follows the account's, else the OS's. */
   locale: Locale | null;
+  /** The language picked here hasn't reached the account yet (it is sent again). */
+  localeUnsynced: boolean;
   launchAtLogin: LaunchAtLogin;
 };
 

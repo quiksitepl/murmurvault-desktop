@@ -160,14 +160,21 @@ pub struct SettingsView {
     pub clipboard_clear_secs: u64,
     pub clipboard_choices: [u64; 5],
     pub locale: Option<String>,
+    /// The language picked here hasn't reached the account yet.
+    pub locale_unsynced: bool,
     pub launch_at_login: LaunchAtLogin,
 }
 
 #[tauri::command]
 pub async fn settings_get(settings: State<'_, Settings>) -> Result<SettingsView, CommandError> {
-    let (clipboard_clear_secs, locale) = {
+    let (clipboard_clear_secs, locale, locale_unsynced) = {
         let inner = settings.slot();
-        (inner.stored.clipboard_clear_secs, inner.stored.locale.clone())
+        let s = &inner.stored;
+        (
+            s.clipboard_clear_secs,
+            s.locale.clone(),
+            s.locale_unsynced_for.is_some(),
+        )
     };
     let launch_at_login = tauri::async_runtime::spawn_blocking(login::state)
         .await
@@ -176,6 +183,7 @@ pub async fn settings_get(settings: State<'_, Settings>) -> Result<SettingsView,
         clipboard_clear_secs,
         clipboard_choices: CLIPBOARD_CHOICES,
         locale,
+        locale_unsynced,
         launch_at_login,
     })
 }
@@ -307,7 +315,13 @@ pub fn on_session_change<R: Runtime>(app: &AppHandle<R>, status: &Status) {
     match unsynced(&stored, status) {
         Unsynced::Nothing => {}
         Unsynced::Arrived => {
-            let _ = settings.update(|s| s.locale_unsynced_for = None);
+            // Only the marker this status answered: a newer choice that
+            // failed meanwhile keeps its own.
+            let _ = settings.update(|s| {
+                if (&s.locale, s.locale_unsynced_for) == (&stored.locale, stored.locale_unsynced_for) {
+                    s.locale_unsynced_for = None;
+                }
+            });
         }
         Unsynced::Send(locale, id) => {
             let handle = app.clone();

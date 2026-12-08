@@ -104,6 +104,8 @@ onMounted(() =>
     clipboardSecs.value = s.clipboardClearSecs;
     clipboardChoices.value = s.clipboardChoices;
     launch.value = s.launchAtLogin;
+    // Still on its way since an earlier visit.
+    if (s.localeUnsynced) localeNotSynced.value = true;
   }),
 );
 

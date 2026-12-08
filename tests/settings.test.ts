@@ -225,6 +225,7 @@ const settings = (over: Record<string, unknown> = {}) => ({
   clipboardClearSecs: 30,
   clipboardChoices: [0, 10, 30, 60, 120],
   locale: null,
+  localeUnsynced: false,
   launchAtLogin: "off",
   ...over,
 });
@@ -259,6 +260,14 @@ describe("settings", () => {
     await flushPromises();
     expect(calls("account_set_locale")).toEqual([{ locale: "pl" }]);
     expect(w.find('[data-test="locale-not-synced"]').exists()).toBe(true);
+
+    // Still not sent when Settings opens again: still said.
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === "settings_get" ? settings({ locale: "pl", localeUnsynced: true }) : undefined,
+    );
+    const again = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    expect(again.find('[data-test="locale-not-synced"]').exists()).toBe(true);
   });
 
   it("turns launch at login on, and hides it where it can't work", async () => {
