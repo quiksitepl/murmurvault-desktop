@@ -170,12 +170,18 @@ impl Matching {
     }
 }
 
-/// The registrable domain of an `http:` or `https:` address (any case).
-/// Any other scheme (`about:`, `file:`, `chrome:`, `blob:`, `data:`) or an
+/// The registrable domain of an `http:` or `https:` address (any case),
+/// also inside a `blob:` address (`blob:https://site/…` has that site's
+/// origin). Any other scheme (`about:`, `file:`, `chrome:`, `data:`) or an
 /// address without a host has none: those pages are not a site a login
 /// belongs to.
 fn web_domain(url: &str) -> Option<Zeroizing<String>> {
-    let (scheme, _) = url.trim().split_once("://")?;
+    let url = url.trim();
+    let url = match url.get(..5) {
+        Some(blob) if blob.eq_ignore_ascii_case("blob:") => &url[5..],
+        _ => url,
+    };
+    let (scheme, _) = url.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
@@ -752,6 +758,15 @@ mod tests {
             site("google.com")
         );
         assert_eq!(Matching::of(true, Some("http://localhost:3000/")), site("localhost"));
+        // A blob page has its creator's origin.
+        assert_eq!(
+            Matching::of(true, Some("blob:https://evil.example/1234")),
+            site("evil.example")
+        );
+        assert_eq!(
+            Matching::of(true, Some("BLOB:https://github.com/1")),
+            site("github.com")
+        );
         assert_eq!(Matching::of(true, Some("https://192.168.1.1/")), site("192.168.1.1"));
         assert_eq!(
             Matching::of(true, Some("https://github.com@evil.example/")),
@@ -765,7 +780,8 @@ mod tests {
             Some("about:blank"),
             Some("chrome://settings"),
             Some("file:///Users/me/login.html"),
-            Some("blob:https://github.com/1234"),
+            Some("blob:null/1234"),
+            Some("blob:blob:https://github.com/1234"),
             Some("data:text/html,github.com"),
             Some("view-source:https://github.com/"),
             Some("javascript://github.com"),
