@@ -215,10 +215,13 @@ pub async fn settings_get(
     account: State<'_, Account>,
     settings: State<'_, Settings>,
 ) -> Result<SettingsView, CommandError> {
-    let stored = settings.slot().stored.clone();
     let launch_at_login = tauri::async_runtime::spawn_blocking(login::state)
         .await
         .unwrap_or(LaunchAtLogin::Unsupported);
+    // After any privacy change still being applied (a view opened meanwhile
+    // gets what it led to), and all of it read at once.
+    let _one = settings.toggling.lock().await;
+    let stored = settings.slot().stored.clone();
     Ok(SettingsView {
         clipboard_clear_secs: stored.clipboard_clear_secs,
         clipboard_choices: CLIPBOARD_CHOICES,
