@@ -4,10 +4,12 @@ Desktop companion for [MurmurVault](https://murmurvault.com) on macOS 15+ and
 Windows 10 22H2 / 11. It is built with Tauri 2: a Rust core with the system
 webview, and a Vue 3 + TypeScript + Vite + Tailwind 4 UI.
 
-**Status: M1 (core) in progress.** Browser sign-in (RFC 8252 loopback) and
-the device token in the OS keychain work; the vault cache, unlock and the
-vault UI follow. The window is still the M0 debug screen, with an Account
-card on top. See [`docs/m0-report.md`](docs/m0-report.md) for the spike.
+**Status: v1 feature-complete (M0–M4).** The app covers browsing, copying,
+auto-type, the search palette, soft writes, top reveal and settings.
+Releases: a notarized DMG on GitHub Releases with in-app updates (macOS),
+and the Microsoft Store (Windows). See [`docs/release.md`](docs/release.md),
+the [release checklist](docs/release-checklist.md) and the
+[Store listing](docs/store-listing.md).
 
 Dev bundles (`com.murmurvault.desktop.dev`) talk to
 `https://staging.murmurvault.com`, every other build to
@@ -22,10 +24,10 @@ Dev bundles (`com.murmurvault.desktop.dev`) talk to
 | `crates/client` | `/api/v1` client (reqwest + rustls with the OS certificate verifier; Rust is the only HTTP client), RFC 8252 loopback sign-in with PKCE, the device token in the macOS data-protection keychain / Windows Credential Manager, and the session rules (401 wipe, 423 frozen, 426 update) with a marker-guarded account wipe. No Tauri. |
 | `crates/input` | Global-chord parsing and validation, and auto-type (macOS CGEvent Unicode, Windows SendInput `KEYEVENTF_UNICODE`) with the safety checks. |
 | `src-tauri` | Tauri app: commands, hotkeys, platform probes (`src/platform/{macos,win}.rs`), config, capabilities. |
-| `src` | Vue debug screen; `src/lib/probe.ts` holds the typed command wrappers. |
+| `src` | Vue 3 UI: the main window and the palette; `src/lib/` holds the typed command wrappers. |
 | `tests` | Vitest (Tauri commands mocked). |
-| `msix` | MSIX manifest with the Store identity, plus `winapp` packaging steps. |
-| `docs` | M0 report and the Windows test checklist. |
+| `msix` | MSIX manifest with the Store identity, plus `winapp` packaging steps (`scripts/msix.mjs` stages a package). |
+| `docs` | Release process, release checklist, Store listing text, the M0 report and the Windows test checklist. |
 
 ## Prerequisites
 
