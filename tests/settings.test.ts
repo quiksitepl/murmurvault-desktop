@@ -340,6 +340,28 @@ describe("settings", () => {
     expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
   });
 
+  it("warns when what holds after a failed privacy change can't be read back", async () => {
+    let loaded = false;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") {
+        if (loaded) throw fail("E_IO");
+        loaded = true;
+        return settings({ crashReports: true });
+      }
+      if (cmd.startsWith("settings_set_")) throw fail("E_SETTINGS_SAVE");
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    await w.find('[data-test="capture-exclusion"]').trigger("change");
+    await flushPromises();
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
+    await w.find('[data-test="crash-reports"]').trigger("change");
+    await flushPromises();
+    expect(w.find<HTMLInputElement>('[data-test="crash-reports"]').element.checked).toBe(false);
+    expect(w.find('[data-test="crash-reports-unsaved"]').exists()).toBe(true);
+    expect(w.find('[data-test="settings-error"]').exists()).toBe(true);
+  });
+
   it("shows crash reports off for this run when the opt-out couldn't be saved, on a later visit too", async () => {
     invoke.mockImplementation(async (cmd: string) =>
       cmd === "settings_get" ? settings({ crashReports: false, crashReportsUnsaved: true }) : undefined,

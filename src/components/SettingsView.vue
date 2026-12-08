@@ -107,7 +107,11 @@ const privacyBusy = ref(false);
 const toggle = (
   state: typeof captureExclusion,
   save: (on: boolean) => Promise<void>,
-  { offHoldsAnyway = false, saved = () => {}, failed = async () => {} } = {},
+  {
+    offHoldsAnyway = false,
+    saved = () => {},
+    failed = async (_wasOn: boolean) => {},
+  }: { offHoldsAnyway?: boolean; saved?: () => void; failed?: (wasOn: boolean) => Promise<void> } = {},
 ) =>
   guard(async () => {
     if (state.value === null || privacyBusy.value) return;
@@ -119,14 +123,18 @@ const toggle = (
       saved();
     } catch (e) {
       if (!(offHoldsAnyway && before)) state.value = before;
-      await failed().catch(() => {});
+      await failed(before);
       throw e;
     } finally {
       privacyBusy.value = false;
     }
   });
-/** After a failed change: what holds now, as Rust has it. */
-const reloadPrivacy = async () => {
+/**
+ * After a failed change: what holds now, as Rust has it. If even that can't be read, the warning
+ * shows (`unknown`): what holds can't be known, so it isn't shown as fine.
+ */
+const reloadPrivacy = (unknown: () => void) => reread().catch(unknown);
+const reread = async () => {
   const s = await settingsGet();
   captureExclusion.value = s.captureExclusion;
   captureFailed.value = s.captureExclusionFailed;
@@ -136,13 +144,14 @@ const reloadPrivacy = async () => {
 const toggleCapture = () =>
   toggle(captureExclusion, settingsSetCaptureExclusion, {
     saved: () => (captureFailed.value = false),
-    failed: reloadPrivacy,
+    failed: () => reloadPrivacy(() => (captureFailed.value = true)),
   });
 const toggleCrashReports = () =>
   toggle(crashReports, settingsSetCrashReports, {
     offHoldsAnyway: true,
     saved: () => (crashUnsaved.value = false),
-    failed: reloadPrivacy,
+    // An opt-out holds for this run even when it can't be saved (Rust).
+    failed: (wasOn) => reloadPrivacy(() => (crashUnsaved.value ||= wasOn)),
   });
 
 // Launch at login (default off).
