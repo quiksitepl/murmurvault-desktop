@@ -125,10 +125,12 @@ exe.
 - **WebView2:** the MSIX does not bundle WebView2. Windows 11 has it built in.
   Windows 10 22H2 normally has it through Edge. If the app opens to a blank
   window, install the Evergreen runtime.
-- **Version:** `Version` must be four parts, the last one 0, and must
-  increase on every Store upload. `scripts/msix.mjs` maps `X.Y.Z` to
-  `X.Y.Z.0`; a pre-release maps to the same number, so pre-release packages
-  are for sideloading only.
+- **Version:** `Version` must be four parts, the first not 0 and the last
+  0, and must increase on every Store upload. `scripts/msix.mjs` maps
+  `X.Y.Z` to `X.Y.Z.0`; a pre-release maps to the same number, so
+  pre-release packages are for sideloading only, and so are `0.x` ones
+  (`node scripts/msix.mjs store-check --version <v>` says why). The
+  `0.1.0` in the commands above is a sideload example.
 - **Assets:** generated from the app icon by `npx tauri icon`. The final
   Store tiles (wide, splash, scaled variants) are M4 work
   (`winapp manifest update-assets <image>`).

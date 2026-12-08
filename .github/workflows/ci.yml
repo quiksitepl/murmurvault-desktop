@@ -149,7 +149,7 @@ jobs:
           for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
             cargo build -p murmurvault-desktop --locked --target "$t"
           done
-      - uses: microsoft/setup-WinAppCli@v0.3
+      - uses: microsoft/setup-WinAppCli@9288bd0729bd3f71e2ed1b9eb247dc91470b824e # v0.3
       - name: Stage and pack
         run: |
           set -euo pipefail
@@ -160,6 +160,7 @@ jobs:
             --arch arm64 --version 0.1.0 --out "$out/arm64"
           winapp pack "$out/x64" "$out/arm64" --no-sign --output "$out/MurmurVault_ci.msixbundle"
           ls -l "$out"
+          node scripts/msix.mjs check-bundle --bundle "$out/MurmurVault_ci.msixbundle" --version 0.1.0
       - uses: actions/upload-artifact@v7
         with:
           name: murmurvault-msix-ci-unsigned

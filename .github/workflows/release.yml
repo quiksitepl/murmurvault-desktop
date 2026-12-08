@@ -25,8 +25,9 @@ on:
         description: "Version without the v, e.g. 0.0.1-m0.1 (tag v<version> is created on this commit)"
         required: true
 
+# Only the macOS job publishes; it asks for write itself.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -69,7 +70,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then v="${GITHUB_REF_NAME#v}"; else v="${INPUT_VERSION#v}"; fi
-          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<<"$v" || { echo "bad version: $v" >&2; exit 1; }
+          grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' <<<"$v" || { echo "bad version: $v" >&2; exit 1; }
           case "$v" in *-*) pre=true; feed="$REPO_URL/releases/download/feed-prerelease/latest.json" ;;
                        *) pre=false; feed="$REPO_URL/releases/latest/download/latest.json" ;; esac
           {
@@ -84,6 +85,8 @@ jobs:
     needs: meta
     runs-on: macos-15
     environment: release
+    permissions:
+      contents: write
     timeout-minutes: 90
     steps:
       # Fails in seconds, before any build, when the environment lacks a
@@ -322,7 +325,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - uses: microsoft/setup-WinAppCli@v0.3
+      - uses: microsoft/setup-WinAppCli@9288bd0729bd3f71e2ed1b9eb247dc91470b824e # v0.3
 
       - name: Channel config
         env:
@@ -346,7 +349,6 @@ jobs:
         id: pack
         env:
           VERSION: ${{ needs.meta.outputs.version }}
-          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
         run: |
           set -euo pipefail
           out=msix/dist
@@ -354,15 +356,19 @@ jobs:
             --arch x64 --version "$VERSION" --out "$out/x64"
           node scripts/msix.mjs stage --exe target/aarch64-pc-windows-msvc/release/murmurvault-desktop.exe \
             --arch arm64 --version "$VERSION" --out "$out/arm64"
-          # A pre-release maps to the same MSIX version as its stable release
-          # (scripts/msix.mjs): its bundle is for sideload tests only.
-          name="murmurvault-msix-$VERSION"
-          if [ "$PRERELEASE" = true ]; then
-            name="$name-sideload-only"
-            echo "::warning::Pre-release $VERSION: do not upload this bundle to Partner Center. It has the same MSIX version as the stable release, which the Store would then refuse."
-          fi
           winapp pack "$out/x64" "$out/arm64" --no-sign --output "$out/MurmurVault_$VERSION.msixbundle"
           ls -l "$out"
+          # What winapp packed: identity, version, one package per architecture.
+          node scripts/msix.mjs check-bundle --bundle "$out/MurmurVault_$VERSION.msixbundle" --version "$VERSION"
+          # Pre-releases (same MSIX version as their stable release) and 0.x
+          # versions (the Store refuses a first part of 0) are for sideload
+          # tests only.
+          name="murmurvault-msix-$VERSION"
+          blocker=$(node scripts/msix.mjs store-check --version "$VERSION")
+          if [ -n "$blocker" ]; then
+            name="$name-sideload-only"
+            echo "::warning::Do not upload this bundle to Partner Center. $blocker"
+          fi
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7

@@ -121,8 +121,15 @@ The Windows job:
      reservation (plan §5);
    - sets the MSIX version to `X.Y.Z.0`;
 3. packs both into one unsigned `MurmurVault_<version>.msixbundle` with
-   `winapp`, and uploads it as the workflow artifact
-   `murmurvault-msix-<version>` (kept 90 days).
+   `winapp`, then reads the bundle's manifest back and checks the identity,
+   the version and that it holds one package per architecture;
+4. uploads it as the workflow artifact `murmurvault-msix-<version>` (kept
+   90 days).
+
+The two jobs don't wait for each other. If one fails, the other may still
+finish: a GitHub release without a Store bundle, or a bundle for a version
+whose release didn't publish. Re-run the failed job from the same run; don't
+move or re-push the tag.
 
 ### Store submission (by hand)
 
@@ -132,10 +139,15 @@ The Windows job:
    version is higher than the last one.
 3. Update the listing text if it changed, then submit for certification.
 
-Only stable versions go to the Store. A pre-release maps to the same MSIX
-version as its stable release (`0.2.0-rc.1` and `0.2.0` are both
-`0.2.0.0`), so its artifact is named `…-sideload-only` and the run warns.
-Uploading it would make the Store refuse the real `0.2.0`.
+Only stable versions from 1.0.0 on go to the Store. For anything else the
+artifact is named `…-sideload-only` and the run warns:
+
+- A pre-release maps to the same MSIX version as its stable release
+  (`1.2.0-rc.1` and `1.2.0` are both `1.2.0.0`). Uploading it would make
+  the Store refuse the real `1.2.0`.
+- The Store refuses an MSIX version whose first part is 0, so no `0.x`
+  release can go to the Store. The first Store release must be `1.0.0` or
+  later.
 
 ## Stable and pre-release feeds
 
