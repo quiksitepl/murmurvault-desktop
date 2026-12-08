@@ -356,6 +356,8 @@ mod tests {
         assert!(is_code("E_REVEAL_WINDOW_CLOSED"));
         assert!(is_code("E_CLIPBOARD"));
         assert!(is_code("E_UI_TYPE_ERROR"), "the webview's own");
+        // Written only in TypeScript (built here so this file doesn't add it).
+        assert!(is_code(&format!("E_UI_{}", "RANGE_ERROR")), "collected from src/");
         // Built at run time: a literal here would be collected as a code.
         assert!(!is_code(&format!("E_{}", "SECRET_PASSWORD")), "looks like one, isn't");
         assert!(!is_code("E_"));

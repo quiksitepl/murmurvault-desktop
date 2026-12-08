@@ -36,13 +36,16 @@ fn error_codes() {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
-        for (i, _) in text.match_indices("\"E_") {
-            let rest = &text[i + 1..];
-            let end = rest
-                .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-                .unwrap_or(rest.len());
-            if rest[end..].starts_with('"') && end > 2 {
-                codes.insert(rest[..end].to_string());
+        // In any quotes TS allows: "E_…", 'E_…' and `E_…`.
+        for quote in ['"', '\'', '`'] {
+            for (i, _) in text.match_indices(&format!("{quote}E_")) {
+                let rest = &text[i + 1..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(rest.len());
+                if rest[end..].starts_with(quote) && end > 2 {
+                    codes.insert(rest[..end].to_string());
+                }
             }
         }
     }

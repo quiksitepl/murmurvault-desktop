@@ -248,16 +248,26 @@ pub async fn settings_set_capture_exclusion<R: Runtime>(
     Ok(())
 }
 
-/// Crash reports on or off: stored, then applied at once, one change at a
-/// time (so what runs is what is stored).
+/// Crash reports on or off, one change at a time: on is applied once
+/// stored, off at once (and stays off for this run if it can't be stored).
 #[tauri::command]
 pub async fn settings_set_crash_reports(settings: State<'_, Settings>, on: bool) -> Result<(), CommandError> {
     let _one = settings.toggling.lock().await;
-    settings.update(|s| s.crash_reports = on)?;
     // Waits for a report being sent to be cancelled: off the async threads.
-    tauri::async_runtime::spawn_blocking(move || crate::crash::set_enabled(on))
-        .await
-        .map_err(|_| code("E_CRASH_REPORTS"))?;
+    let apply = || async move {
+        tauri::async_runtime::spawn_blocking(move || crate::crash::set_enabled(on))
+            .await
+            .map_err(|_| code("E_CRASH_REPORTS"))
+    };
+    // Off takes effect even if it can't be stored (it fails closed for this
+    // run); on only once stored.
+    if !on {
+        apply().await?;
+    }
+    settings.update(|s| s.crash_reports = on)?;
+    if on {
+        apply().await?;
+    }
     Ok(())
 }
 
