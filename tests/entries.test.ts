@@ -28,6 +28,7 @@ const login: Entry = {
   name: "GitHub",
   revision: "r1",
   unlock: 5,
+  revealedFor: null,
   fields: [
     { key: "username", secret: false, empty: false, value: "ada" },
     { key: "password", secret: true, empty: false, value: null },
@@ -111,7 +112,7 @@ describe("EntryDetail", () => {
     backend({ ...login, tier: "top", fields: [] });
     const w = mountDetail({ ...item, tier: "top" });
     await flushPromises();
-    expect(w.find("[data-test=top-note]").exists()).toBe(true);
+    expect(w.find("[data-test=top-reveal]").exists()).toBe(true);
     expect(w.find("[data-test=fields] [data-test^=field-]").exists()).toBe(false);
   });
 

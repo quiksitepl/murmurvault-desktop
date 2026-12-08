@@ -242,6 +242,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), CommandError> {
         held_locks,
     });
     crate::unlock::start_timers(app);
+    crate::top::start_sweeper(app);
     Ok(())
 }
 

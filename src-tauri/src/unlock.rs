@@ -82,6 +82,10 @@ pub fn forward_events<R: Runtime>(app: &AppHandle<R>, keyring: &Keyring) {
         crate::clipboard::clear_from(vault, |unlock| {
             vaults.as_ref().is_some_and(|v| v.keyring.unlocked_at(vault, unlock))
         });
+        // What a top reveal opened goes with its unlock too.
+        crate::top::clear_from(vault, |unlock| {
+            vaults.as_ref().is_some_and(|v| v.keyring.unlocked_at(vault, unlock))
+        });
         let _ = handle.emit(KEYRING_EVENT, change);
     });
 }
@@ -379,7 +383,7 @@ fn passkey_terms<'a>(state: &'a VaultState, credential: &str) -> (&'a str, Optio
 }
 
 /// The passkey ceremony's failure as an error code (mobile's codes).
-fn passkey_error(e: AuthError) -> CommandError {
+pub(crate) fn passkey_error(e: AuthError) -> CommandError {
     code(match e {
         AuthError::Cancelled => "E_PASSKEY_CANCELLED",
         AuthError::NoCredential => "E_PASSKEY_NO_CREDENTIAL",

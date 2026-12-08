@@ -268,6 +268,26 @@ pub enum SecretPayload {
     Soft(CipherDto),
 }
 
+/// `POST …/reveal/verify`: the reveal window opened for this device token.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RevealWindow {
+    pub window_expires_at: String,
+}
+
+/// `POST …/secrets/{secret}/reveal`: a top entry's value, still sealed
+/// (TopSecretValueResource; a team vault's TeamTopSecretValueResource adds
+/// the member's way to the value key).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TopValue {
+    pub value: CipherDto,
+    #[serde(default)]
+    pub top_key_wrapped: Option<String>,
+    #[serde(default)]
+    pub top_key_sealed: Option<String>,
+    #[serde(default)]
+    pub key_version: Option<u64>,
+}
+
 /// BuildSecretClientPayload (+ BuildTeamSecretClientPayload's key fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

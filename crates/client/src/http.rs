@@ -178,6 +178,22 @@ impl ApiClient {
             .data)
     }
 
+    /// [`Self::send_data`], with the server's time when it answered: its
+    /// `Date` header as Unix seconds, `None` when missing or unreadable.
+    /// For a deadline that must be read on the server's clock.
+    pub async fn send_data_dated<T: DeserializeOwned, B: Serialize>(
+        &self,
+        auth: &Bearer,
+        method: Method,
+        path: &str,
+        body: &B,
+    ) -> Result<(T, Option<u64>)> {
+        let (envelope, date) = self
+            .call_dated::<Envelope<T>, B>(method, path, &[], Some(body), Some(auth))
+            .await?;
+        Ok((envelope.data, date))
+    }
+
     /// A call answered with 204 (or whose body is ignored).
     pub async fn send_empty(&self, auth: &Bearer, method: Method, path: &str) -> Result<()> {
         self.call::<serde::de::IgnoredAny, ()>(method, path, &[], None, Some(auth))
@@ -224,6 +240,17 @@ impl ApiClient {
         body: Option<&B>,
         auth: Option<&Bearer>,
     ) -> Result<T> {
+        Ok(self.call_dated(method, path, query, body, auth).await?.0)
+    }
+
+    async fn call_dated<T: DeserializeOwned, B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&B>,
+        auth: Option<&Bearer>,
+    ) -> Result<(T, Option<u64>)> {
         let mut url = self.env.api_url(path);
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
@@ -239,7 +266,7 @@ impl ApiClient {
         }
 
         let mut response = request.send().await.map_err(transport_error)?;
-        self.record_skew(response.headers());
+        let date = self.record_skew(response.headers());
         let status = response.status().as_u16();
         let ok = (200..300).contains(&status);
         // Once the status line is in, a broken, stalled or oversized body
@@ -276,23 +303,25 @@ impl ApiClient {
             } else {
                 &bytes
             };
-            return serde_json::from_slice(text).map_err(|_| ApiError::with_status(ErrorCode::BadResponse, status));
+            return serde_json::from_slice(text)
+                .map(|value| (value, date))
+                .map_err(|_| ApiError::with_status(ErrorCode::BadResponse, status));
         }
         let parsed = serde_json::from_slice::<ErrorBody>(&bytes).ok();
         Err(ApiError::from_response(status, parsed))
     }
 
-    fn record_skew(&self, headers: &HeaderMap) {
-        let Some(date) = headers.get(http::header::DATE).and_then(|v| v.to_str().ok()) else {
-            return;
-        };
-        let Some(server) = parse_http_date(date) else { return };
-        let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
-            return;
-        };
-        if let Ok(mut skew) = self.skew_secs.lock() {
-            *skew = server - now.as_secs() as i64;
+    /// Keep the server's clock offset from this answer's `Date`, and return
+    /// that time (Unix seconds).
+    fn record_skew(&self, headers: &HeaderMap) -> Option<u64> {
+        let date = headers.get(http::header::DATE).and_then(|v| v.to_str().ok())?;
+        let server = parse_http_date(date)?;
+        if let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+            if let Ok(mut skew) = self.skew_secs.lock() {
+                *skew = server - now.as_secs() as i64;
+            }
         }
+        u64::try_from(server).ok()
     }
 }
 
@@ -472,6 +501,18 @@ pub(crate) mod tests {
         assert!(!raw.contains("cookie"));
         // Mock Date is 1994; the skew is hugely negative.
         assert!(client.server_clock_skew_secs() < -900_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_dated_call_gives_the_answers_own_date() {
+        let server = MockServer::start(vec![(200, "", json!({"data": {"id": 7}}).to_string())]).await;
+        let client = server.client();
+        let (thing, date): (Thing, _) = client
+            .send_data_dated(&bearer("t"), Method::POST, "x", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(thing.id, 7);
+        assert_eq!(date, Some(784_111_777));
     }
 
     #[tokio::test]

@@ -39,8 +39,9 @@ export const vaultEntryEditForm = (vault: VaultRef, id: number, revision: string
   invoke<EditForm>("vault_entry_edit_form", { vault, id, revision });
 /** A new entry's uid: asked once per form and resent with every attempt, so nothing saves twice. */
 export const vaultEntryNewUid = () => invoke<string>("vault_entry_new_uid");
-export const vaultEntryCreate = (vault: VaultRef, uid: string, kind: string, draft: Draft) =>
-  invoke<Saved>("vault_entry_create", { vault, uid, kind, draft });
+/** `top`: a top entry (a passkey prompt seals its value; `TopStatus.canCreate` says when it is offered). */
+export const vaultEntryCreate = (vault: VaultRef, uid: string, kind: string, draft: Draft, top = false) =>
+  invoke<Saved>("vault_entry_create", { vault, uid, kind, top, draft });
 /** Save an edit form read at content `revision` (`EditForm.revision`) under `unlock`. */
 export const vaultEntryUpdate = (vault: VaultRef, id: number, revision: string, unlock: number, draft: Draft) =>
   invoke<Saved>("vault_entry_update", { vault, id, revision, unlock, draft });

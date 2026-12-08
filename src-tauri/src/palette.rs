@@ -860,8 +860,6 @@ pub fn palette_autotype<R: Runtime>(
         unlock,
         id,
         revision,
-        // A top row is refused when read (`E_TOP_SECRET`), whatever this says.
-        tier: murmurvault_vault::index::Tier::Soft,
     };
     auto_type::from_palette(&app, run, c);
     Ok(())

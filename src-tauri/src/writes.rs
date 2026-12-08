@@ -24,15 +24,18 @@
 use murmurvault_client::http::Method;
 use murmurvault_client::types::{ApiSecret, VaultKind, VaultRef};
 use murmurvault_client::{ApiError, ErrorCode};
+use murmurvault_core::encoding::to_b64;
 use murmurvault_core::record::SecretString;
+use murmurvault_core::Key32;
 use murmurvault_vault::cache::Snapshot;
 use murmurvault_vault::index::{self, Opener};
 use murmurvault_vault::sync::SyncError;
-use murmurvault_vault::write::{self, Draft, EditForm, Holds, UpdateBody, WriteError};
+use murmurvault_vault::top;
+use murmurvault_vault::write::{self, Draft, EditForm, Holds, StoreBody, UpdateBody, WriteError};
 use murmurvault_vault::UnlockError;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Runtime, State, WebviewWindow};
 
 use crate::account::CommandError;
 use crate::quick_unlock::QuickUnlock;
@@ -50,7 +53,7 @@ impl From<WriteError> for CommandError {
 /// lock and the keyring lock: no lock, sign-out or sync commit lands while
 /// a body is built from them. Returns the session generation `f` ran under,
 /// for the request that follows.
-fn with_vault<T>(
+pub(crate) fn with_vault<T>(
     vaults: &Vaults,
     vault: VaultRef,
     unlock: Option<u64>,
@@ -92,7 +95,7 @@ fn with_vault<T>(
 }
 
 /// Row `id` as cached, if it is still at `revision`.
-fn row_at<'a>(snap: &'a Snapshot, id: u64, revision: &str) -> Result<&'a ApiSecret, CommandError> {
+pub(crate) fn row_at<'a>(snap: &'a Snapshot, id: u64, revision: &str) -> Result<&'a ApiSecret, CommandError> {
     let row = snap
         .rows
         .iter()
@@ -104,7 +107,7 @@ fn row_at<'a>(snap: &'a Snapshot, id: u64, revision: &str) -> Result<&'a ApiSecr
     Ok(row)
 }
 
-fn secrets_path(vault: VaultRef) -> String {
+pub(crate) fn secrets_path(vault: VaultRef) -> String {
     match vault.kind {
         VaultKind::Private => format!("vaults/{}/secrets", vault.id),
         VaultKind::Team => format!("team-vaults/{}/secrets", vault.id),
@@ -113,13 +116,48 @@ fn secrets_path(vault: VaultRef) -> String {
 
 /// Send one write for the session `generation` (never with another
 /// session's token); 401 / 423 / 426 apply to that session.
-async fn send<B: Serialize>(
+pub(crate) async fn send<B: Serialize>(
     vaults: &Vaults,
     generation: u64,
     method: Method,
     path: String,
     body: Option<&B>,
 ) -> Result<Option<ApiSecret>, ApiError> {
+    call::<ApiSecret, B>(vaults, generation, method, path, body).await
+}
+
+/// [`call`] with a body and an answer, plus the server's time when it
+/// answered (its `Date`, Unix seconds; `None` when missing or unreadable).
+pub(crate) async fn call_dated<T: serde::de::DeserializeOwned, B: Serialize>(
+    vaults: &Vaults,
+    generation: u64,
+    method: Method,
+    path: String,
+    body: &B,
+) -> Result<(T, Option<u64>), ApiError> {
+    let session = &vaults.session;
+    let bearer = match session.credential() {
+        Some((g, bearer)) if g == generation => bearer,
+        _ => return Err(ApiError::new(murmurvault_client::ErrorCode::SignedOut)),
+    };
+    let result = session
+        .api()
+        .send_data_dated::<T, B>(&bearer, method, &path, body)
+        .await;
+    if let Err(e) = &result {
+        session.on_error(generation, e);
+    }
+    result
+}
+
+/// [`send`] with any `{data}` answer.
+pub(crate) async fn call<T: serde::de::DeserializeOwned, B: Serialize>(
+    vaults: &Vaults,
+    generation: u64,
+    method: Method,
+    path: String,
+    body: Option<&B>,
+) -> Result<Option<T>, ApiError> {
     let session = &vaults.session;
     let bearer = match session.credential() {
         Some((g, bearer)) if g == generation => bearer,
@@ -128,7 +166,7 @@ async fn send<B: Serialize>(
     let result = match body {
         Some(body) => session
             .api()
-            .send_data::<ApiSecret, B>(&bearer, method, &path, body)
+            .send_data::<T, B>(&bearer, method, &path, body)
             .await
             .map(Some),
         None => session.api().send_empty(&bearer, method, &path).await.map(|()| None),
@@ -143,7 +181,7 @@ async fn send<B: Serialize>(
 /// vault (grants) refresh before the answer, so a try again builds on them.
 /// Lists unreachable (offline since): the vault's sync would wait out the
 /// same timeouts, so it is left to the next sync.
-async fn failed(vaults: &Vaults, vault: VaultRef, e: ApiError) -> CommandError {
+pub(crate) async fn failed(vaults: &Vaults, vault: VaultRef, e: ApiError) -> CommandError {
     if vault.kind == VaultKind::Team && matches!(e.status, 403 | 409) {
         let lists = vaults.syncer.refresh_lists().await;
         if !lists.as_ref().is_err_and(|e| unreachable(e).is_some()) {
@@ -193,7 +231,7 @@ fn unreachable(e: &SyncError) -> Option<CommandError> {
 
 /// The vault's own sync after a write. False when it didn't land (offline
 /// since, signed out): the next sync brings the change.
-async fn resync(vaults: &Vaults, vault: VaultRef) -> bool {
+pub(crate) async fn resync(vaults: &Vaults, vault: VaultRef) -> bool {
     matches!(vaults.syncer.sync_fresh(vault).await, Ok(true))
 }
 
@@ -256,24 +294,38 @@ pub fn vault_entry_new_uid() -> String {
 /// attempt's entry, found by a sync: done when it holds this draft, else
 /// edited to it (the person changed the form between the attempts). An
 /// earlier attempt of another type answers `E_SAVED_OTHER_TYPE`.
+///
+/// `top`: a top entry (Private vaults, behind the server's `top_create`):
+/// a passkey holding the top key seals its value. An earlier attempt found
+/// by its uid answers `E_SAVED_EARLIER` (its value can't be compared
+/// without another passkey prompt). One saved with the other protection
+/// (the form switched between the attempts) answers
+/// `E_SAVED_OTHER_PROTECTION`, whichever way.
 #[tauri::command]
-pub async fn vault_entry_create(
+pub async fn vault_entry_create<R: Runtime>(
+    window: WebviewWindow<R>,
     vaults: State<'_, Vaults>,
     vault: VaultRef,
     uid: String,
     kind: String,
+    top: Option<bool>,
     draft: Draft,
 ) -> Result<Saved, CommandError> {
-    let (generation, body) = with_vault(&vaults, vault, None, |snap, opener| {
-        Ok(write::create_body(
-            &mut OsRng,
-            opener,
-            &snap.state,
-            &uid,
-            &kind,
-            &draft,
-        )?)
-    })?;
+    let top = top.unwrap_or(false);
+    let (generation, body) = if top {
+        top_body(window, &vaults, vault, &uid, &kind, &draft).await?
+    } else {
+        with_vault(&vaults, vault, None, |snap, opener| {
+            Ok(write::create_body(
+                &mut OsRng,
+                opener,
+                &snap.state,
+                &uid,
+                &kind,
+                &draft,
+            )?)
+        })?
+    };
     let e = match send(&vaults, generation, Method::POST, secrets_path(vault), Some(&body)).await {
         Ok(Some(secret)) => {
             return Ok(Saved {
@@ -292,6 +344,13 @@ pub async fn vault_entry_create(
         let Some(row) = snap.rows.iter().find(|r| r.uid == uid) else {
             return Ok(None);
         };
+        // Protection switched between the attempts: the earlier one stands.
+        if row.tier != if top { "top" } else { "soft" } {
+            return Err(code("E_SAVED_OTHER_PROTECTION"));
+        }
+        if top {
+            return Err(code("E_SAVED_EARLIER"));
+        }
         Ok(Some(match write::holds(opener, row, Some(&kind), &draft)? {
             Holds::Draft => (row.id, None),
             Holds::Other => (
@@ -307,6 +366,47 @@ pub async fn vault_entry_create(
         Some((id, None)) => Ok(Saved { id, synced: true }),
         Some((id, Some(body))) => put(&vaults, generation, vault, id, &body).await,
     }
+}
+
+/// The body of a new top entry: everything a passkey prompt can't fix is
+/// checked first (with a throwaway key), then one prompt over the vault's
+/// top-key holders gives the TK for this one seal.
+async fn top_body<R: Runtime>(
+    window: WebviewWindow<R>,
+    vaults: &Vaults,
+    vault: VaultRef,
+    uid: &str,
+    kind: &str,
+    draft: &Draft,
+) -> Result<(u64, StoreBody), CommandError> {
+    let feature = vaults
+        .session
+        .status()
+        .me
+        .is_some_and(|me| me.features.iter().any(|f| f == "top_create"));
+    if !feature {
+        return Err(code("E_TOP_CREATE_UNSUPPORTED"));
+    }
+    let unlock = vaults.keyring.unlock_of(vault).ok_or_else(locked)?;
+    let (_, (salt, ids)) = with_vault(vaults, vault, Some(unlock), |snap, opener| {
+        let throwaway = Key32::generate(&mut OsRng);
+        write::create_top_body(&mut OsRng, opener, &snap.state, &throwaway, uid, kind, draft)?;
+        Ok(top::request(&snap.state)?)
+    })?;
+    let assertion = crate::top::assert_top(window, vaults, &salt, &ids).await?;
+    let credential = to_b64(&assertion.credential_id);
+    with_vault(vaults, vault, Some(unlock), |snap, opener| {
+        let top_key = top::top_key(&snap.state, &credential, &assertion.prf)?;
+        Ok(write::create_top_body(
+            &mut OsRng,
+            opener,
+            &snap.state,
+            &top_key,
+            uid,
+            kind,
+            draft,
+        )?)
+    })
 }
 
 /// Save the edit form of entry `id`, read at content `revision` under

@@ -166,23 +166,25 @@ describe("PaletteApp", () => {
     w.unmount();
   });
 
-  it("uses Ctrl on Windows, refuses top secrets and shows copy errors", async () => {
+  it("uses Ctrl on Windows, leaves top secrets to Rust and shows copy errors", async () => {
     Object.defineProperty(navigator, "userAgent", { value: "Windows NT 10.0", configurable: true });
     results = { standing: "ready", hits: [hit(5, "Bank", "login", "top"), hit(6, "Mail")] };
     const w = await mountOpen();
+    // A top entry copies only what its reveal opened: unrevealed, Rust says so.
+    invoke.mockImplementation(async (cmd: string, args: { id?: number }) => {
+      if (cmd === "palette_copy")
+        throw { code: args.id === 5 ? "E_TOP_SECRET" : "E_NOTHING_TO_COPY", status: 0, message: null };
+      return cmd === "palette_search" ? results : null;
+    });
     const root = w.get("[data-test=palette]");
     await root.trigger("keydown", { key: "c", ctrlKey: true });
     await flushPromises();
-    expect(calls("palette_copy")).toEqual([]);
+    expect(calls("palette_copy")).toHaveLength(1);
     expect(w.get("[data-test=palette-error]").text()).toContain("top");
-    invoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "palette_copy") throw { code: "E_NOTHING_TO_COPY", status: 0, message: null };
-      return cmd === "palette_search" ? results : null;
-    });
     await root.trigger("keydown", { key: "ArrowDown" });
     await root.trigger("keydown", { key: "c", ctrlKey: true });
     await flushPromises();
-    expect(calls("palette_copy")).toEqual([{ vault: { kind: "private", id: 1 }, id: 6, revision: "r6", unlock: 4, what: "secret" }]);
+    expect(calls("palette_copy").at(-1)).toEqual({ vault: { kind: "private", id: 1 }, id: 6, revision: "r6", unlock: 4, what: "secret" });
     expect(w.get("[data-test=palette-error]").text()).toContain("pust");
     w.unmount();
   });
@@ -291,22 +293,23 @@ describe("PaletteApp", () => {
     w.unmount();
   });
 
-  it("refuses to type a top login and shows why typing could not start", async () => {
+  it("leaves a top login to Rust and shows why typing could not start", async () => {
     results = { standing: "ready", hits: [hit(5, "Bank", "login", "top"), hit(6, "Mail")] };
-    invoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "palette_autotype") throw { code: "E_NO_TARGET", status: 0, message: null };
+    invoke.mockImplementation(async (cmd: string, args: { id?: number }) => {
+      if (cmd === "palette_autotype")
+        throw { code: args.id === 5 ? "E_TOP_SECRET" : "E_NO_TARGET", status: 0, message: null };
       return cmd === "palette_search" ? results : null;
     });
     const w = await mountOpen();
     const root = w.get("[data-test=palette]");
     await root.trigger("keydown", { key: "Enter" });
     await flushPromises();
-    expect(calls("palette_autotype")).toEqual([]);
+    expect(calls("palette_autotype")).toHaveLength(1);
     expect(w.get("[data-test=palette-error]").text()).toMatch(/top/i);
     await root.trigger("keydown", { key: "ArrowDown" });
     await root.trigger("keydown", { key: "Enter" });
     await flushPromises();
-    expect(calls("palette_autotype")).toHaveLength(1);
+    expect(calls("palette_autotype")).toHaveLength(2);
     expect(w.find("[data-test=palette-error]").exists()).toBe(true);
     w.unmount();
   });

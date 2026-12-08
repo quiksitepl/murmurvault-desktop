@@ -43,7 +43,7 @@ use std::time::Duration;
 use murmurvault_client::types::VaultRef;
 use murmurvault_input::autotype::{self, AutoTypeError, FlightGuard, Options, SingleFlight, Step, Target};
 use murmurvault_input::focus::Frontmost;
-use murmurvault_vault::index::{self, Tier};
+use murmurvault_vault::index;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
 use zeroize::Zeroizing;
@@ -68,7 +68,6 @@ pub struct Candidate {
     pub unlock: u64,
     pub id: u64,
     pub revision: String,
-    pub tier: Tier,
 }
 
 /// What the palette shows when auto-type can't go on: an error code
@@ -248,7 +247,6 @@ fn candidates(vaults: &Vaults, matching: &Matching, title: Option<&str>) -> Opti
                     unlock,
                     id: i.id,
                     revision: i.revision.clone(),
-                    tier: i.tier,
                 }));
             });
         }
@@ -495,8 +493,9 @@ enum Kinds {
 }
 
 /// Type `{USERNAME}{TAB}{PASSWORD}{ENTER}` of `c` into `target` (with
-/// [`Kinds::Any`], another type's one-line value). Top entries need a full
-/// reveal first (M3): refused here.
+/// [`Kinds::Any`], another type's one-line value). A top entry types what
+/// its reveal opened (plan Q12: reveal, type, zero): unrevealed it answers
+/// `E_TOP_SECRET`, and once typed its revealed values are dropped.
 fn type_candidate(
     vaults: &Vaults,
     target: &Target,
@@ -504,18 +503,36 @@ fn type_candidate(
     options: Options,
     kinds: Kinds,
 ) -> Result<autotype::Report, Notice> {
-    if c.tier == Tier::Top {
-        return Err(Notice::code("E_TOP_SECRET"));
-    }
-    let typed = crate::entries::typed_values(vaults, c.vault, c.id, &c.revision, c.unlock)?;
+    let (typed, top) = crate::entries::typed_values(vaults, c.vault, c.id, &c.revision, c.unlock)?;
     let steps = match &typed {
         Typed::Login(username, password) => sequence(username.expose(), password.expose())?,
         // In-app V on another type: its value, no Enter.
         Typed::Value(value) if kinds == Kinds::Any => vec![Step::Text(value.expose())],
         Typed::Value(_) => return Err(Notice::code("E_VALIDATION")),
     };
-    let still_unlocked = || vaults.keyring.unlocked_at(c.vault, c.unlock);
-    let report = autotype::type_sequence(target, &steps, options, &still_unlocked).map_err(|e| Notice::from(&e))?;
+    // A top entry stops too once its reveal ends (window over, Hide).
+    let may_go_on = || {
+        vaults.keyring.unlocked_at(c.vault, c.unlock)
+            && top.is_none_or(|ticket| crate::top::still_revealed(c.vault, c.unlock, c.id, &c.revision, ticket))
+    };
+    let report = autotype::type_sequence(target, &steps, options, &may_go_on);
+    drop(steps);
+    drop(typed);
+    // Once any key went out, a top entry's revealed values go (reveal,
+    // type, zero). A run refused before the first key (permission, Secure
+    // Input, no target) keeps them for the next try.
+    let posted = match &report {
+        Ok(r) => r.events_posted,
+        Err(
+            autotype::AutoTypeError::Aborted { events_posted, .. }
+            | autotype::AutoTypeError::Injection { events_posted },
+        ) => *events_posted,
+        Err(_) => 0,
+    };
+    if let Some(ticket) = top.filter(|_| posted > 0) {
+        crate::top::typed(c.vault, c.id, ticket);
+    }
+    let report = report.map_err(|e| Notice::from(&e))?;
     vaults.keyring.touch(c.vault);
     Ok(report)
 }
@@ -726,7 +743,6 @@ mod tests {
             unlock: 1,
             id,
             revision: "r".into(),
-            tier: Tier::Soft,
         }
     }
 

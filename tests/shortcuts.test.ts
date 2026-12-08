@@ -259,6 +259,7 @@ describe("EntryDetail shortcuts", () => {
     name: "GitHub",
     revision: "r1",
     unlock: 5,
+    revealedFor: null,
     fields: [
       { key: "username", secret: false, empty: false, value: "ada" },
       { key: "password", secret: true, empty: false, value: null },
@@ -308,12 +309,14 @@ describe("EntryDetail shortcuts", () => {
     w.unmount();
 
     const top = { ...item, tier: "top" as const };
-    invoke.mockImplementation(async (cmd: string) => (cmd === "vault_entry" ? { ...entry, tier: "top", fields: [] } : null));
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === "vault_entry" ? { ...entry, tier: "top", fields: [], unlock: null } : null,
+    );
     const t = mount(EntryDetail, { props: { vault, item: top, vaultName: "Personal", updated: null } });
     await flushPromises();
     expect((t.vm as unknown as { run: (a: Action) => boolean }).run("copyPassword")).toBe(true);
     await flushPromises();
-    expect(t.get("[data-test=entry-error]").text()).toContain("Top secrets");
+    expect(t.get("[data-test=entry-error]").text()).toBe("Reveal this top secret first.");
     expect(calls("vault_entry_copy")).toEqual([]);
     t.unmount();
   });
