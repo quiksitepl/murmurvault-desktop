@@ -26,6 +26,8 @@ export type Settings = {
   launchAtLogin: LaunchAtLogin;
   /** The windows are hidden from screenshots and screen sharing (on by default). */
   captureExclusion: boolean;
+  /** `captureExclusion` didn't take on every window (Settings says so). */
+  captureExclusionFailed: boolean;
   /** Crash reports (error codes only) go to the developer (off by default). */
   crashReports: boolean;
 };

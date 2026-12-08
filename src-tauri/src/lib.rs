@@ -282,8 +282,12 @@ pub fn run() {
             settings::init(app.handle());
             let settings = app.state::<settings::Settings>();
             crash::init(settings.crash_reports());
-            // The windows start hidden; shown only if the person turned it off.
-            settings::apply_capture_exclusion(app.handle(), settings.capture_exclusion());
+            // The windows start hidden; shown only if the person turned it
+            // off. If a window didn't take it, Settings says so.
+            settings.capture_applied(settings::apply_capture_exclusion(
+                app.handle(),
+                settings.capture_exclusion(),
+            ));
             app.manage(activity::ActivityGate::default());
             // Session first, then every store that registers a wiper, and
             // only then boot: a wipe left pending by the last run must reach

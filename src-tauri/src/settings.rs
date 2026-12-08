@@ -11,6 +11,7 @@
 //! language.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -85,9 +86,17 @@ pub struct Settings {
     /// One privacy toggle at a time: what is stored and what is applied
     /// change together.
     toggling: tokio::sync::Mutex<()>,
+    /// The capture setting in force didn't take on every window (at
+    /// startup, or going back after a failed change): Settings says so.
+    capture_failed: AtomicBool,
 }
 
 impl Settings {
+    /// Whether the capture setting in force took on every window.
+    pub fn capture_applied(&self, ok: bool) {
+        self.capture_failed.store(!ok, Ordering::SeqCst);
+    }
+
     fn slot(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -154,6 +163,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
         }),
         sending_locale: tokio::sync::Mutex::new(()),
         toggling: tokio::sync::Mutex::new(()),
+        capture_failed: AtomicBool::new(false),
     });
 }
 
@@ -185,6 +195,8 @@ pub struct SettingsView {
     pub locale_unsynced: bool,
     pub launch_at_login: LaunchAtLogin,
     pub capture_exclusion: bool,
+    /// `capture_exclusion` didn't take on every window.
+    pub capture_exclusion_failed: bool,
     pub crash_reports: bool,
 }
 
@@ -206,6 +218,7 @@ pub async fn settings_get(
         locale: stored.locale,
         launch_at_login,
         capture_exclusion: stored.capture_exclusion,
+        capture_exclusion_failed: settings.capture_failed.load(Ordering::SeqCst),
         crash_reports: stored.crash_reports,
     })
 }
@@ -238,13 +251,14 @@ pub async fn settings_set_capture_exclusion<R: Runtime>(
     let _one = settings.toggling.lock().await;
     let before = settings.capture_exclusion();
     if !apply_capture_exclusion(&app, on) {
-        apply_capture_exclusion(&app, before);
+        settings.capture_applied(apply_capture_exclusion(&app, before));
         return Err(code("E_CAPTURE_EXCLUSION"));
     }
     if let Err(e) = settings.update(|s| s.capture_exclusion = on) {
-        apply_capture_exclusion(&app, before);
+        settings.capture_applied(apply_capture_exclusion(&app, before));
         return Err(e);
     }
+    settings.capture_applied(true);
     Ok(())
 }
 
@@ -571,6 +585,7 @@ mod tests {
             }),
             sending_locale: tokio::sync::Mutex::new(()),
             toggling: tokio::sync::Mutex::new(()),
+            capture_failed: AtomicBool::new(false),
         };
         settings.update(|s| s.clipboard_clear_secs = 120).unwrap();
         settings.update(|s| s.locale = Some("de".into())).unwrap();

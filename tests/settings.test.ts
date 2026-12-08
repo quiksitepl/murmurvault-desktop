@@ -228,6 +228,7 @@ const settings = (over: Record<string, unknown> = {}) => ({
   localeUnsynced: false,
   launchAtLogin: "off",
   captureExclusion: true,
+  captureExclusionFailed: false,
   crashReports: false,
   ...over,
 });
@@ -312,12 +313,27 @@ describe("settings", () => {
     expect(calls("settings_set_capture_exclusion")).toEqual([{ on: false }]);
     expect(calls("settings_set_crash_reports")).toEqual([{ on: true }]);
     expect(crash.element.checked).toBe(true);
-    // Not saved: back as it was, and said.
+    // Not saved: turned off for this run anyway (Rust), so shown off, and the failure said.
     failCrash = true;
     await crash.trigger("change");
     await flushPromises();
-    expect(crash.element.checked).toBe(true);
+    expect(crash.element.checked).toBe(false);
     expect(w.find('[data-test="settings-error"]').exists()).toBe(true);
+  });
+
+  it("says when hiding from capture didn't take, and goes back on a failed change", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_get") return settings({ captureExclusionFailed: true });
+      if (cmd === "settings_set_capture_exclusion") throw fail("E_CAPTURE_EXCLUSION");
+    });
+    const w = mount(SettingsView, { props: { me, shell: shell() } });
+    await flushPromises();
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
+    const capture = w.find<HTMLInputElement>('[data-test="capture-exclusion"]');
+    await capture.trigger("change");
+    await flushPromises();
+    expect(capture.element.checked).toBe(true);
+    expect(w.find('[data-test="capture-exclusion-failed"]').exists()).toBe(true);
   });
 
   it("turns quick unlock on only from an unlocked vault, and off from any", async () => {

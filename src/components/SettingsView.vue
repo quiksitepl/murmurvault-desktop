@@ -94,9 +94,19 @@ const chooseClipboard = (secs: number) =>
 // Privacy (plan Q18): hidden from capture by default; crash reports only if opted in.
 const captureExclusion = ref<boolean | null>(null);
 const crashReports = ref<boolean | null>(null);
+/** The capture setting didn't take on every window. */
+const captureFailed = ref(false);
 /** One privacy save at a time: a quick second click waits for the first to land. */
 const privacyBusy = ref(false);
-const toggle = (state: typeof captureExclusion, save: (on: boolean) => Promise<void>) =>
+/**
+ * A failed save shows what holds now: back as it was, except an opt-out of crash reports, which
+ * Rust applies for this run even when it can't be stored.
+ */
+const toggle = (
+  state: typeof captureExclusion,
+  save: (on: boolean) => Promise<void>,
+  { offHoldsAnyway = false, saved = () => {} } = {},
+) =>
   guard(async () => {
     if (state.value === null || privacyBusy.value) return;
     privacyBusy.value = true;
@@ -104,15 +114,17 @@ const toggle = (state: typeof captureExclusion, save: (on: boolean) => Promise<v
     state.value = !before;
     try {
       await save(!before);
+      saved();
     } catch (e) {
-      state.value = before;
+      if (!(offHoldsAnyway && before)) state.value = before;
       throw e;
     } finally {
       privacyBusy.value = false;
     }
   });
-const toggleCapture = () => toggle(captureExclusion, settingsSetCaptureExclusion);
-const toggleCrashReports = () => toggle(crashReports, settingsSetCrashReports);
+const toggleCapture = () =>
+  toggle(captureExclusion, settingsSetCaptureExclusion, { saved: () => (captureFailed.value = false) });
+const toggleCrashReports = () => toggle(crashReports, settingsSetCrashReports, { offHoldsAnyway: true });
 
 // Launch at login (default off).
 const launch = ref<LaunchAtLogin | null>(null);
@@ -133,6 +145,7 @@ onMounted(() =>
     clipboardChoices.value = s.clipboardChoices;
     launch.value = s.launchAtLogin;
     captureExclusion.value = s.captureExclusion;
+    captureFailed.value = s.captureExclusionFailed;
     crashReports.value = s.crashReports;
     // Still on its way since an earlier visit.
     if (s.localeUnsynced && !chose) localeNotSynced.value = true;
@@ -326,6 +339,9 @@ const doSignOut = async () => {
         </label>
         <p class="pl-7 text-xs text-muted-foreground">
           {{ t("Some screen recorders on macOS can still see it.") }}
+        </p>
+        <p v-if="captureFailed" class="pl-7 text-xs text-destructive" role="alert" data-test="capture-exclusion-failed">
+          {{ t("This didn't take on every window. Turn it off and on to try again.") }}
         </p>
       </div>
       <div class="space-y-1">
