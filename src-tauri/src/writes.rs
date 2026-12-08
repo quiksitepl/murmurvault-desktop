@@ -126,7 +126,6 @@ pub(crate) async fn send<B: Serialize>(
     call::<ApiSecret, B>(vaults, generation, method, path, body).await
 }
 
-/// [`send`] with any `{data}` answer.
 /// [`call`] with a body and an answer, plus the server's time when it
 /// answered (its `Date`, Unix seconds; `None` when missing or unreadable).
 pub(crate) async fn call_dated<T: serde::de::DeserializeOwned, B: Serialize>(
@@ -151,6 +150,7 @@ pub(crate) async fn call_dated<T: serde::de::DeserializeOwned, B: Serialize>(
     result
 }
 
+/// [`send`] with any `{data}` answer.
 pub(crate) async fn call<T: serde::de::DeserializeOwned, B: Serialize>(
     vaults: &Vaults,
     generation: u64,

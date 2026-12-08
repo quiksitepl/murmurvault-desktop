@@ -13,9 +13,10 @@
 //! (unmasked fields with values, secret fields on an explicit reveal), and
 //! copy reads it from here. Nothing of it is written anywhere.
 //!
-//! The window here is the server's, measured on this computer from the
-//! moment the code was accepted, a little short of it: a release the
-//! server refuses (`reveal_window_closed`) closes it here too.
+//! The window here is the server's, a little short of it: its end is read
+//! on the server's clock (the verify answer's `Date`) and counted from
+//! before the code was sent ([`window_until`]). A release the server
+//! refuses (`reveal_window_closed`) closes it here too.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -328,6 +329,8 @@ fn open_until(vault: VaultRef, unlock: u64, until: Instant, current: impl FnOnce
             return false;
         }
         match w.open.get_mut(&vault) {
+            // Set, not extended: the server's latest answer is its window
+            // now (a setting shortened since ends it sooner).
             Some(open) if open.unlock == unlock && open.until > Instant::now() => open.until = until,
             _ => {
                 let old = w.open.insert(
@@ -442,19 +445,35 @@ pub async fn vault_entry_reveal_top<R: Runtime>(
         Ok(top::open(opener, &snap.state, row, &key, &value)?)
     })?;
     drop(assertion);
-    // Kept only in the window it was released in, under this same unlock
-    // (asked under the store's lock, as when a window opens).
-    let kept = open_window(vault, unlock, |w| {
-        let same = w.id == opened && vaults.keyring.unlocked_at(vault, unlock);
+    if keep(vault, unlock, opened, id, revision, record, || {
+        vaults.keyring.unlocked_at(vault, unlock)
+    }) {
+        Ok(())
+    } else {
+        Err(code("E_REVEAL_WINDOW_CLOSED"))
+    }
+}
+
+/// Keep what a reveal opened, only in the window it was released in
+/// (`opened`) and under this same unlock (`current`, asked under the
+/// store's lock, as when a window opens). False: dropped.
+fn keep(
+    vault: VaultRef,
+    unlock: u64,
+    opened: u64,
+    id: u64,
+    revision: String,
+    record: SoftRecord,
+    current: impl FnOnce() -> bool,
+) -> bool {
+    open_window(vault, unlock, |w| {
+        let same = w.id == opened && current();
         if same {
-            w.values.insert(id, (revision.clone(), record));
+            w.values.insert(id, (revision, record));
         }
         same
-    });
-    match kept {
-        Some(true) => Ok(()),
-        _ => Err(code("E_REVEAL_WINDOW_CLOSED")),
-    }
+    })
+    .unwrap_or(false)
 }
 
 /// Drop what was revealed of entry `id` (after auto-type typed it, plan
@@ -590,6 +609,15 @@ mod tests {
         assert!(open_window(vault, 7, |w| w.id != ended).unwrap());
         assert!(revealed(vault, 7, 9, "r9").is_none());
         assert!(all(|w| w.changed.contains(&vault)), "the webview hears it");
+
+        // A value released in the ended window is not kept in this one,
+        // nor under an unlock that ended meanwhile.
+        assert!(!keep(vault, 7, ended, 9, "r9".into(), record(), || true));
+        let now_open = open_window(vault, 7, |w| w.id).unwrap();
+        assert!(!keep(vault, 7, now_open, 9, "r9".into(), record(), || false));
+        assert!(revealed(vault, 7, 9, "r9").is_none());
+        assert!(keep(vault, 7, now_open, 9, "r9".into(), record(), || true));
+        assert!(revealed(vault, 7, 9, "r9").is_some());
 
         // A lock that came first: nothing opens.
         let locked = VaultRef::private(108);
