@@ -42,6 +42,7 @@ export const settingsSetClipboard = (secs: number) => invoke<void>("settings_set
 export const settingsSetLaunchAtLogin = (on: boolean) => invoke<LaunchAtLogin>("settings_set_launch_at_login", { on });
 export const settingsOpenLoginItems = () => invoke<void>("settings_open_login_items");
 export const settingsSetCaptureExclusion = (on: boolean) => invoke<void>("settings_set_capture_exclusion", { on });
-export const settingsSetCrashReports = (on: boolean) => invoke<void>("settings_set_crash_reports", { on });
+/** Whether it was stored: false only for an opt-out that holds for this run but couldn't be saved. */
+export const settingsSetCrashReports = (on: boolean) => invoke<boolean>("settings_set_crash_reports", { on });
 /** Keep `locale` here and store it as the account's; `synced: false` when only kept here for now. */
 export const accountSetLocale = (locale: Locale) => invoke<{ synced: boolean }>("account_set_locale", { locale });

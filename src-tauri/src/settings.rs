@@ -269,12 +269,15 @@ pub async fn settings_set_capture_exclusion<R: Runtime>(
 
 /// Crash reports on or off, one change at a time: on is applied once
 /// stored, off at once (and stays off for this run if it can't be stored).
+/// Whether it was stored: `Ok(false)` only for an off that holds but
+/// couldn't be stored. An error means nothing changed (Settings shows the
+/// state as it was, so an opt-out can be tried again).
 #[tauri::command]
 pub async fn settings_set_crash_reports<R: Runtime>(
     app: AppHandle<R>,
     settings: State<'_, Settings>,
     on: bool,
-) -> Result<(), CommandError> {
+) -> Result<bool, CommandError> {
     let _one = settings.toggling.lock().await;
     // Waits for a report being sent to be cancelled: off the async threads.
     // Then every window hears of the new consent, to report under it.
@@ -289,12 +292,11 @@ pub async fn settings_set_crash_reports<R: Runtime>(
     // run); on only once stored.
     if !on {
         apply().await?;
+        return Ok(settings.update(|s| s.crash_reports = false).is_ok());
     }
-    settings.update(|s| s.crash_reports = on)?;
-    if on {
-        apply().await?;
-    }
-    Ok(())
+    settings.update(|s| s.crash_reports = true)?;
+    apply().await?;
+    Ok(true)
 }
 
 /// How long a copied value stays on the clipboard (one of

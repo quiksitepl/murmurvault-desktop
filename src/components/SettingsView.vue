@@ -100,18 +100,11 @@ const captureFailed = ref(false);
 const crashUnsaved = ref(false);
 /** One privacy save at a time: a quick second click waits for the first to land. */
 const privacyBusy = ref(false);
-/**
- * A failed save shows what holds now: back as it was, except an opt-out of crash reports, which
- * Rust applies for this run even when it can't be stored.
- */
+/** A failed change shows the state as it was (Rust changed nothing), then what Rust says holds. */
 const toggle = (
   state: typeof captureExclusion,
   save: (on: boolean) => Promise<void>,
-  {
-    offHoldsAnyway = false,
-    saved = () => {},
-    failed = async (_wasOn: boolean) => {},
-  }: { offHoldsAnyway?: boolean; saved?: () => void; failed?: (wasOn: boolean) => Promise<void> } = {},
+  { saved = () => {}, failed = async () => {} }: { saved?: () => void; failed?: () => Promise<void> } = {},
 ) =>
   guard(async () => {
     if (state.value === null || privacyBusy.value) return;
@@ -122,8 +115,8 @@ const toggle = (
       await save(!before);
       saved();
     } catch (e) {
-      if (!(offHoldsAnyway && before)) state.value = before;
-      await failed(before);
+      state.value = before;
+      await failed();
       throw e;
     } finally {
       privacyBusy.value = false;
@@ -147,12 +140,14 @@ const toggleCapture = () =>
     failed: () => reloadPrivacy(() => (captureFailed.value = true)),
   });
 const toggleCrashReports = () =>
-  toggle(crashReports, settingsSetCrashReports, {
-    offHoldsAnyway: true,
-    saved: () => (crashUnsaved.value = false),
-    // An opt-out holds for this run even when it can't be saved (Rust).
-    failed: (wasOn) => reloadPrivacy(() => (crashUnsaved.value ||= wasOn)),
-  });
+  toggle(
+    crashReports,
+    // An opt-out that holds for this run but couldn't be saved: shown off, and said.
+    async (on) => {
+      crashUnsaved.value = !(await settingsSetCrashReports(on));
+    },
+    { failed: () => reloadPrivacy(() => {}) },
+  );
 
 // Launch at login (default off).
 const launch = ref<LaunchAtLogin | null>(null);
