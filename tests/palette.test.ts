@@ -543,6 +543,9 @@ describe("PaletteApp unlock", () => {
     // No hit to type yet: the unlock is still waiting for its answer.
     expect(w.find("[data-test=palette-hit]").exists()).toBe(false);
     expect(w.find("[data-test=palette-unlock]").exists()).toBe(true);
+    // Enter (a repeat in the field) types nothing meanwhile.
+    await w.get("[data-test=palette]").trigger("keydown", { key: "Enter" });
+    expect(calls("palette_autotype")).toEqual([]);
     answer();
     await flushPromises();
     expect(calls("palette_resume")).toEqual([{ generation: 1 }]);

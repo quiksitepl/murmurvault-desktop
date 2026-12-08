@@ -83,7 +83,12 @@ struct Inner {
     held: Option<Held>,
     /// An OS unlock prompt (passkey, Touch ID, Windows Hello) started from
     /// the palette is up. It takes the focus, which then closes nothing.
-    prompting: bool,
+    prompting: Option<u64>,
+    /// Prompts started from the palette so far: each one's token.
+    prompts: u64,
+    /// `auto_type::resume` took the capture out to decide what to do with
+    /// it: the chords treat the palette as still holding one.
+    deciding: bool,
 }
 
 /// What auto-type left with the palette: its capture and single-flight
@@ -135,7 +140,8 @@ impl Inner {
         // The capture goes, and with it auto-type's single-flight slot.
         self.held = None;
         // A prompt still up belongs to an opening that is over.
-        self.prompting = false;
+        self.prompting = None;
+        self.deciding = false;
         // A hidden window is not in front, even if its blur event never comes.
         let in_front = std::mem::take(&mut self.focused);
         Some(Closed {
@@ -164,13 +170,13 @@ impl Inner {
     /// lost, and not to an OS prompt started here).
     fn focus(&mut self, focused: bool) -> bool {
         self.focused = focused;
-        !focused && !self.prompting
+        !focused && self.prompting.is_none()
     }
 
     /// Opening `generation` is open without the focus, and no OS prompt
     /// started here has it: the focus watchdog closes it.
     fn stranded_as(&self, generation: u64) -> bool {
-        self.is_open_as(generation) && !self.focused && !self.prompting
+        self.is_open_as(generation) && !self.focused && self.prompting.is_none()
     }
 }
 
@@ -211,7 +217,7 @@ pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
     };
     let (open, focused, prompting) = {
         let inner = state.slot();
-        (inner.open, inner.focused, inner.prompting)
+        (inner.open, inner.focused, inner.prompting.is_some())
     };
     // An OS prompt started here is up: bringing the palette forward would
     // cover it.
@@ -241,8 +247,8 @@ pub fn chord_pressed<R: Runtime>(app: &AppHandle<R>) -> ChordOver {
         (
             inner.open,
             inner.focused,
-            inner.held.is_some(),
-            inner.prompting,
+            inner.held.is_some() || inner.deciding,
+            inner.prompting.is_some(),
             inner.previous,
         )
     };
@@ -331,8 +337,11 @@ pub fn put_back<R: Runtime>(app: &AppHandle<R>, generation: u64, waiting: Waitin
         return;
     };
     let mut inner = state.slot();
-    if inner.is_open_as(generation) && inner.held.is_none() {
-        inner.held = Some(Held::Unlock(waiting));
+    if inner.is_open_as(generation) {
+        inner.deciding = false;
+        if inner.held.is_none() {
+            inner.held = Some(Held::Unlock(waiting));
+        }
     }
 }
 
@@ -345,7 +354,10 @@ pub fn take_waiting<R: Runtime>(app: &AppHandle<R>, generation: u64) -> Option<W
         return None;
     }
     match inner.held.take() {
-        Some(Held::Unlock(waiting)) => Some(waiting),
+        Some(Held::Unlock(waiting)) => {
+            inner.deciding = true;
+            Some(waiting)
+        }
         _ => None,
     }
 }
@@ -404,6 +416,7 @@ fn show_as<R: Runtime>(
         let previous = if was_open { inner.previous } else { frontmost };
         let generation = inner.opened(previous, query);
         inner.notice = notice;
+        inner.deciding = false;
         // A held capture stays through a notice (a palette run that found
         // the slot busy): only closing the palette, or another capture,
         // drops it.
@@ -434,6 +447,8 @@ fn show_as<R: Runtime>(
 /// can't get the focus back closes.
 pub struct Prompting<R: Runtime> {
     app: AppHandle<R>,
+    /// This prompt's token: a later prompt's flag is never cleared by it.
+    token: u64,
 }
 
 /// An unlock command is about to show an OS prompt (passkey, Touch ID,
@@ -450,8 +465,13 @@ pub fn prompt<R: Runtime>(window: &WebviewWindow<R>) -> Option<Prompting<R>> {
     if !inner.open {
         return None;
     }
-    inner.prompting = true;
-    Some(Prompting { app: app.clone() })
+    inner.prompts += 1;
+    let token = inner.prompts;
+    inner.prompting = Some(token);
+    Some(Prompting {
+        app: app.clone(),
+        token,
+    })
 }
 
 impl<R: Runtime> Drop for Prompting<R> {
@@ -459,37 +479,49 @@ impl<R: Runtime> Drop for Prompting<R> {
     /// the prompt caused but that arrives after the prompt ended (one that
     /// failed at once) still finds the prompt flag set.
     fn drop(&mut self) {
-        let app = self.app.clone();
-        let ended = move || prompt_ended(&app);
-        if self.app.run_on_main_thread(ended.clone()).is_err() {
-            ended();
+        let (app, token) = (self.app.clone(), self.token);
+        if self
+            .app
+            .run_on_main_thread(move || prompt_ended(&app, token, true))
+            .is_err()
+        {
+            // The event loop is gone (shutdown): only the flag.
+            prompt_ended(&self.app, token, false);
         }
     }
 }
 
-fn prompt_ended<R: Runtime>(app: &AppHandle<R>) {
+/// Prompt `token` is over: the palette comes back to the front (`refocus`,
+/// on the main thread), then its flag goes and the watchdog is armed for
+/// the opening as it is now (a resume may have changed the view meanwhile).
+fn prompt_ended<R: Runtime>(app: &AppHandle<R>, token: u64, refocus: bool) {
     let Some(state) = app.try_state::<Palette>() else {
         return;
     };
-    let generation = {
+    {
         let inner = state.slot();
-        // Closed meanwhile: `closed` already cleared it.
-        if !(inner.open && inner.prompting) {
+        // Closed meanwhile (`closed` cleared it), or another prompt's.
+        if !(inner.open && inner.prompting == Some(token)) {
             return;
         }
-        inner.generation
-    };
-    if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.show();
-        let _ = window.set_focus();
     }
-    {
-        let mut inner = state.slot();
-        if inner.is_open_as(generation) {
-            inner.prompting = false;
+    if refocus {
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let _ = window.show();
+            let _ = window.set_focus();
         }
     }
-    close_unless_focused(app, generation);
+    let generation = {
+        let mut inner = state.slot();
+        if !(inner.open && inner.prompting == Some(token)) {
+            return;
+        }
+        inner.prompting = None;
+        inner.generation
+    };
+    if refocus {
+        close_unless_focused(app, generation);
+    }
 }
 
 /// How long a palette holding auto-type's capture (or back from an OS
@@ -919,17 +951,18 @@ mod tests {
         assert!(!inner.focus(true));
         assert!(!inner.stranded_as(g));
         // The prompt takes the focus: no close, no watchdog close.
-        inner.prompting = true;
+        inner.prompting = Some(1);
         assert!(!inner.focus(false), "the prompt's focus doesn't close it");
         assert!(!inner.stranded_as(g));
         // Prompt over, focus not back: the blur closes it, as does the watchdog.
-        inner.prompting = false;
+        inner.prompting = None;
         assert!(inner.stranded_as(g));
         assert!(inner.focus(false));
         // Closing ends whatever prompt state the opening had.
-        inner.prompting = true;
+        inner.prompting = Some(2);
+        inner.deciding = true;
         inner.closed().unwrap();
-        assert!(!inner.prompting);
+        assert!(inner.prompting.is_none() && !inner.deciding);
         let next = inner.opened(None, None);
         assert!(inner.focus(false) && inner.stranded_as(next));
         assert!(

@@ -78,7 +78,7 @@ const selected = computed(() => hits.value[active.value] ?? null);
 /** Nothing unlocked (or auto-type is going on after an unlock): the unlock replaces the search. */
 const unlocking = computed(() => standing.value === "locked" || resuming.value || unlockBusy.value);
 /** The hits are listed (and the list keys act). */
-const listing = computed(() => standing.value === "ready" && !resuming.value);
+const listing = computed(() => standing.value === "ready" && !unlocking.value);
 
 const search = async () => {
   if (!open.value) return;
