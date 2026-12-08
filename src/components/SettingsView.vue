@@ -94,9 +94,12 @@ const chooseClipboard = (secs: number) =>
 // Privacy (plan Q18): hidden from capture by default; crash reports only if opted in.
 const captureExclusion = ref<boolean | null>(null);
 const crashReports = ref<boolean | null>(null);
+/** One privacy save at a time: a quick second click waits for the first to land. */
+const privacyBusy = ref(false);
 const toggle = (state: typeof captureExclusion, save: (on: boolean) => Promise<void>) =>
   guard(async () => {
-    if (state.value === null) return;
+    if (state.value === null || privacyBusy.value) return;
+    privacyBusy.value = true;
     const before = state.value;
     state.value = !before;
     try {
@@ -104,6 +107,8 @@ const toggle = (state: typeof captureExclusion, save: (on: boolean) => Promise<v
     } catch (e) {
       state.value = before;
       throw e;
+    } finally {
+      privacyBusy.value = false;
     }
   });
 const toggleCapture = () => toggle(captureExclusion, settingsSetCaptureExclusion);
@@ -314,6 +319,7 @@ const doSignOut = async () => {
             type="checkbox"
             data-test="capture-exclusion"
             :checked="captureExclusion"
+            :disabled="privacyBusy"
             @change="toggleCapture"
           />
           {{ t("Hide MurmurVault from screenshots and screen sharing") }}
@@ -328,12 +334,13 @@ const doSignOut = async () => {
             type="checkbox"
             data-test="crash-reports"
             :checked="crashReports ?? false"
+            :disabled="privacyBusy"
             @change="toggleCrashReports"
           />
           {{ t("Send crash reports") }}
         </label>
         <p class="pl-7 text-xs text-muted-foreground">
-          {{ t("Only error codes and where in the app it happened. Never your vaults, entries, names or email.") }}
+          {{ t("Only error codes, where in the app they happened, the app version and the OS. Never your vaults, entries, names or email.") }}
         </p>
       </div>
     </section>

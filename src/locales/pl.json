@@ -109,7 +109,7 @@
   "Not active: another app or the system uses it.": "Nieaktywny: używa go inna aplikacja lub system.",
   "Not you? Review signed-in devices on the web": "To nie Ty? Sprawdź zalogowane urządzenia w przeglądarce",
   "On": "Włączone",
-  "Only error codes and where in the app it happened. Never your vaults, entries, names or email.": "Tylko kody błędów i miejsce w aplikacji, w którym wystąpiły. Nigdy Twoje sejfy, wpisy, nazwy ani e-mail.",
+  "Only error codes, where in the app they happened, the app version and the OS. Never your vaults, entries, names or email.": "Tylko kody błędów, miejsce w aplikacji, w którym wystąpiły, wersja aplikacji i system. Nigdy Twoje sejfy, wpisy, nazwy ani e-mail.",
   "Only if the clipboard still holds it. Locking the vault clears it too.": "Tylko jeśli nadal jest w schowku. Zablokowanie sejfu też ją usuwa.",
   "Only people with access to the entire vault can do this.": "Mogą to zrobić tylko osoby z dostępem do całego sejfu.",
   "Only the name of a top secret can be changed in the app. Its value stays as it is.": "W aplikacji można zmienić tylko nazwę sekretu top. Jego wartość pozostaje bez zmian.",

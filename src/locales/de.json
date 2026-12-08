@@ -109,7 +109,7 @@
   "Not active: another app or the system uses it.": "Nicht aktiv: Eine andere App oder das System verwendet es.",
   "Not you? Review signed-in devices on the web": "Nicht du? Prüfe angemeldete Geräte im Web",
   "On": "Ein",
-  "Only error codes and where in the app it happened. Never your vaults, entries, names or email.": "Nur Fehlercodes und die Stelle in der App, an der sie auftraten. Nie deine Tresore, Einträge, Namen oder E-Mail-Adresse.",
+  "Only error codes, where in the app they happened, the app version and the OS. Never your vaults, entries, names or email.": "Nur Fehlercodes, die Stelle in der App, an der sie auftraten, die App-Version und das Betriebssystem. Nie deine Tresore, Einträge, Namen oder E-Mail-Adresse.",
   "Only if the clipboard still holds it. Locking the vault clears it too.": "Nur wenn er noch in der Zwischenablage ist. Das Sperren des Tresors entfernt ihn ebenfalls.",
   "Only people with access to the entire vault can do this.": "Das können nur Personen mit Zugriff auf den ganzen Tresor.",
   "Only the name of a top secret can be changed in the app. Its value stays as it is.": "In der App lässt sich nur der Name eines Top-Geheimnisses ändern. Sein Wert bleibt unverändert.",

@@ -3,8 +3,9 @@
 //!
 //! What may leave is an allow-list, built afresh for every event
 //! ([`scrub`]): the event's id, time, level, release and environment, the
-//! OS name, and for an error its type and stack frames (function, module,
-//! line; a file's name without its path). Text only as one of the app's
+//! OS name, and for an error its type and stack frames (function and
+//! symbol name, module, line, instruction address; a file's name without
+//! its path). Text only as one of the app's
 //! own error codes ([`KNOWN_CODES`], every `"E_…"` written in its sources,
 //! collected by build.rs). Never a panic's message, breadcrumbs, user,
 //! request, extra data, tags other than where it came from, the machine's
@@ -19,6 +20,7 @@
 //! still waiting. Reports go out through the app's own rustls client
 //! ([`ReportClient`]), never through the webview.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -38,6 +40,10 @@ include!(concat!(env!("OUT_DIR"), "/error_codes.rs"));
 /// changed: a report made under an earlier consent is not sent.
 static CONSENT: Mutex<(bool, u64)> = Mutex::new((false, 0));
 static GUARD: OnceLock<ClientInitGuard> = OnceLock::new();
+
+/// Webview reports taken per run, at most.
+const WEBVIEW_LIMIT: u32 = 50;
+static WEBVIEW_REPORTS: AtomicU32 = AtomicU32::new(0);
 
 /// How long a panic waits for its report before the process ends.
 const PANIC_WAIT: Duration = Duration::from_secs(5);
@@ -85,13 +91,18 @@ fn options() -> ClientOptions {
     options.attach_stacktrace = false;
     options.auto_session_tracking = false;
     options.shutdown_timeout = PANIC_WAIT;
-    options.before_send = Some(Arc::new(|event| if enabled() { Some(scrub(event)) } else { None }));
+    options.before_send = Some(Arc::new(gate));
     options.before_breadcrumb = Some(Arc::new(|_| None));
     options.transport = Some(Arc::new(|options: &ClientOptions| {
         let transport: Arc<dyn Transport> = Arc::new(Reporter::start(options));
         transport
     }));
     options
+}
+
+/// Nothing leaves until the person opts in; then only the allow-list.
+fn gate(event: Event<'static>) -> Option<Event<'static>> {
+    enabled().then(|| scrub(event))
 }
 
 /// One of the app's own error codes, never free text that looks like one.
@@ -275,6 +286,10 @@ pub fn crash_report(code: String) -> bool {
     if !enabled() || !is_code(&code) {
         return false;
     }
+    // A loop of errors is one problem, however often the webview reloads.
+    if WEBVIEW_REPORTS.fetch_add(1, Ordering::Relaxed) >= WEBVIEW_LIMIT {
+        return false;
+    }
     sentry::with_scope(
         |scope| scope.set_tag("source", "webview"),
         || sentry::capture_message(&code, Level::Error),
@@ -299,8 +314,22 @@ mod tests {
         assert!(KNOWN_CODES.windows(2).all(|w| w[0] < w[1]), "sorted, for the search");
     }
 
+    /// The one test that turns consent on: tests run at once, and the
+    /// others don't depend on it.
     #[test]
-    fn a_report_waiting_under_an_earlier_consent_is_not_sent() {
+    fn nothing_leaves_before_an_opt_in_and_a_report_waiting_under_an_earlier_consent_is_not_sent() {
+        set_enabled(false);
+        let event = || Event {
+            message: Some("E_CLIPBOARD".into()),
+            ..Default::default()
+        };
+        assert!(gate(event()).is_none(), "off: dropped before it is built");
+        assert!(!crash_report("E_CLIPBOARD".into()), "off: the webview's too");
+        set_enabled(true);
+        assert_eq!(gate(event()).and_then(|e| e.message).as_deref(), Some("E_CLIPBOARD"));
+        assert!(!crash_report("not a code".into()));
+        set_enabled(false);
+
         set_enabled(true);
         let (_, first) = consent();
         set_enabled(false);
