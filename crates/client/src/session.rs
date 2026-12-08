@@ -479,6 +479,16 @@ impl Session {
         self.lock().status.clone()
     }
 
+    /// The signed-in session's generation and its account's id, read
+    /// together. `None` when signed out (or the profile isn't known yet).
+    pub fn signed_in_account(&self) -> Option<(u64, u64)> {
+        let inner = self.lock();
+        match (&inner.status.me, inner.status.state) {
+            (Some(me), State::SignedIn) => Some((inner.generation, me.id)),
+            _ => None,
+        }
+    }
+
     pub fn is_signed_in(&self) -> bool {
         self.status().state == State::SignedIn
     }
@@ -1314,7 +1324,13 @@ mod tests {
         let (s, _) = session(&server);
         s.store.save("t").unwrap();
         s.boot();
+        assert_eq!(
+            s.update_locale(s.generation() + 1, "de").await.unwrap_err().code,
+            ErrorCode::SignedOut,
+            "another session's: nothing sent"
+        );
         let me = s.update_locale(s.generation(), "de").await.unwrap();
+        assert_eq!(s.signed_in_account(), Some((s.generation(), 1)));
         assert_eq!(me.locale.as_deref(), Some("de"));
         assert_eq!(s.status().me.and_then(|m| m.locale).as_deref(), Some("de"));
         assert_eq!(

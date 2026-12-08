@@ -225,43 +225,46 @@ pub async fn account_set_locale(
     if !LOCALES.contains(&locale.as_str()) {
         return Err(code("E_VALIDATION"));
     }
+    // The account choosing it, and its session: the write goes there only,
+    // even if another account signs in while it waits.
+    let to = account.session.signed_in_account();
     settings.update(|s| s.locale = Some(locale.clone()))?;
     account.session.api().set_locale(&locale);
+    let Some(to) = to else {
+        return Ok(LocaleSaved { synced: false });
+    };
     // Superseded by a newer choice while it waited: that one reports for
     // both.
-    let synced = send_locale(&account.session, &settings, &locale, None)
+    let synced = send_locale(&account.session, &settings, &locale, to, false)
         .await
         .unwrap_or(true);
     Ok(LocaleSaved { synced })
 }
 
-/// Send `locale` to the account signed in now (or only to `only_to`, an
-/// account id), one write at a time. Whether it got there; `None`: not
-/// sent (a newer choice replaced it while it waited, or another account is
-/// signed in). A failed write is remembered for the account it was meant
-/// for.
-async fn send_locale(session: &Session, settings: &Settings, locale: &str, only_to: Option<u64>) -> Option<bool> {
+/// Send `locale` to the account `to` names (its session generation and
+/// id, read together), one write at a time, with that session's token only:
+/// another sign-in meanwhile refuses it. Whether it got there; `None`: not
+/// sent (a newer choice replaced it while it waited, or a `retry` already
+/// done). A failed write is remembered for that account.
+async fn send_locale(
+    session: &Session,
+    settings: &Settings,
+    locale: &str,
+    (generation, account): (u64, u64),
+    retry: bool,
+) -> Option<bool> {
     let _one = settings.sending_locale.lock().await;
     {
         let stored = &settings.slot().stored;
-        // A retry already done by one queued before it: not sent twice.
-        if stored.locale.as_deref() != Some(locale) || only_to.is_some_and(|id| stored.locale_unsynced_for != Some(id))
-        {
+        if stored.locale.as_deref() != Some(locale) || (retry && stored.locale_unsynced_for != Some(account)) {
             return None;
         }
-    }
-    // The session and its account, read together: the write goes with this
-    // session's token only (another sign-in meanwhile refuses it).
-    let generation = session.generation();
-    let account = session.status().me.map(|m| m.id);
-    if only_to.is_some_and(|id| account != Some(id)) {
-        return None;
     }
     let synced = session.update_locale(generation, locale).await.is_ok();
     // Not saved: still sent next time, which is harmless.
     let _ = settings.update(|s| {
         if s.locale.as_deref() == Some(locale) {
-            s.locale_unsynced_for = if synced { None } else { account };
+            s.locale_unsynced_for = if synced { None } else { Some(account) };
         }
     });
     Some(synced)
@@ -311,7 +314,10 @@ pub fn on_session_change<R: Runtime>(app: &AppHandle<R>, status: &Status) {
             tauri::async_runtime::spawn(async move {
                 if let (Some(settings), Some(account)) = (handle.try_state::<Settings>(), handle.try_state::<Account>())
                 {
-                    send_locale(&account.session, &settings, &locale, Some(id)).await;
+                    // Still that account's session (read together).
+                    if let Some(to) = account.session.signed_in_account().filter(|&(_, a)| a == id) {
+                        send_locale(&account.session, &settings, &locale, to, true).await;
+                    }
                 }
             });
         }
