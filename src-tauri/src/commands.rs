@@ -282,6 +282,7 @@ mod tests {
                 "allow-vault-unlock-quick",
                 "allow-quick-unlock-status",
                 "allow-crash-report",
+                "allow-crash-consent",
             ]
         );
         for capability in [

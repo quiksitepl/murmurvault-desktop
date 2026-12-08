@@ -134,6 +134,7 @@ fn main() {
         "settings_set_capture_exclusion",
         "settings_set_crash_reports",
         "crash_report",
+        "crash_consent",
         "settings_open_login_items",
         "account_set_locale",
         "security_activity_confirm",

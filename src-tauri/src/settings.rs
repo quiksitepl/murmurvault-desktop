@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use murmurvault_client::session::{State as SessionState, Status};
 use murmurvault_client::Session;
@@ -251,13 +251,20 @@ pub async fn settings_set_capture_exclusion<R: Runtime>(
 /// Crash reports on or off, one change at a time: on is applied once
 /// stored, off at once (and stays off for this run if it can't be stored).
 #[tauri::command]
-pub async fn settings_set_crash_reports(settings: State<'_, Settings>, on: bool) -> Result<(), CommandError> {
+pub async fn settings_set_crash_reports<R: Runtime>(
+    app: AppHandle<R>,
+    settings: State<'_, Settings>,
+    on: bool,
+) -> Result<(), CommandError> {
     let _one = settings.toggling.lock().await;
     // Waits for a report being sent to be cancelled: off the async threads.
-    let apply = || async move {
+    // Then every window hears of the new consent, to report under it.
+    let apply = || async {
         tauri::async_runtime::spawn_blocking(move || crate::crash::set_enabled(on))
             .await
-            .map_err(|_| code("E_CRASH_REPORTS"))
+            .map_err(|_| code("E_CRASH_REPORTS"))?;
+        let _ = app.emit(crate::crash::CONSENT_EVENT, crate::crash::crash_consent());
+        Ok::<(), CommandError>(())
     };
     // Off takes effect even if it can't be stored (it fails closed for this
     // run); on only once stored.

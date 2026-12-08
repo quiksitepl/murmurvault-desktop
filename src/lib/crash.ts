@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { App } from "vue";
 import { isCommandError } from "./session";
 
@@ -27,16 +28,25 @@ export const errorCode = (e: unknown): string => {
 const LIMIT = 10;
 let sent = 0;
 
+/**
+ * The consent this window knows of (Rust's count of its changes), told by Rust when it changes. An
+ * error is reported under the one known when it was caught, and Rust drops it unless that one still
+ * holds. Unknown until Rust has said: nothing is reported.
+ */
+let consent: number | null = null;
+const know = (n: number) => {
+  consent = Math.max(consent ?? 0, n);
+};
+
 export const reportError = (e: unknown) => {
-  if (sent >= LIMIT) return;
+  if (consent === null || sent >= LIMIT) return;
   // A slot is taken before asking (a burst can't pass the limit) and given back when Rust didn't
   // take the report (reports off): errors before an opt-in don't use up the limit.
   sent++;
   const giveBack = () => {
     sent--;
   };
-  // When it was caught: Rust drops it if the consent changed since.
-  void invoke<boolean>("crash_report", { code: errorCode(e), takenAt: Date.now() })
+  void invoke<boolean>("crash_report", { code: errorCode(e), under: consent })
     .then((taken) => {
       if (!taken) giveBack();
     })
@@ -53,9 +63,15 @@ export const installCrashReports = (app: App) => {
   };
   window.addEventListener("error", (ev) => reportError(ev.error));
   window.addEventListener("unhandledrejection", (ev) => reportError(ev.reason));
+  // Listening first, so no change is missed between asking and listening.
+  void listen<number>("crash-consent", (ev) => know(ev.payload))
+    .then(() => invoke<number>("crash_consent"))
+    .then(know)
+    .catch(() => {});
 };
 
 /** Tests only. */
-export const resetCrashReportsForTests = () => {
+export const resetCrashReportsForTests = (known: number | null = 0) => {
   sent = 0;
+  consent = known;
 };

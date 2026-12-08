@@ -3,6 +3,13 @@ import { createApp, defineComponent, h } from "vue";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+let consentChanged: ((ev: { payload: number }) => void) | null = null;
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (_: string, handler: (ev: { payload: number }) => void) => {
+    consentChanged = handler;
+    return () => {};
+  }),
+}));
 
 import { errorCode, installCrashReports, reportError, resetCrashReportsForTests } from "../src/lib/crash";
 
@@ -10,9 +17,10 @@ const sent = () =>
   invoke.mock.calls
     .filter(([c]) => c === "crash_report")
     .map(([, a]) => {
-      expect(typeof (a as { takenAt: unknown }).takenAt).toBe("number");
+      expect(typeof (a as { under: unknown }).under).toBe("number");
       return { code: (a as { code: string }).code };
     });
+const under = () => invoke.mock.calls.filter(([c]) => c === "crash_report").map(([, a]) => (a as { under: number }).under);
 
 beforeEach(() => {
   invoke.mockReset();
@@ -64,6 +72,24 @@ describe("crash reports from the webview", () => {
       await Promise.resolve();
     }
     expect(sent()).toHaveLength(10);
+  });
+
+  it("report nothing until Rust has said which consent holds", () => {
+    resetCrashReportsForTests(null);
+    reportError(new Error("early"));
+    expect(sent()).toEqual([]);
+  });
+
+  it("report under the consent known when the error was caught", async () => {
+    resetCrashReportsForTests(null);
+    invoke.mockImplementation(async (cmd: string) => (cmd === "crash_consent" ? 3 : true));
+    const app = createApp(defineComponent({ render: () => h("div") }));
+    installCrashReports(app);
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    reportError(new Error("a"));
+    consentChanged?.({ payload: 5 });
+    reportError(new Error("b"));
+    expect(under()).toEqual([3, 5]);
   });
 
   it("don't pass the limit in a burst of errors before Rust answers", () => {

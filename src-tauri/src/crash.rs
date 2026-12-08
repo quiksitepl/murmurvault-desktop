@@ -16,15 +16,16 @@
 //! The SDK starts with the app either way, so a later opt-in covers every
 //! thread; until the person opts in, every event is dropped before it is
 //! built into a report. Each report carries the consent it began under
-//! ([`CONSENT`]): a panic's from the moment it starts ([`init`]'s hook), a
-//! webview error's from when the webview caught it ([`crash_report`]), to
-//! the moment it is sent; one that began under another consent is dropped; turning
+//! ([`CONSENT`], a count of changes): a panic's from when its hook runs
+//! ([`init`]), a webview error's the one its window knew when it caught it
+//! ([`crash_report`], [`CONSENT_EVENT`]), to the moment it is sent; one
+//! that began under another consent is dropped; turning
 //! reports off (or off and on) drops the ones still waiting, cancels the
 //! one being sent, and returns only once none is ([`SENDING`]). Reports go
 //! out through the app's own rustls client
 //! ([`ReportClient`]), never through the webview.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -56,15 +57,9 @@ const RECHECK: Duration = Duration::from_millis(100);
 /// (which drops it with everything else, [`scrub`]).
 const MADE_UNDER: &str = "murmurvault.consent";
 
-/// When the consent last changed (ms since the Unix epoch, the webview's
-/// `Date.now()` clock); written under [`CONSENT`]'s lock.
-static CHANGED_AT: AtomicU64 = AtomicU64::new(0);
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+/// Sent to the windows with the consent's new count when it changes: a
+/// window reports an error under the one it knew when it caught it.
+pub const CONSENT_EVENT: &str = "crash-consent";
 
 /// Webview reports taken per run, at most.
 const WEBVIEW_LIMIT: u32 = 50;
@@ -83,7 +78,10 @@ pub fn init(enabled: bool) {
     GUARD.get_or_init(|| {
         let guard = sentry::init(options());
         // Around the SDK's panic hook: a panic's report carries the consent
-        // at the moment it started.
+        // when the hook runs. That is the first the app can see of a panic
+        // (the hook runs on the panicking thread before anything else of
+        // it), so a panic and a change of consent are ordered here, by the
+        // consent's lock.
         let report = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let (_, made_under) = consent();
@@ -91,6 +89,12 @@ pub fn init(enabled: bool) {
         }));
         guard
     });
+}
+
+/// The consent's count of changes, for a window to report under.
+#[tauri::command]
+pub fn crash_consent() -> u64 {
+    consent().1
 }
 
 fn consent() -> (bool, u64) {
@@ -106,7 +110,6 @@ pub fn set_enabled(on: bool) {
         let changed = consent.0 != on;
         if changed {
             *consent = (on, consent.1 + 1);
-            CHANGED_AT.store(now_ms(), Ordering::SeqCst);
         }
         changed
     };
@@ -364,19 +367,15 @@ impl Transport for Reporter {
 }
 
 /// The webview's report: one of the app's error codes, nothing else, and
-/// when it caught the error (`taken_at`, its `Date.now()`). Whether it was
-/// taken: not unless the person opted in, it is a code, and the consent
-/// hasn't changed since the error was caught.
+/// the consent its window knew when it caught the error (`under`,
+/// [`crash_consent`] and [`CONSENT_EVENT`]). Whether it was taken: not
+/// unless the person opted in, it is a code, and that consent still holds
+/// (a window that hasn't heard of a change yet reports under the earlier
+/// one: dropped).
 #[tauri::command]
-pub fn crash_report(code: String, taken_at: f64) -> bool {
-    // Under the lock: the consent and when it began, together.
-    let (on, made_under, since) = {
-        let consent = CONSENT.lock().unwrap_or_else(|e| e.into_inner());
-        (consent.0, consent.1, CHANGED_AT.load(Ordering::SeqCst))
-    };
-    // Caught at or before the change (or no time at all): not this consent's.
-    let after = taken_at > since as f64;
-    if !on || !after || !is_code(&code) {
+pub fn crash_report(code: String, under: u64) -> bool {
+    let (on, made_under) = consent();
+    if !on || under != made_under || !is_code(&code) {
         return false;
     }
     // A loop of errors is one problem, however often the webview reloads.
@@ -427,30 +426,31 @@ mod tests {
             event.extra.insert(MADE_UNDER.into(), consent().1.into());
             event
         };
-        let later = || {
-            std::thread::sleep(Duration::from_millis(2));
-            now_ms() as f64
-        };
         assert!(gate(event()).is_none(), "off: dropped before it is built");
-        assert!(!crash_report("E_CLIPBOARD".into(), later()), "off: the webview's too");
-        let caught_while_off = now_ms() as f64;
+        assert!(
+            !crash_report("E_CLIPBOARD".into(), crash_consent()),
+            "off: the webview's too"
+        );
+        let caught_while_off = crash_consent();
         set_enabled(true);
         assert_eq!(gate(event()).and_then(|e| e.message).as_deref(), Some("E_CLIPBOARD"));
         assert!(gate(unmarked()).is_none(), "no mark: dropped");
-        assert!(!crash_report("not a code".into(), later()));
+        assert!(!crash_report("not a code".into(), crash_consent()));
         assert!(
             !crash_report("E_CLIPBOARD".into(), caught_while_off),
             "caught before the opt-in"
         );
-        assert!(!crash_report("E_CLIPBOARD".into(), f64::NAN));
-        let caught_under_the_first = later();
+        let caught_under_the_first = crash_consent();
         set_enabled(false);
         set_enabled(true);
         assert!(
             !crash_report("E_CLIPBOARD".into(), caught_under_the_first),
             "caught under an earlier opt-in"
         );
-        assert!(crash_report("E_CLIPBOARD".into(), later()), "caught under this one");
+        assert!(
+            crash_report("E_CLIPBOARD".into(), crash_consent()),
+            "caught under this one"
+        );
 
         // Accepted, then off and on before the transport takes it: dropped.
         let accepted = gate(event()).unwrap();
