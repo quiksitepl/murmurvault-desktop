@@ -860,9 +860,6 @@ pub fn palette_autotype<R: Runtime>(
         unlock,
         id,
         revision,
-        // Not used to decide anything: a top row types only what its
-        // reveal opened (`E_TOP_SECRET` when read otherwise).
-        tier: murmurvault_vault::index::Tier::Soft,
     };
     auto_type::from_palette(&app, run, c);
     Ok(())

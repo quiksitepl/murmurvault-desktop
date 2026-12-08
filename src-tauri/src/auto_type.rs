@@ -43,7 +43,7 @@ use std::time::Duration;
 use murmurvault_client::types::VaultRef;
 use murmurvault_input::autotype::{self, AutoTypeError, FlightGuard, Options, SingleFlight, Step, Target};
 use murmurvault_input::focus::Frontmost;
-use murmurvault_vault::index::{self, Tier};
+use murmurvault_vault::index;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
 use zeroize::Zeroizing;
@@ -68,7 +68,6 @@ pub struct Candidate {
     pub unlock: u64,
     pub id: u64,
     pub revision: String,
-    pub tier: Tier,
 }
 
 /// What the palette shows when auto-type can't go on: an error code
@@ -248,7 +247,6 @@ fn candidates(vaults: &Vaults, matching: &Matching, title: Option<&str>) -> Opti
                     unlock,
                     id: i.id,
                     revision: i.revision.clone(),
-                    tier: i.tier,
                 }));
             });
         }
@@ -515,7 +513,7 @@ fn type_candidate(
     // A top entry stops too once its reveal ends (window over, Hide).
     let may_go_on = || {
         vaults.keyring.unlocked_at(c.vault, c.unlock)
-            && (!top || crate::top::still_revealed(c.vault, c.unlock, c.id, &c.revision))
+            && top.is_none_or(|ticket| crate::top::still_revealed(c.vault, c.unlock, c.id, &c.revision, ticket))
     };
     let report = autotype::type_sequence(target, &steps, options, &may_go_on);
     drop(steps);
@@ -531,7 +529,7 @@ fn type_candidate(
         ) => *events_posted,
         Err(_) => 0,
     };
-    if posted > 0 {
+    if posted > 0 && top.is_some() {
         crate::top::forget(c.vault, c.id);
     }
     let report = report.map_err(|e| Notice::from(&e))?;
@@ -745,7 +743,6 @@ mod tests {
             unlock: 1,
             id,
             revision: "r".into(),
-            tier: Tier::Soft,
         }
     }
 

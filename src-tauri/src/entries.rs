@@ -55,14 +55,15 @@ fn with_record<T>(
     read_record(vaults, vault, id, revision, |record, unlock, _| f(record, unlock))
 }
 
-/// [`with_record`], also giving `f` the seconds left in a revealed top
-/// entry's window (`None` for a soft entry).
+/// [`with_record`], also giving `f` a revealed top entry's reveal (the
+/// seconds left in its window, and which reveal it is; `None` for a soft
+/// entry).
 fn read_record<T>(
     vaults: &Vaults,
     vault: VaultRef,
     id: u64,
     revision: &str,
-    f: impl FnOnce(SoftRecord, u64, Option<u64>) -> Result<T, CommandError>,
+    f: impl FnOnce(SoftRecord, u64, Option<crate::top::TopRead>) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let locked = || CommandError::from(UnlockError::Superseded);
     let (generation, _) = vaults.session.credential().ok_or_else(locked)?;
@@ -87,12 +88,12 @@ fn read_record<T>(
         }
         if row.tier != "soft" {
             let unlock = vaults.keyring.unlock_of(vault).ok_or_else(locked)?;
-            let (record, left) =
+            let (record, read) =
                 crate::top::revealed(vault, unlock, id, revision).ok_or_else(|| error("E_TOP_SECRET"))?;
             // Under the keyring lock on that unlock, like a soft read.
             let out = vaults
                 .keyring
-                .with_key_at(vault, unlock, |_| f(record, unlock, Some(left)))
+                .with_key_at(vault, unlock, |_| f(record, unlock, Some(read)))
                 .ok_or_else(locked)??;
             vaults.keyring.touch(vault);
             return Ok(out);
@@ -198,7 +199,7 @@ pub fn vault_entry(
     }
     if item.tier == Tier::Top {
         // Revealed: read like a soft entry, under the same locks.
-        let revealed = read_record(&vaults, vault, id, &revision, |record, unlock, left| {
+        let revealed = read_record(&vaults, vault, id, &revision, |record, unlock, read| {
             Ok(EntryView {
                 id,
                 tier: Tier::Top,
@@ -207,7 +208,7 @@ pub fn vault_entry(
                 revision: revision.clone(),
                 unlock: Some(unlock),
                 fields: field_views(&record),
-                revealed_for: left,
+                revealed_for: read.map(|r| r.left),
             })
         });
         return match revealed {
@@ -277,18 +278,18 @@ pub(crate) enum Typed {
 /// gives its username and password (empty fields come back empty); another
 /// type its main value, which must be one non-empty line (several lines,
 /// like recovery codes or a note, are copied, not typed). The values never
-/// leave Rust and are wiped when dropped. Also says whether the row is a
-/// top one (read from the cached row, not the caller's word): typing it
-/// stops when its reveal ends.
+/// leave Rust and are wiped when dropped. Also gives a top row's reveal
+/// ticket (whether it is top is read from the cached row, not the caller's
+/// word): typing it stops when that reveal ends.
 pub(crate) fn typed_values(
     vaults: &Vaults,
     vault: VaultRef,
     id: u64,
     revision: &str,
     unlock: u64,
-) -> Result<(Typed, bool), CommandError> {
-    read_record(vaults, vault, id, revision, |record, now, revealed_for| {
-        let top = revealed_for.is_some();
+) -> Result<(Typed, Option<u64>), CommandError> {
+    read_record(vaults, vault, id, revision, |record, now, read| {
+        let top = read.map(|r| r.ticket);
         if now != unlock {
             return Err(CommandError::from(UnlockError::Superseded));
         }
@@ -386,10 +387,6 @@ pub fn vault_entry_autotype<R: Runtime>(
             unlock,
             id,
             revision,
-            // Not used to decide anything: the row itself says whether it
-            // is a top one (`typed_values`), and a top row types only what
-            // its reveal opened.
-            tier: Tier::Soft,
         },
     )
 }
