@@ -56,7 +56,7 @@ archives signed by the matching private key, so:
 - The workflow checks the `.sig` of every update archive against the
   shipped public key before it publishes anything.
 
-Rotating takes two releases:
+Rotating takes a transition release, and time:
 
 1. **The transition release** ships the new public key in
    `tauri.conf.json`, but is signed with the old private key, so that
@@ -65,8 +65,20 @@ Rotating takes two releases:
    - set the `release` environment variable `UPDATER_TRANSITION_PUBKEY` to
      the old public key (same base64 form as in `tauri.conf.json`). The
      signature check then uses it, and the run shows a warning.
-2. After that release, delete `UPDATER_TRANSITION_PUBKEY` and put the new
-   private key in the secrets. Later releases are signed with it.
+   The same change updates the pinned key in the
+   `config_carries_the_updater_key_and_feed` test
+   (`src-tauri/src/updates.rs`), which fails otherwise.
+   Before the first rotation, check with the pinned Tauri CLI that
+   `tauri build` signs with a private key that doesn't match the configured
+   public key, instead of refusing.
+2. **Keep the transition release as the latest one** for as long as
+   installed copies may still be on the old key, for months rather than
+   days. The feed offers only the newest release, so a copy that skips the
+   transition release can't verify anything signed with the new key. Its
+   only way forward is installing the DMG by hand; mention that in the
+   release notes of the first release signed with the new key.
+3. Then delete `UPDATER_TRANSITION_PUBKEY` and put the new private key in
+   the secrets. Later releases are signed with it.
 
 ## Cutting a release
 

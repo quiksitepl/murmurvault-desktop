@@ -96,6 +96,9 @@ pub struct UpdateStatus {
 #[derive(Default)]
 struct Inner {
     revision: u64,
+    /// Grows when an install starts: a check that began before it may hold
+    /// an answer the install has since overtaken, and is dropped.
+    installs: u64,
     available: Option<String>,
     checking: bool,
     installing: bool,
@@ -130,16 +133,20 @@ fn status<R: Runtime>(app: &AppHandle<R>) -> UpdateStatus {
     snapshot(app, &inner)
 }
 
-/// Change the state and report it. The change, its revision and the event
-/// happen under one lock, so events leave in the order of the changes.
-fn change<R: Runtime>(app: &AppHandle<R>, f: impl FnOnce(&mut Inner)) -> UpdateStatus {
+/// Change the state and report it, when `f` says it changed something. The
+/// change, its revision and the event happen under one lock, so events
+/// leave in the order of the changes.
+fn change<R: Runtime>(app: &AppHandle<R>, f: impl FnOnce(&mut Inner) -> bool) -> UpdateStatus {
     let state = app.state::<Updates>();
     let mut inner = state.lock();
-    f(&mut inner);
-    inner.revision += 1;
-    let s = snapshot(app, &inner);
-    let _ = app.emit(UPDATE_EVENT, &s);
-    s
+    if f(&mut inner) {
+        inner.revision += 1;
+        let s = snapshot(app, &inner);
+        let _ = app.emit(UPDATE_EVENT, &s);
+        s
+    } else {
+        snapshot(app, &inner)
+    }
 }
 
 const fn err(code: &'static str) -> CommandError {
@@ -165,8 +172,10 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
             let _ = check(&app).await;
             // Wall-clock time: Tokio's clock stops while the Mac sleeps, so
             // a plain 6 h sleep would mean 6 h awake.
+            // A clock set back (elapsed() fails) checks at the next wake
+            // instead of waiting for the clock to catch up.
             let last = std::time::SystemTime::now();
-            while last.elapsed().map_or(true, |e| e < CHECK_EVERY) {
+            while matches!(last.elapsed(), Ok(e) if e < CHECK_EVERY) {
                 tokio::time::sleep(WAKE_EVERY).await;
             }
         }
@@ -179,28 +188,28 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> Result<UpdateStatus, CommandEr
     if channel(app) != Channel::Github {
         return Err(err("E_UPDATE_UNSUPPORTED"));
     }
-    {
-        let state = app.state::<Updates>();
-        let inner = state.lock();
+    let mut started = None;
+    let s = change(app, |inner| {
         if inner.checking || inner.installing {
-            return Ok(snapshot(app, &inner));
+            return false;
         }
-    }
-    let mut started = false;
-    change(app, |inner| {
-        // Another check may have started between the two locks.
-        started = !inner.checking && !inner.installing;
-        inner.checking |= started;
+        inner.checking = true;
+        started = Some(inner.installs);
+        true
     });
-    if !started {
-        return Ok(status(app));
-    }
+    let Some(installs) = started else {
+        return Ok(s);
+    };
     let result = fetch_available(app).await;
     let s = change(app, |inner| {
         inner.checking = false;
-        if let Ok(available) = &result {
-            inner.available.clone_from(available);
+        // An install started meanwhile asked the feed later: its answer wins.
+        if inner.installs == installs {
+            if let Ok(available) = &result {
+                inner.available.clone_from(available);
+            }
         }
+        true
     });
     result.map(|_| s)
 }
@@ -245,7 +254,11 @@ pub async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<(), Command
     let mut busy = false;
     change(&app, |inner| {
         busy = inner.installing;
-        inner.installing = true;
+        if !busy {
+            inner.installing = true;
+            inner.installs += 1;
+        }
+        !busy
     });
     if busy {
         return Err(err("E_UPDATE_BUSY"));
@@ -257,6 +270,7 @@ pub async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<(), Command
         if matches!(&result, Err(e) if e.code == "E_NO_UPDATE") {
             inner.available = None;
         }
+        true
     });
     result
 }
