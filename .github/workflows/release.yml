@@ -391,14 +391,18 @@ jobs:
           done
 
       # Each exe with its PDB (the PDB for line tables, the exe for unwind
-      # information), before anything is packed. Each exe's debug ID is
-      # passed with --require-all, so the upload fails when sentry-cli
-      # doesn't find its files.
+      # information), before anything is packed. The PDB must carry the
+      # exe's debug ID (same link), and that ID is passed with --require-all,
+      # so the upload fails when sentry-cli doesn't find its files.
       - name: Debug symbols to Sentry
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
           set -euo pipefail
+          debug_id() {
+            npx --yes "$SENTRY_CLI" debug-files check --json "$1" > "$RUNNER_TEMP/check.json"
+            node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).variants[0]?.debug_id ?? ""' "$RUNNER_TEMP/check.json"
+          }
           files=()
           ids=()
           for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
@@ -406,10 +410,11 @@ jobs:
               [ -f "target/$t/release/$f" ] || { echo "::error::missing target/$t/release/$f"; exit 1; }
               files+=("target/$t/release/$f")
             done
-            npx --yes "$SENTRY_CLI" debug-files check --json "target/$t/release/murmurvault-desktop.exe" > "$RUNNER_TEMP/check.json"
-            id=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).variants[0]?.debug_id ?? ""' "$RUNNER_TEMP/check.json")
-            echo "$t: $id"
+            id=$(debug_id "target/$t/release/murmurvault-desktop.exe")
+            pdb=$(debug_id "target/$t/release/murmurvault_desktop.pdb")
+            echo "$t: exe $id, pdb $pdb"
             case "$id" in ""|00000000-0000-0000-0000-000000000000*) echo "::error::$t exe has no debug ID"; exit 1 ;; esac
+            [ "$id" = "$pdb" ] || { echo "::error::$t PDB doesn't belong to the exe"; exit 1; }
             ids+=(--id "$id")
           done
           npx --yes "$SENTRY_CLI" debug-files upload --require-all "${ids[@]}" "${files[@]}"
