@@ -44,6 +44,7 @@
   "MurmurVault could not check whether it may type into that window.": "MurmurVault nie mógł sprawdzić, czy może pisać w tym oknie.",
   "MurmurVault needs the Accessibility permission to type. Allow it in System Settings, then press the shortcut again.": "MurmurVault potrzebuje uprawnienia Dostępność, aby wpisywać. Zezwól na nie w Ustawieniach systemowych i naciśnij skrót ponownie.",
   "No login matches this window. Search for one, then press Enter to type it.": "Żaden login nie pasuje do tego okna. Wyszukaj go i naciśnij Enter, aby go wpisać.",
+  "MurmurVault couldn't read this page's address, so it won't type on its own. Choose the login to type.": "MurmurVault nie mógł odczytać adresu tej strony, więc nie wpisze niczego sam. Wybierz login do wpisania.",
   "No window is in front to type into.": "Na pierwszym planie nie ma okna, w którym można pisać.",
   "Not active: another app or the system uses it.": "Nieaktywny: używa go inna aplikacja lub system.",
   "The default is used by another app or the system, so this shortcut was kept.": "Domyślny skrót używa inna aplikacja lub system, więc zachowano ten.",

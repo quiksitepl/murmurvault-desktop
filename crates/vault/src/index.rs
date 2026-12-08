@@ -390,6 +390,24 @@ impl Item {
             })
     }
 
+    /// Auto-type matching by site, for a browser page whose address could
+    /// be read: a login whose URL's registrable domain is `page_domain`
+    /// (the page's, from [`registrable_domain`]), so any subdomain of the
+    /// same site matches (`accounts.google.com` on `mail.google.com`).
+    /// Case-insensitive. The name is not used: the page sets its title,
+    /// and a login named "GitHub" says nothing about where it may be typed.
+    /// Other types never match.
+    pub fn matches_site(&self, page_domain: &str) -> bool {
+        let page_domain = page_domain.trim().trim_end_matches('.');
+        if self.kind != "login" || page_domain.is_empty() {
+            return false;
+        }
+        self.url_host
+            .as_ref()
+            .and_then(|h| registrable_domain(h.expose()))
+            .is_some_and(|d| d.expose().eq_ignore_ascii_case(page_domain))
+    }
+
     /// Search over the name, the username and the URL host.
     pub fn matches(&self, folded_query: &str) -> bool {
         if folded_query.is_empty() {
@@ -489,6 +507,38 @@ mod tests {
         assert!(login("Storage", Some("nas"), "login").matches_title(&title("NAS - Synology")));
         assert!(!login("Box", Some("10.0.0.1"), "login").matches_title(&title("10.0.0.11 admin")));
         assert!(login("Box", Some("10.0.0.1"), "login").matches_title(&title("10.0.0.1 admin")));
+    }
+
+    #[test]
+    fn sites_match_by_registrable_domain_only() {
+        let site = |host: &str| registrable_domain(host).unwrap().expose().to_string();
+        let google = login("Work mail", Some("accounts.google.com"), "login");
+        assert!(
+            google.matches_site(&site("mail.google.com")),
+            "a subdomain of the same site"
+        );
+        assert!(google.matches_site(&site("google.com")));
+        assert!(google.matches_site("GOOGLE.COM"));
+        assert!(!google.matches_site(&site("google.co.uk")), "another site");
+        assert!(!google.matches_site(&site("google.com.evil.example")));
+        assert!(!google.matches_site(""));
+        // The name says nothing about where a login may be typed.
+        assert!(!login("github.com", None, "login").matches_site("github.com"));
+        // Not on the public suffix list: whole hosts.
+        let bbc = login("BBC", Some("www.bbc.co.uk"), "login");
+        assert!(bbc.matches_site(&site("account.bbc.co.uk")));
+        assert!(!bbc.matches_site(&site("co.uk")));
+        // Addresses and bare hosts stand for themselves.
+        let router = login("Router", Some("192.168.1.1"), "login");
+        assert!(router.matches_site(&site("192.168.1.1")));
+        assert!(!router.matches_site(&site("192.168.1.10")));
+        let dev = login("Dev", Some("localhost"), "login");
+        assert!(dev.matches_site(&site("localhost")));
+        assert!(!dev.matches_site(&site("example.com")));
+        assert!(!router.matches_site(&site("localhost")));
+        // Only logins.
+        assert!(!login("Key", Some("github.com"), "api_key").matches_site("github.com"));
+        assert!(!login("Note", Some("github.com"), "secure_note").matches_site("github.com"));
     }
 
     #[test]

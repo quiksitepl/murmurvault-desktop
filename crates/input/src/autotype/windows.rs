@@ -8,13 +8,21 @@
 
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
@@ -26,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use zeroize::Zeroizing;
 
-use super::{AbortReason, AutoTypeError, Event, Focus, Platform, Status};
+use super::{is_browser_exe, AbortReason, AutoTypeError, Event, Focus, Page, Platform, Status};
 
 /// Foreground window and its thread's focused control, as integers so they
 /// can cross threads. `None` when either cannot be read.
@@ -149,6 +157,81 @@ pub fn window_title(window: &isize) -> Option<String> {
     let got = unsafe { GetWindowTextW(hwnd, &mut buf) };
     let got = usize::try_from(got).ok().filter(|n| *n > 0)?;
     String::from_utf16(&buf[..got.min(len)]).ok()
+}
+
+/// The full path of a process's executable.
+fn exe_path(pid: u32) -> Option<String> {
+    // SAFETY: plain call; returns a handle we own.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let process = OwnedHandle(process);
+    let mut buf = vec![0u16; 32_768];
+    let mut len = u32::try_from(buf.len()).ok()?;
+    // SAFETY: the buffer holds `len` units, as the call is told; it writes
+    // back how many it filled.
+    unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
+    String::from_utf16(buf.get(..len as usize)?).ok()
+}
+
+/// Balances a successful `CoInitializeEx` on this thread.
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: paired with the successful CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// How far up from the field the page is looked for.
+const MAX_PARENTS: usize = 64;
+
+/// The address of the page that holds the focused element, through UI
+/// Automation: the focused element must belong to `pid`; the nearest
+/// Document control above it (the frame that holds the field) gives its
+/// Value, which Chromium and Firefox set to the page address. `None` when
+/// the focus is outside a page (the address bar), in another process, or
+/// anything cannot be read; an outer frame is never used instead.
+fn document_url(pid: i32) -> Option<Zeroizing<String>> {
+    // SAFETY: plain call. S_OK and S_FALSE are balanced by the guard; a
+    // thread already in a single-threaded apartment can still use UIA.
+    let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    // Declared first, dropped last: after every COM object below.
+    let _com = ComGuard(init.is_ok());
+    if init.is_err() && init != RPC_E_CHANGED_MODE {
+        return None;
+    }
+    // SAFETY: COM is initialised on this thread.
+    let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // SAFETY: live UIA objects; every call returns an error or an owned
+    // interface.
+    unsafe {
+        let mut current = automation.GetFocusedElement().ok()?;
+        if current.CurrentProcessId().ok()? != pid {
+            return None;
+        }
+        let walker = automation.ControlViewWalker().ok()?;
+        for _ in 0..MAX_PARENTS {
+            if current.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
+                let value: IUIAutomationValuePattern = current.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+                let url = Zeroizing::new(value.CurrentValue().ok()?.to_string());
+                return (!url.trim().is_empty()).then_some(url);
+            }
+            current = walker.GetParentElement(&current).ok()?;
+        }
+    }
+    None
+}
+
+pub fn page(captured: &Captured) -> Page {
+    let pid = captured.focus.pid;
+    let browser = u32::try_from(pid)
+        .ok()
+        .and_then(exe_path)
+        .is_some_and(|path| is_browser_exe(&path));
+    let url = if browser { document_url(pid) } else { None };
+    Page { browser, url }
 }
 
 pub fn capture() -> Result<Captured, AutoTypeError> {

@@ -9,10 +9,12 @@
 //! where they were. Losing focus (a click elsewhere) closes it without
 //! moving focus again.
 //!
-//! Auto-type (`crate::auto_type`) uses it too: as a picker when a window
-//! title matches several logins (only those are offered, and Enter types
-//! the chosen one into the captured field), with the title as its query
-//! when nothing matches, and to say why a run could not go on (a notice).
+//! Auto-type (`crate::auto_type`) uses it too: as a picker when several
+//! logins match, or any match must be confirmed because a browser page's
+//! address could not be read (only those are offered, and Enter types the
+//! chosen one into the captured field), with the title or the page's
+//! domain as its query when nothing matches, and to say why a run could
+//! not go on (a notice).
 //! Enter on a plain search types the entry into the app the palette was
 //! opened over.
 //!
@@ -306,9 +308,10 @@ pub fn open_search<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice
     show(app, query, Some(notice), None);
 }
 
-/// Open the palette as auto-type's picker, near the cursor.
-pub fn open_picker<R: Runtime>(app: &AppHandle<R>, picker: Picker) {
-    show(app, None, None, Some(Held::Pick(picker)));
+/// Open the palette as auto-type's picker, near the cursor, with a notice
+/// above the list when the choice must be confirmed (`URL_UNKNOWN`).
+pub fn open_picker<R: Runtime>(app: &AppHandle<R>, picker: Picker, notice: Option<Notice>) {
+    show(app, None, notice, Some(Held::Pick(picker)));
 }
 
 /// Open the palette near the cursor to unlock a vault, holding auto-type's
@@ -318,9 +321,10 @@ pub fn open_unlock<R: Runtime>(app: &AppHandle<R>, waiting: Waiting) {
 }
 
 /// While the palette is still at opening `generation`: the picker in place
-/// of an unlock it held (`auto_type::resume`).
-pub fn picker_as<R: Runtime>(app: &AppHandle<R>, generation: u64, picker: Picker) {
-    show_as(app, Some(generation), None, None, Some(Held::Pick(picker)));
+/// of an unlock it held (`auto_type::resume`), with an optional notice as
+/// for [`open_picker`].
+pub fn picker_as<R: Runtime>(app: &AppHandle<R>, generation: u64, picker: Picker, notice: Option<Notice>) {
+    show_as(app, Some(generation), None, notice, Some(Held::Pick(picker)));
 }
 
 /// While the palette is still at opening `generation`: a search with

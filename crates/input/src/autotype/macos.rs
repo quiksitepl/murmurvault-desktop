@@ -11,9 +11,13 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::url::CFURL;
 use core_foundation_sys::base::{CFEqual, CFTypeRef};
+use zeroize::Zeroizing;
 
-use super::{confirm_capture, AbortReason, AutoTypeError, Event, Focus, Platform, PreFocus, Status};
+use super::{
+    confirm_capture, is_browser_bundle, AbortReason, AutoTypeError, Event, Focus, Page, Platform, PreFocus, Status,
+};
 
 type AXUIElementRef = CFTypeRef;
 type CGEventRef = *mut c_void;
@@ -341,6 +345,54 @@ pub fn window_title(window: &AxRef) -> Option<String> {
     copy_attribute(window.as_ptr(), "AXTitle")
         .and_then(|t| t.0.downcast::<CFString>())
         .map(|t| t.to_string())
+}
+
+/// The element's `AXRole`, if readable.
+fn role_of(element: AXUIElementRef) -> Option<String> {
+    copy_attribute(element, "AXRole")
+        .and_then(|r| r.0.downcast::<CFString>())
+        .map(|r| r.to_string())
+}
+
+/// The bundle id of a running app.
+fn bundle_id(pid: i32) -> Option<String> {
+    let app = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    Some(app.bundleIdentifier()?.to_string())
+}
+
+/// How far up from the field the page is looked for.
+const MAX_PARENTS: usize = 64;
+
+/// The address of the nearest `AXWebArea` above (or at) `element`: the
+/// frame that holds the field. `None` when there is none within
+/// [`MAX_PARENTS`] steps (the field is browser chrome, such as the address
+/// bar) or it has no readable `AXURL`; an outer frame is never used
+/// instead.
+fn web_area_url(element: &AxRef) -> Option<Zeroizing<String>> {
+    let mut current = element.clone();
+    for _ in 0..MAX_PARENTS {
+        if role_of(current.as_ptr()).as_deref() == Some("AXWebArea") {
+            let value = copy_attribute(current.as_ptr(), "AXURL")?;
+            let url = match value.0.downcast::<CFURL>() {
+                Some(url) => url.get_string().to_string(),
+                None => value.0.downcast::<CFString>()?.to_string(),
+            };
+            let url = Zeroizing::new(url);
+            return (!url.trim().is_empty()).then_some(url);
+        }
+        current = copy_attribute(current.as_ptr(), "AXParent")?;
+    }
+    None
+}
+
+pub fn page(captured: &Captured) -> Page {
+    let browser = bundle_id(captured.focus.pid).is_some_and(|id| is_browser_bundle(&id));
+    let url = if browser {
+        web_area_url(&captured.focus.element)
+    } else {
+        None
+    };
+    Page { browser, url }
 }
 
 pub fn capture() -> Result<Captured, AutoTypeError> {

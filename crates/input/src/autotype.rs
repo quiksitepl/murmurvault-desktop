@@ -505,6 +505,85 @@ impl Target {
             .map(Zeroizing::new)
             .filter(|t| !t.trim().is_empty())
     }
+
+    /// Whether the captured app is a browser and, if so, the address of
+    /// the page (frame) that holds the captured field, read now. It may
+    /// block briefly on a slow app: read it on a worker, never on the
+    /// hotkey thread. Typing still checks the app, window and field before
+    /// every key; this only chooses what is matched.
+    pub fn page_now(&self) -> Page {
+        imp::page(&self.inner)
+    }
+}
+
+/// The page shown where the field is, for matching logins by the site
+/// rather than by a title the page itself chooses (a phishing page can
+/// call itself "github.com — Sign in").
+#[derive(Default)]
+pub struct Page {
+    /// The target app is a known web browser ([`is_browser_bundle`],
+    /// [`is_browser_exe`]).
+    pub browser: bool,
+    /// In a browser: the address of the frame that holds the focused field,
+    /// as the browser reports it through accessibility. `None`: not a
+    /// browser, the focus is outside a page (the address bar), or the
+    /// address could not be read. Never an outer frame's address. Never
+    /// logged or sent anywhere by this crate; wiped on drop.
+    pub url: Option<Zeroizing<String>>,
+}
+
+/// Known browsers by bundle id (macOS). Each matches itself and its
+/// channels (`com.google.Chrome.beta`, `com.microsoft.edgemac.Canary`).
+const BROWSER_BUNDLES: [&str; 15] = [
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "com.google.Chrome",
+    "com.microsoft.edgemac",
+    "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.nightly",
+    "com.brave.Browser",
+    "company.thebrowser.Browser",
+    "com.operasoftware.Opera",
+    "com.operasoftware.OperaGX",
+    "com.vivaldi.Vivaldi",
+    "org.chromium.Chromium",
+    "com.kagi.kagimacOS",
+    "app.zen-browser.zen",
+];
+
+/// Whether a macOS bundle id is a known web browser (or one of its
+/// channels). Unknown browsers fall back to title matching.
+// macOS only; the rule is unit-tested on every OS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_browser_bundle(id: &str) -> bool {
+    BROWSER_BUNDLES.iter().any(|known| {
+        id.eq_ignore_ascii_case(known)
+            || id.len() > known.len()
+                && id.is_char_boundary(known.len())
+                && id[..known.len()].eq_ignore_ascii_case(known)
+                && id[known.len()..].starts_with('.')
+    })
+}
+
+/// Known browsers by executable name (Windows).
+const BROWSER_EXES: [&str; 7] = [
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "arc.exe",
+];
+
+/// Whether a Windows executable path is a known web browser (by its file
+/// name). Unknown browsers fall back to title matching.
+// Windows only; the rule is unit-tested on every OS.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_browser_exe(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    BROWSER_EXES.iter().any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// Environment checks for the debug screen.
@@ -1230,5 +1309,50 @@ mod tests {
             serde_json::to_string(&AutoTypeError::Elevated { target_integrity: None }).unwrap(),
             r#"{"code":"ELEVATED","target_integrity":null}"#
         );
+    }
+
+    #[test]
+    fn browsers_by_bundle_id_with_their_channels() {
+        for id in [
+            "com.apple.Safari",
+            "com.apple.SafariTechnologyPreview",
+            "com.google.Chrome",
+            "com.google.Chrome.beta",
+            "com.google.Chrome.canary",
+            "com.microsoft.edgemac.Dev",
+            "org.mozilla.firefox",
+            "org.mozilla.firefoxdeveloperedition",
+            "com.brave.Browser.nightly",
+            "company.thebrowser.Browser",
+            "com.operasoftware.OperaGX",
+            "com.vivaldi.Vivaldi",
+            "org.chromium.Chromium",
+            "com.kagi.kagimacOS.RC",
+            "app.zen-browser.zen",
+        ] {
+            assert!(is_browser_bundle(id), "{id}");
+        }
+        for id in [
+            "com.apple.mail",
+            "com.apple.SafariViewService",
+            "com.google.Chromecast",
+            "com.microsoft.edgemacx",
+            "com.tinyspeck.slackmacgap",
+            "",
+        ] {
+            assert!(!is_browser_bundle(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn browsers_by_exe_name() {
+        assert!(is_browser_exe(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(is_browser_exe(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\MSEDGE.EXE"
+        ));
+        assert!(is_browser_exe("firefox.exe"));
+        assert!(!is_browser_exe(r"C:\Windows\notepad.exe"));
+        assert!(!is_browser_exe(r"C:\tools\notchrome.exe"));
+        assert!(!is_browser_exe(r"C:\chrome.exe\app.exe"));
     }
 }
