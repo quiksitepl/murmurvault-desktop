@@ -96,8 +96,9 @@ export function renderManifest(template, { version, arch }) {
 }
 
 /**
- * Checks a packed bundle's AppxBundleManifest.xml: the Partner Center identity, and exactly one
- * application package per architecture, each at this version's MSIX version.
+ * Checks a packed bundle's AppxBundleManifest.xml: the Partner Center identity at this version's
+ * MSIX version (the Store's version rules apply to the bundle too), and exactly one application
+ * package per architecture, each at the same version.
  */
 export function checkBundleManifest(xml, version) {
   const name = attr(xml, "Identity", "Name");
@@ -107,6 +108,8 @@ export function checkBundleManifest(xml, version) {
     throw new Error(`bundle Identity Publisher is ${publisher}, Partner Center has ${IDENTITY.publisher}`);
   }
   const want = msixVersion(version);
+  const bundleVersion = attr(xml, "Identity", "Version");
+  if (bundleVersion !== want) throw new Error(`bundle Identity Version is ${bundleVersion}, expected ${want}`);
   const packages = [...uncommented(xml).matchAll(/<Package\b[^>]*>/g)]
     .map((m) => m[0])
     .filter((p) => attrOf(p, "Type") !== "resource");

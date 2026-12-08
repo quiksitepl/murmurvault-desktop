@@ -98,13 +98,14 @@ describe("packed bundle", () => {
   const bundle = ({
     name = IDENTITY.name,
     publisher = IDENTITY.publisher,
+    version = "1.4.2.0",
     packages = [
       ["x64", "1.4.2.0"],
       ["arm64", "1.4.2.0"],
     ],
   } = {}) => `<?xml version="1.0" encoding="UTF-8"?>
 <Bundle xmlns="http://schemas.microsoft.com/appx/2013/bundle" SchemaVersion="5.0">
-  <Identity Name="${name}" Publisher="${publisher}" Version="2026.1208.1200.0" />
+  <Identity Name="${name}" Publisher="${publisher}" Version="${version}" />
   <Packages>
 ${packages
   .map(
@@ -119,14 +120,16 @@ ${packages
 
   it("accepts the identity with one package per architecture at the MSIX version", () => {
     expect(() => checkBundleManifest(bundle(), "1.4.2")).not.toThrow();
-    // The bundle's own version is winapp's; only the packages' versions count.
     expect(() => checkBundleManifest(bundle(), "1.4.2-rc.1")).not.toThrow();
   });
 
   it("refuses a wrong identity, version or architecture set", () => {
     expect(() => checkBundleManifest(bundle({ name: "MurmurVault" }), "1.4.2")).toThrow(/Name/);
     expect(() => checkBundleManifest(bundle({ publisher: "CN=X" }), "1.4.2")).toThrow(/Publisher/);
-    expect(() => checkBundleManifest(bundle(), "1.4.3")).toThrow(/version 1\.4\.2\.0, expected 1\.4\.3\.0/);
+    // winapp 0.8 copies the package version; a date-based default would outrank later releases.
+    expect(() => checkBundleManifest(bundle({ version: "2026.1208.1200.0" }), "1.4.2")).toThrow(/Identity Version/);
+    expect(() => checkBundleManifest(bundle(), "1.4.3")).toThrow(/Identity Version is 1\.4\.2\.0, expected 1\.4\.3\.0/);
+    expect(() => checkBundleManifest(bundle({ version: "1.4.3.0" }), "1.4.3")).toThrow(/version 1\.4\.2\.0, expected 1\.4\.3\.0/);
     expect(() => checkBundleManifest(bundle({ packages: [["x64", "1.4.2.0"]] }), "1.4.2")).toThrow(/x64, expected/);
     expect(() =>
       checkBundleManifest(
