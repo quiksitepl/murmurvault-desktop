@@ -82,6 +82,9 @@ pub struct Settings {
     inner: Mutex<Inner>,
     /// One `PUT me/locale` at a time, so quick changes land in order.
     sending_locale: tokio::sync::Mutex<()>,
+    /// One privacy toggle at a time: what is stored and what is applied
+    /// change together.
+    toggling: tokio::sync::Mutex<()>,
 }
 
 impl Settings {
@@ -150,6 +153,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
             file,
         }),
         sending_locale: tokio::sync::Mutex::new(()),
+        toggling: tokio::sync::Mutex::new(()),
     });
 }
 
@@ -211,26 +215,44 @@ pub async fn settings_get(
 /// macOS (honoured by the older capture APIs; newer ones may still see
 /// the window, so best effort there). The windows start hidden
 /// (`contentProtected` in tauri.conf.json), so nothing shows before this.
-pub fn apply_capture_exclusion<R: Runtime>(app: &AppHandle<R>, on: bool) {
-    for window in app.webview_windows().values() {
-        let _ = window.set_content_protected(on);
-    }
+/// Whether every window took it.
+pub fn apply_capture_exclusion<R: Runtime>(app: &AppHandle<R>, on: bool) -> bool {
+    // Every window, even after one failed.
+    let failed = app
+        .webview_windows()
+        .values()
+        .filter(|window| window.set_content_protected(on).is_err())
+        .count();
+    failed == 0
 }
 
+/// Hide the windows from capture, or show them. Applied first and stored
+/// only if every window took it; on a failure the windows go back to what
+/// is stored (`E_CAPTURE_EXCLUSION`).
 #[tauri::command]
 pub async fn settings_set_capture_exclusion<R: Runtime>(
     app: AppHandle<R>,
     settings: State<'_, Settings>,
     on: bool,
 ) -> Result<(), CommandError> {
-    settings.update(|s| s.capture_exclusion = on)?;
-    apply_capture_exclusion(&app, on);
+    let _one = settings.toggling.lock().await;
+    let before = settings.capture_exclusion();
+    if !apply_capture_exclusion(&app, on) {
+        apply_capture_exclusion(&app, before);
+        return Err(code("E_CAPTURE_EXCLUSION"));
+    }
+    if let Err(e) = settings.update(|s| s.capture_exclusion = on) {
+        apply_capture_exclusion(&app, before);
+        return Err(e);
+    }
     Ok(())
 }
 
-/// Crash reports on or off; applies at once.
+/// Crash reports on or off: stored, then applied at once, one change at a
+/// time (so what runs is what is stored).
 #[tauri::command]
 pub async fn settings_set_crash_reports(settings: State<'_, Settings>, on: bool) -> Result<(), CommandError> {
+    let _one = settings.toggling.lock().await;
     settings.update(|s| s.crash_reports = on)?;
     crate::crash::set_enabled(on);
     Ok(())
@@ -528,6 +550,7 @@ mod tests {
                 file: Some(file.clone()),
             }),
             sending_locale: tokio::sync::Mutex::new(()),
+            toggling: tokio::sync::Mutex::new(()),
         };
         settings.update(|s| s.clipboard_clear_secs = 120).unwrap();
         settings.update(|s| s.locale = Some("de".into())).unwrap();

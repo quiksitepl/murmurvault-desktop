@@ -23,14 +23,18 @@ export const errorCode = (e: unknown): string => {
   return "E_UI_EXCEPTION";
 };
 
-/** At most this many per window and run: a loop of errors is one problem. */
+/** At most this many taken per window and run: a loop of errors is one problem. */
 const LIMIT = 10;
 let sent = 0;
 
 export const reportError = (e: unknown) => {
   if (sent >= LIMIT) return;
-  sent++;
-  void invoke("crash_report", { code: errorCode(e) }).catch(() => {});
+  // Counted only when Rust took it (reports on): errors before an opt-in don't use up the limit.
+  void invoke<boolean>("crash_report", { code: errorCode(e) })
+    .then((taken) => {
+      if (taken) sent++;
+    })
+    .catch(() => {});
 };
 
 /** Uncaught errors of this window: Vue's, the page's and unhandled promise rejections. */

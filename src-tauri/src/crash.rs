@@ -3,23 +3,28 @@
 //!
 //! What may leave is an allow-list, built afresh for every event
 //! ([`scrub`]): the event's id, time, level, release and environment, the
-//! OS name, and for an error its type, an error code (`E_…`) if it is one,
-//! and its stack frames (function, module, line; a file's name without its
-//! path). Never a panic's message, breadcrumbs, user, request, extra data,
-//! tags other than where it came from, or the machine's name. The webview
-//! reports error codes only, through [`crash_report`].
+//! OS name, and for an error its type and stack frames (function, module,
+//! line; a file's name without its path). Text only as one of the app's
+//! own error codes ([`KNOWN_CODES`], every `"E_…"` written in its sources,
+//! collected by build.rs). Never a panic's message, breadcrumbs, user,
+//! request, extra data, tags other than where it came from, the machine's
+//! name, or any envelope item but the event (no sessions, no client
+//! reports). The webview reports error codes only, through
+//! [`crash_report`].
 //!
 //! The SDK starts with the app either way, so a later opt-in covers every
 //! thread; until the person opts in, every event is dropped before it is
-//! built into a report ([`ENABLED`]). Reports go out through the app's own
-//! rustls client ([`ReportClient`]), never through the webview.
+//! built into a report. Each report queued carries the consent it was made
+//! under ([`CONSENT`]); turning reports off (or off and on) drops the ones
+//! still waiting. Reports go out through the app's own rustls client
+//! ([`ReportClient`]), never through the webview.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use murmurvault_client::ReportClient;
+use sentry::protocol::EnvelopeItem;
 use sentry::protocol::{Event, Exception, Frame, Mechanism, Stacktrace};
 use sentry::{ClientInitGuard, ClientOptions, Envelope, Level, Transport};
 
@@ -27,9 +32,15 @@ use sentry::{ClientInitGuard, ClientOptions, Envelope, Level, Transport};
 /// shipped in clients.
 const DSN: &str = "https://91bd46cc43418a6f34a47e6d347ac452@o4512465729093632.ingest.de.sentry.io/4512545370931280";
 
-/// The person opted in (Settings).
-static ENABLED: AtomicBool = AtomicBool::new(false);
+include!(concat!(env!("OUT_DIR"), "/error_codes.rs"));
+
+/// Whether the person opted in (Settings), and how many times that
+/// changed: a report made under an earlier consent is not sent.
+static CONSENT: Mutex<(bool, u64)> = Mutex::new((false, 0));
 static GUARD: OnceLock<ClientInitGuard> = OnceLock::new();
+
+/// How long a panic waits for its report before the process ends.
+const PANIC_WAIT: Duration = Duration::from_secs(5);
 
 /// Reports waiting at most; more are dropped.
 const QUEUE: usize = 20;
@@ -41,12 +52,19 @@ pub fn init(enabled: bool) {
     GUARD.get_or_init(|| sentry::init(options()));
 }
 
+fn consent() -> (bool, u64) {
+    *CONSENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn set_enabled(on: bool) {
-    ENABLED.store(on, Ordering::SeqCst);
+    let mut consent = CONSENT.lock().unwrap_or_else(|e| e.into_inner());
+    if consent.0 != on {
+        *consent = (on, consent.1 + 1);
+    }
 }
 
 fn enabled() -> bool {
-    ENABLED.load(Ordering::SeqCst)
+    consent().0
 }
 
 fn options() -> ClientOptions {
@@ -66,6 +84,7 @@ fn options() -> ClientOptions {
     options.max_breadcrumbs = 0;
     options.attach_stacktrace = false;
     options.auto_session_tracking = false;
+    options.shutdown_timeout = PANIC_WAIT;
     options.before_send = Some(Arc::new(|event| if enabled() { Some(scrub(event)) } else { None }));
     options.before_breadcrumb = Some(Arc::new(|_| None));
     options.transport = Some(Arc::new(|options: &ClientOptions| {
@@ -75,17 +94,9 @@ fn options() -> ClientOptions {
     options
 }
 
-/// `E_` and up to 62 capitals, digits or underscores: an error code, never
-/// free text.
+/// One of the app's own error codes, never free text that looks like one.
 pub fn is_code(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("E_") else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest.len() <= 62
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    KNOWN_CODES.binary_search(&s).is_ok()
 }
 
 /// The allow-list: a new event with only what may leave.
@@ -107,7 +118,9 @@ fn scrub(event: Event<'static>) -> Event<'static> {
         .into_iter()
         .map(|e| Exception {
             ty: e.ty,
-            value: e.value.filter(|v| is_code(v)),
+            // A panic's message is free text (whatever was being handled):
+            // never sent, whatever it looks like.
+            value: None,
             stacktrace: e.stacktrace.map(frames_only),
             mechanism: e.mechanism.map(|m| Mechanism {
                 ty: m.ty,
@@ -163,13 +176,14 @@ fn frames_only(stack: Stacktrace) -> Stacktrace {
 /// Sends envelopes from one thread of its own, so a report from a panic
 /// never needs the app's async runtime.
 struct Reporter {
-    jobs: Mutex<mpsc::Sender<Vec<u8>>>,
+    /// Each report with the consent it was made under.
+    jobs: Mutex<mpsc::Sender<(u64, Vec<u8>)>>,
     waiting: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl Reporter {
     fn start(options: &ClientOptions) -> Self {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::channel::<(u64, Vec<u8>)>();
         let waiting = Arc::new((Mutex::new(0usize), Condvar::new()));
         let target = options.dsn.as_ref().map(|dsn| {
             let agent = format!("murmurvault-desktop/{}", env!("CARGO_PKG_VERSION"));
@@ -183,8 +197,10 @@ impl Reporter {
         let _ = std::thread::Builder::new().name("crash-reports".into()).spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
             let client = target.as_ref().and_then(|(_, _, agent)| ReportClient::new(agent).ok());
-            for body in rx {
-                if let (Some(runtime), Some(client), Some((url, auth, _))) = (&runtime, &client, &target) {
+            for (made_under, body) in rx {
+                // Still the consent it was made under, right before it goes.
+                let still = consent() == (true, made_under);
+                if let (true, Some(runtime), Some(client), Some((url, auth, _))) = (still, &runtime, &client, &target) {
                     let _ = runtime.block_on(client.post(url, auth, "application/x-sentry-envelope", body));
                 }
                 let (count, changed) = &*done;
@@ -203,11 +219,20 @@ impl Reporter {
 impl Transport for Reporter {
     fn send_envelope(&self, envelope: Envelope) {
         // Turned off since the event was built: not sent.
-        if !enabled() {
+        let (on, made_under) = consent();
+        if !on {
             return;
         }
+        // The event only, in an envelope of its own (no sessions, client
+        // reports or other items), scrubbed again on the way out.
+        let Some(event) = envelope.items().find_map(|item| match item {
+            EnvelopeItem::Event(event) => Some(scrub((**event).clone())),
+            _ => None,
+        }) else {
+            return;
+        };
         let mut body = Vec::new();
-        if envelope.to_writer(&mut body).is_err() {
+        if Envelope::from(event).to_writer(&mut body).is_err() {
             return;
         }
         let (count, _) = &*self.waiting;
@@ -215,7 +240,13 @@ impl Transport for Reporter {
         if *count >= QUEUE {
             return;
         }
-        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(body).is_ok() {
+        if self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send((made_under, body))
+            .is_ok()
+        {
             *count += 1;
         }
     }
@@ -237,17 +268,18 @@ impl Transport for Reporter {
     }
 }
 
-/// The webview's report: an error code, nothing else. Dropped unless the
-/// person opted in, or if it isn't a code.
+/// The webview's report: one of the app's error codes, nothing else.
+/// Whether it was taken: not unless the person opted in and it is a code.
 #[tauri::command]
-pub fn crash_report(code: String) {
+pub fn crash_report(code: String) -> bool {
     if !enabled() || !is_code(&code) {
-        return;
+        return false;
     }
     sentry::with_scope(
         |scope| scope.set_tag("source", "webview"),
         || sentry::capture_message(&code, Level::Error),
     );
+    true
 }
 
 #[cfg(test)]
@@ -256,14 +288,27 @@ mod tests {
     use sentry::protocol::Values;
 
     #[test]
-    fn only_error_codes_pass_as_text() {
+    fn only_the_apps_own_error_codes_pass_as_text() {
         assert!(is_code("E_REVEAL_WINDOW_CLOSED"));
-        assert!(is_code("E_UI_TYPE_ERROR2"));
+        assert!(is_code("E_CLIPBOARD"));
+        assert!(is_code("E_UI_TYPE_ERROR"), "the webview's own");
+        // Built at run time: a literal here would be collected as a code.
+        assert!(!is_code(&format!("E_{}", "SECRET_PASSWORD")), "looks like one, isn't");
         assert!(!is_code("E_"));
-        assert!(!is_code("E_lower"));
-        assert!(!is_code("E_WITH SPACE"));
         assert!(!is_code("called `Option::unwrap()` on a `None` value"));
-        assert!(!is_code(&format!("E_{}", "A".repeat(63))));
+        assert!(KNOWN_CODES.windows(2).all(|w| w[0] < w[1]), "sorted, for the search");
+    }
+
+    #[test]
+    fn a_report_waiting_under_an_earlier_consent_is_not_sent() {
+        set_enabled(true);
+        let (_, first) = consent();
+        set_enabled(false);
+        set_enabled(true);
+        assert_ne!(consent(), (true, first), "off and on again: a new consent");
+        set_enabled(true);
+        assert_eq!(consent().1, first + 2, "the same answer again changes nothing");
+        set_enabled(false);
     }
 
     #[test]
@@ -278,7 +323,7 @@ mod tests {
             }),
             exception: Values::from(vec![Exception {
                 ty: "panic".into(),
-                value: Some("index out of bounds: secret=hunter2".into()),
+                value: Some("E_CLIPBOARD".into()),
                 module: Some("murmurvault_desktop::entries".into()),
                 stacktrace: Some(Stacktrace {
                     frames: vec![Frame {

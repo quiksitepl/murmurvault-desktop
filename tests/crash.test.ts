@@ -10,7 +10,7 @@ const sent = () => invoke.mock.calls.filter(([c]) => c === "crash_report").map((
 
 beforeEach(() => {
   invoke.mockReset();
-  invoke.mockResolvedValue(undefined);
+  invoke.mockResolvedValue(true);
   resetCrashReportsForTests();
 });
 
@@ -39,8 +39,22 @@ describe("crash reports from the webview", () => {
     app.mount(document.createElement("div"));
     expect(sent()).toEqual([{ code: "E_UI_RANGE_ERROR" }]);
     expect(JSON.stringify(invoke.mock.calls)).not.toContain("hunter2");
-    for (let i = 0; i < 20; i++) reportError(new Error("again"));
-    expect(sent()).toHaveLength(10);
     logged.mockRestore();
+  });
+
+  it("stop after ten taken, and errors while reports are off don't count", async () => {
+    invoke.mockResolvedValue(false);
+    for (let i = 0; i < 20; i++) reportError(new Error("off"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent()).toHaveLength(20);
+    invoke.mockClear();
+    invoke.mockResolvedValue(true);
+    for (let i = 0; i < 20; i++) {
+      reportError(new Error("on"));
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(sent()).toHaveLength(10);
   });
 });
