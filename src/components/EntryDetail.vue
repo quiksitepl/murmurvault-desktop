@@ -15,10 +15,20 @@ import { t } from "../lib/i18n";
 import { typeOf } from "../lib/secretTypes";
 import type { Item } from "../lib/unlock";
 import type { VaultRef } from "../lib/vaults";
+import { fieldLabel, multilineField } from "../lib/writes";
 import Button from "../ui/Button.vue";
 import Icon from "../ui/Icon.vue";
 
-const props = defineProps<{ vault: VaultRef; item: Item; vaultName: string; updated: string | null }>();
+const props = defineProps<{
+  vault: VaultRef;
+  item: Item;
+  vaultName: string;
+  updated: string | null;
+  /** The vault lets this person edit / delete entries (always in a Private vault; `team.can` in a team one). */
+  canEdit?: boolean;
+  canDelete?: boolean;
+}>();
+const emit = defineEmits<{ edit: []; delete: [] }>();
 
 const entry = ref<Entry | null>(null);
 /** Revealed secret values, by field. Dropped with the entry (and on lock: this component goes). */
@@ -33,29 +43,8 @@ let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 let alive = true;
 const changed = (e: unknown) => typeof e === "object" && e !== null && (e as { code?: string }).code === "E_CHANGED";
 
-/** The web's field labels (secretTypes.ts). */
-const label = (key: string) => {
-  switch (key) {
-    case "value":
-      return t("Key");
-    case "username":
-      return t("Username");
-    case "password":
-      return t("Password");
-    case "url":
-      return t("URL");
-    case "notes":
-      return t("Notes");
-    case "codes":
-      return t("Codes (one per line)");
-    case "body":
-      return t("Note");
-    default:
-      return key;
-  }
-};
-
-const multiline = (key: string) => ["value", "notes", "codes", "body"].includes(key);
+const label = fieldLabel;
+const multiline = multilineField;
 
 const load = async () => {
   try {
@@ -198,6 +187,28 @@ onBeforeUnmount(() => {
       <Icon :name="typeOf(item.type).icon" :size="20" class="text-muted-foreground" />
       <h2 class="min-w-0 flex-1 truncate text-lg font-semibold selectable">{{ item.name }}</h2>
       <span v-if="item.tier === 'top'" class="rounded bg-info-surface px-1.5 text-xs text-info">top</span>
+      <Button
+        v-if="canEdit"
+        variant="ghost"
+        size="icon"
+        data-test="edit"
+        :title="t('Edit secret')"
+        :aria-label="t('Edit secret')"
+        @click="emit('edit')"
+      >
+        <Icon name="pencil" />
+      </Button>
+      <Button
+        v-if="canDelete"
+        variant="ghost"
+        size="icon"
+        data-test="delete"
+        :title="t('Delete secret')"
+        :aria-label="t('Delete secret')"
+        @click="emit('delete')"
+      >
+        <Icon name="trash" />
+      </Button>
     </div>
 
     <!-- Values aren't selectable and native copy is refused here: a copy

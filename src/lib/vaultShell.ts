@@ -300,6 +300,10 @@ export function useVaultShell() {
   const openItem = (vault: VaultRef, id: number) => {
     selectedItem.value = { vault: { kind: vault.kind, id: vault.id }, id };
   };
+  /** Nothing selected in the detail column (the entry was deleted). */
+  const clearItem = () => {
+    selectedItem.value = null;
+  };
   const shownItem = computed<{ vault: VaultRef; item: Item } | null>(() => {
     const s = selectedItem.value;
     if (!s || !isUnlocked(s.vault)) return null;
@@ -386,6 +390,7 @@ export function useVaultShell() {
     sync,
     setQuery,
     openItem,
+    clearItem,
     reload,
   };
 }
