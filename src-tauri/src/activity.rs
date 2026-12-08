@@ -184,9 +184,13 @@ pub async fn security_activity_confirm<R: Runtime>(
             crate::unlock::confirm_with_passphrase(state, passphrase).await?;
         }
     }
-    // Still the session it was confirmed in, and nothing closed the gate
-    // meanwhile.
-    if vaults.session.credential().map(|(g, _)| g) != Some(generation) || !gate.open(generation, revision) {
+    // Still the session it was confirmed in, not frozen or outdated since,
+    // and nothing closed the gate meanwhile.
+    if vaults
+        .session
+        .with_access(generation, || gate.open(generation, revision))
+        != Some(true)
+    {
         return Err(locked());
     }
     Ok(())
@@ -234,10 +238,16 @@ pub async fn security_activity(
     page: u32,
 ) -> Result<ActivityView, CommandError> {
     let generation = vaults.session.credential().map(|(g, _)| g).ok_or_else(gate_closed)?;
-    let revision = gate.admit(generation).ok_or_else(gate_closed)?;
+    // A frozen or outdated session reads no activity (as no vault data).
+    let revision = vaults
+        .session
+        .with_access(generation, || gate.admit(generation))
+        .flatten()
+        .ok_or_else(gate_closed)?;
     let answer = vaults.session.security_activity(generation, page).await?;
-    // Closed while it was fetched (a lock, the view gone): not shown.
-    if !gate.still(revision) {
+    // Closed while it was fetched (a lock, the view gone, a restriction):
+    // not shown.
+    if vaults.session.with_access(generation, || gate.still(revision)) != Some(true) {
         return Err(gate_closed());
     }
     let next_page = (answer.meta.current_page < answer.meta.last_page).then(|| answer.meta.current_page + 1);

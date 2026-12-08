@@ -687,13 +687,17 @@ impl Session {
 
     /// Store `locale` as the account language (`PUT me/locale`), so the
     /// server's emails (reveal codes, security notices) follow the app. The
-    /// answer's account replaces the session's.
-    pub async fn update_locale(&self, locale: &str) -> Result<Me> {
+    /// answer's account replaces the session's. Sent only in the session
+    /// `generation` (another one answers `SignedOut`).
+    pub async fn update_locale(&self, generation: u64, locale: &str) -> Result<Me> {
         #[derive(Serialize)]
         struct Body<'a> {
             locale: &'a str,
         }
-        let (generation, bearer) = self.credential().ok_or(ApiError::new(ErrorCode::SignedOut))?;
+        let (now, bearer) = self.credential().ok_or(ApiError::new(ErrorCode::SignedOut))?;
+        if now != generation {
+            return Err(ApiError::new(ErrorCode::SignedOut));
+        }
         let result = self
             .api
             .send_data::<Me, _>(&bearer, reqwest::Method::PUT, "me/locale", &Body { locale })
@@ -1310,7 +1314,7 @@ mod tests {
         let (s, _) = session(&server);
         s.store.save("t").unwrap();
         s.boot();
-        let me = s.update_locale("de").await.unwrap();
+        let me = s.update_locale(s.generation(), "de").await.unwrap();
         assert_eq!(me.locale.as_deref(), Some("de"));
         assert_eq!(s.status().me.and_then(|m| m.locale).as_deref(), Some("de"));
         assert_eq!(

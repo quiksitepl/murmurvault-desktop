@@ -721,7 +721,8 @@ impl SensitiveCopy {
     }
 
     /// Write `text`, publish it, and record it: cleared after
-    /// `clear_after_secs` (0: no timer, no record) if the clipboard still
+    /// `clear_after_secs` (0: no timer; not recorded at all unless from a
+    /// vault) if the clipboard still
     /// holds it, and, for a value from `vault` (copied under the given
     /// unlock), when that unlock ends. Meant to run under the locks the
     /// value was read under, so a lock of that unlock comes either before

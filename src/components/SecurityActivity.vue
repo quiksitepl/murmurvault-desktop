@@ -87,8 +87,12 @@ const confirmed = async (confirm: () => Promise<void>) => {
   const mine = generation;
   try {
     await confirm();
-    // Closed while the person confirmed (Rust refuses that too).
-    if (!alive || mine !== generation) return;
+    // Closed while the person confirmed. Rust refuses that too, unless the
+    // close reached it first: then close it again, as the view is locked.
+    if (!alive || mine !== generation) {
+      void securityActivityClose().catch(() => {});
+      return;
+    }
     open.value = true;
     void more();
   } catch (e) {

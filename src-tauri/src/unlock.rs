@@ -65,6 +65,8 @@ pub fn on_session_change<R: Runtime>(app: &AppHandle<R>, status: &Status) {
     vaults.keyring.emit(vaults.take_held_locks());
     if status.frozen_until.is_some() || status.upgrade_required {
         vaults.keyring.lock_all(LockReason::Restricted);
+        // With no vault unlocked there is no lock event: closed here too.
+        crate::activity::close(app);
     }
 }
 

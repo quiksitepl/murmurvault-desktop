@@ -229,20 +229,35 @@ pub async fn account_set_locale(
     account.session.api().set_locale(&locale);
     // Superseded by a newer choice while it waited: that one reports for
     // both.
-    let synced = send_locale(&account.session, &settings, &locale).await.unwrap_or(true);
+    let synced = send_locale(&account.session, &settings, &locale, None)
+        .await
+        .unwrap_or(true);
     Ok(LocaleSaved { synced })
 }
 
-/// Send `locale` to the account, one write at a time. Whether it got there;
-/// `None`: a newer choice replaced it while it waited (not sent). A failed
-/// write is remembered for the account it was meant for.
-async fn send_locale(session: &Session, settings: &Settings, locale: &str) -> Option<bool> {
+/// Send `locale` to the account signed in now (or only to `only_to`, an
+/// account id), one write at a time. Whether it got there; `None`: not
+/// sent (a newer choice replaced it while it waited, or another account is
+/// signed in). A failed write is remembered for the account it was meant
+/// for.
+async fn send_locale(session: &Session, settings: &Settings, locale: &str, only_to: Option<u64>) -> Option<bool> {
     let _one = settings.sending_locale.lock().await;
-    if settings.slot().stored.locale.as_deref() != Some(locale) {
+    {
+        let stored = &settings.slot().stored;
+        // A retry already done by one queued before it: not sent twice.
+        if stored.locale.as_deref() != Some(locale) || only_to.is_some_and(|id| stored.locale_unsynced_for != Some(id))
+        {
+            return None;
+        }
+    }
+    // The session and its account, read together: the write goes with this
+    // session's token only (another sign-in meanwhile refuses it).
+    let generation = session.generation();
+    let account = session.status().me.map(|m| m.id);
+    if only_to.is_some_and(|id| account != Some(id)) {
         return None;
     }
-    let account = session.status().me.map(|m| m.id);
-    let synced = session.update_locale(locale).await.is_ok();
+    let synced = session.update_locale(generation, locale).await.is_ok();
     // Not saved: still sent next time, which is harmless.
     let _ = settings.update(|s| {
         if s.locale.as_deref() == Some(locale) {
@@ -258,7 +273,8 @@ enum Unsynced {
     Nothing,
     /// The account has it now (set on the web, or sent meanwhile).
     Arrived,
-    Send(String),
+    /// To this account id.
+    Send(String, u64),
 }
 
 fn unsynced(stored: &Stored, status: &Status) -> Unsynced {
@@ -270,7 +286,7 @@ fn unsynced(stored: &Stored, status: &Status) -> Unsynced {
             if me.locale.as_deref() == Some(locale.as_str()) {
                 Unsynced::Arrived
             } else {
-                Unsynced::Send(locale.clone())
+                Unsynced::Send(locale.clone(), account)
             }
         }
         // Another account, or signed out: never sent there.
@@ -290,12 +306,12 @@ pub fn on_session_change<R: Runtime>(app: &AppHandle<R>, status: &Status) {
         Unsynced::Arrived => {
             let _ = settings.update(|s| s.locale_unsynced_for = None);
         }
-        Unsynced::Send(locale) => {
+        Unsynced::Send(locale, id) => {
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let (Some(settings), Some(account)) = (handle.try_state::<Settings>(), handle.try_state::<Account>())
                 {
-                    send_locale(&account.session, &settings, &locale).await;
+                    send_locale(&account.session, &settings, &locale, Some(id)).await;
                 }
             });
         }
@@ -473,7 +489,10 @@ mod tests {
             ..Stored::default()
         };
         let signed_in = |m| status(SessionState::SignedIn, Some(m));
-        assert_eq!(unsynced(&stored, &signed_in(me(7, "en"))), Unsynced::Send("pl".into()));
+        assert_eq!(
+            unsynced(&stored, &signed_in(me(7, "en"))),
+            Unsynced::Send("pl".into(), 7)
+        );
         assert_eq!(unsynced(&stored, &signed_in(me(7, "pl"))), Unsynced::Arrived);
         assert_eq!(
             unsynced(&stored, &signed_in(me(8, "en"))),

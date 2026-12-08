@@ -268,6 +268,10 @@ pub fn run() {
                     std::process::exit(0);
                 }
             }
+            // Settings and the activity gate before the session: its first
+            // status (boot's profile refresh) already finds them.
+            settings::init(app.handle());
+            app.manage(activity::ActivityGate::default());
             // Session first, then every store that registers a wiper, and
             // only then boot: a wipe left pending by the last run must reach
             // the cache too.
@@ -280,8 +284,6 @@ pub fn run() {
             shell::init(app.handle()).map_err(|e| format!("tray init failed: {e}"))?;
             palette::init(app.handle());
             shortcuts::init(app.handle());
-            settings::init(app.handle());
-            app.manage(activity::ActivityGate::default());
             activity::start_sweeper(app.handle());
             shortcuts::register_all(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());

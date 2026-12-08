@@ -165,6 +165,8 @@ describe("security activity", () => {
     await flushPromises();
     expect(w.find('[data-test="activity-locked"]').exists()).toBe(true);
     expect(calls("security_activity")).toEqual([]);
+    // Rust may have opened it after the close reached it: closed again.
+    expect(calls("security_activity_close")).toHaveLength(1);
   });
 
   it("locks again when a page is refused for want of the gate", async () => {
