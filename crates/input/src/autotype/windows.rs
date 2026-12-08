@@ -206,9 +206,8 @@ const UIA_TIMEOUT_MS: u32 = 500;
 
 /// The address of the page that holds the focused element, through UI
 /// Automation: the focused element must belong to `pid`; the nearest
-/// Document control above it without an ARIA role (the frame that holds
-/// the field) gives its Value, which Chromium and Firefox set to the page
-/// address. A frame
+/// Document control above it (the frame that holds the field) gives its
+/// Value, which Chromium and Firefox set to the page address. A frame
 /// without an origin of its own ([`inherits_origin`]) gives way to the
 /// Document around it. `None` when the focus is outside a page (the
 /// address bar), in another process (after an unlock in the palette the
@@ -252,12 +251,7 @@ fn document_url(pid: i32) -> Option<Zeroizing<String>> {
             if start.elapsed() >= PAGE_BUDGET {
                 return None;
             }
-            // A page can make a Document of its own (`role="document"`),
-            // and with it a Value it chooses: frames have no ARIA role, so
-            // a Document with one is only a part of the page around it.
-            let frame = current.CurrentControlType().ok()? == UIA_DocumentControlTypeId
-                && current.CurrentAriaRole().ok()?.is_empty();
-            if frame {
+            if current.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
                 match value_of(&current) {
                     Some(url) if inherits_origin(&url) => {}
                     url => return url,
