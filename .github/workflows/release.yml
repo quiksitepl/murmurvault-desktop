@@ -220,6 +220,8 @@ jobs:
       # whose crashes can't be symbolicated isn't published. Every
       # architecture's UUID in the shipped binary must have its dSYM, and
       # --require-all fails the upload when sentry-cli doesn't find one.
+      # --require-all counts only files Sentry has finished processing, so
+      # it needs --wait-for; without it every id reads as missing.
       - name: Debug symbols to Sentry
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -237,7 +239,7 @@ jobs:
           [ -n "$want" ] && [ "$want" = "$have" ] || { echo "::error::dSYM UUIDs don't match the shipped binary"; exit 1; }
           ids=()
           for u in $want; do ids+=(--id "$u"); done
-          npx --yes "$SENTRY_CLI" debug-files upload --require-all "${ids[@]}" "${dsyms[@]}"
+          npx --yes "$SENTRY_CLI" debug-files upload --wait-for 600 --require-all "${ids[@]}" "${dsyms[@]}"
 
       - name: Notarize + staple the DMG, verify everything
         env:
@@ -397,7 +399,8 @@ jobs:
       # Each exe with its PDB (the PDB for line tables, the exe for unwind
       # information), before anything is packed. The PDB must carry the
       # exe's debug ID (same link), and that ID is passed with --require-all,
-      # so the upload fails when sentry-cli doesn't find its files.
+      # so the upload fails when sentry-cli doesn't find its files
+      # (--wait-for: see the macOS job).
       - name: Debug symbols to Sentry
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -421,7 +424,7 @@ jobs:
             [ "$id" = "$pdb" ] || { echo "::error::$t PDB doesn't belong to the exe"; exit 1; }
             ids+=(--id "$id")
           done
-          npx --yes "$SENTRY_CLI" debug-files upload --require-all "${ids[@]}" "${files[@]}"
+          npx --yes "$SENTRY_CLI" debug-files upload --wait-for 600 --require-all "${ids[@]}" "${files[@]}"
 
       # scripts/msix.mjs checks each exe (probe-free, right architecture)
       # and the manifest identity (plan §5) before staging.
