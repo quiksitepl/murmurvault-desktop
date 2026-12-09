@@ -65,7 +65,8 @@ with the symbol files each release uploads, before anything is published:
 The upload waits for Sentry to process the files (`--wait-for 600`), so a
 file Sentry rejects or doesn't finish in time fails the job. Then
 `scripts/sentry-symbols.mjs` asks Sentry, for every debug id of the shipped
-binaries, for a file with line tables, and fails the job when one is missing.
+binaries, for a file with debug information (the line tables), and fails the
+job when one is missing.
 It doesn't use sentry-cli's `--require-all`: that counts only files the same
 upload sent, so a file Sentry already had (a job re-run) would read as
 missing.

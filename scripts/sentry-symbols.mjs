@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Checks that Sentry holds a processed debug file with line tables for every
-// given debug id (plan Q18). The release jobs run it after
-// `sentry-cli debug-files upload`, before anything is published.
+// Checks that Sentry holds a processed debug file with debug information
+// (the line tables) for every given debug id (plan Q18). The release jobs
+// run it after `sentry-cli debug-files upload`, before anything is
+// published.
 //
 //   node scripts/sentry-symbols.mjs <debug-id>...
 //
@@ -33,14 +34,24 @@ export function apiBase(token, fallback) {
   return fallback.replace(/\/+$/, "");
 }
 
-/** Debug ids as Sentry compares them: lower case, no `-0` age. */
+/** Debug ids as Sentry stores them: lower case, no `-0` age. */
 export function normalizeId(id) {
   return id.trim().toLowerCase().replace(/-0$/, "");
 }
 
 /**
- * The file in Sentry's list (GET …/files/dsyms/?debug_id=<id>) that gives
- * line tables for `id`, or null.
+ * The debug files list for one id. Sentry matches `debug_id` exactly as given
+ * (unlike `query`), so it must already be in the stored form: dwarfdump
+ * prints UUIDs in upper case.
+ */
+export function lookupUrl(base, org, project, id) {
+  return `${base}/api/0/projects/${encodeURIComponent(org)}/${encodeURIComponent(project)}/files/dsyms/?debug_id=${encodeURIComponent(normalizeId(id))}`;
+}
+
+/**
+ * The file in Sentry's list (GET …/files/dsyms/?debug_id=<id>) with debug
+ * information for `id`, or null. An exe with only unwind information
+ * doesn't count.
  */
 export function lineTableFile(files, id) {
   if (!Array.isArray(files)) return null;
@@ -60,25 +71,39 @@ async function check(ids) {
   };
   const token = env("SENTRY_AUTH_TOKEN");
   const base = apiBase(token, env("SENTRY_URL"));
-  const project = `${encodeURIComponent(env("SENTRY_ORG"))}/${encodeURIComponent(env("SENTRY_PROJECT"))}`;
+  const org = env("SENTRY_ORG");
+  const project = env("SENTRY_PROJECT");
 
   const missing = [];
   for (const id of ids) {
-    const url = `${base}/api/0/projects/${project}/files/dsyms/?debug_id=${encodeURIComponent(id)}`;
+    const url = lookupUrl(base, org, project, id);
     let found = null;
-    // A file sentry-cli has just seen processed should be listed at once;
-    // the retries only cover a short delay before it shows up.
+    // A file sentry-cli has just seen processed should be listed at once.
+    // The retries cover a short delay before it shows up, and network
+    // errors, 429 and 5xx answers; any other answer fails at once.
     for (let attempt = 1; attempt <= 6 && !found; attempt++) {
       if (attempt > 1) await new Promise((r) => setTimeout(r, 10_000));
-      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-      // Never echo the request: the token is in its headers.
+      let res;
+      try {
+        res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      } catch (e) {
+        // Never echo the request: the token is in its headers.
+        console.error(`Sentry request for ${id} failed (${e?.cause?.code ?? e?.name ?? "error"}), attempt ${attempt}`);
+        if (attempt === 6) throw new Error(`Sentry could not be reached for debug id ${id}`);
+        continue;
+      }
+      if (res.status === 429 || res.status >= 500) {
+        console.error(`Sentry answered ${res.status} for ${id}, attempt ${attempt}`);
+        if (attempt === 6) throw new Error(`Sentry answered ${res.status} for debug id ${id}`);
+        continue;
+      }
       if (!res.ok) throw new Error(`Sentry answered ${res.status} for debug id ${id}`);
       found = lineTableFile(await res.json(), id);
     }
     if (found) console.log(`${id}: ${found.objectName} (${found.cpuName}, ${found.symbolType})`);
     else missing.push(id);
   }
-  if (missing.length) throw new Error(`Sentry has no debug file with line tables for: ${missing.join(", ")}`);
+  if (missing.length) throw new Error(`Sentry has no debug file with debug information for: ${missing.join(", ")}`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
