@@ -79,13 +79,17 @@ async function check(ids) {
     const url = lookupUrl(base, org, project, id);
     let found = null;
     // A file sentry-cli has just seen processed should be listed at once.
-    // The retries cover a short delay before it shows up, and network
-    // errors, 429 and 5xx answers; any other answer fails at once.
+    // The retries cover a short delay before it shows up, network errors
+    // and timeouts, 429 and 5xx answers, and a body that isn't JSON; any
+    // other answer fails at once.
     for (let attempt = 1; attempt <= 6 && !found; attempt++) {
       if (attempt > 1) await new Promise((r) => setTimeout(r, 10_000));
       let res;
       try {
-        res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        res = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(30_000),
+        });
       } catch (e) {
         // Never echo the request: the token is in its headers.
         console.error(`Sentry request for ${id} failed (${e?.cause?.code ?? e?.name ?? "error"}), attempt ${attempt}`);
@@ -98,7 +102,16 @@ async function check(ids) {
         continue;
       }
       if (!res.ok) throw new Error(`Sentry answered ${res.status} for debug id ${id}`);
-      found = lineTableFile(await res.json(), id);
+      let files;
+      try {
+        files = await res.json();
+      } catch (e) {
+        // A proxy or maintenance page instead of the API's JSON.
+        console.error(`Sentry's answer for ${id} wasn't JSON (${e?.name ?? "error"}), attempt ${attempt}`);
+        if (attempt === 6) throw new Error(`Sentry's answer for debug id ${id} wasn't JSON`);
+        continue;
+      }
+      found = lineTableFile(files, id);
     }
     if (found) console.log(`${id}: ${found.objectName} (${found.cpuName}, ${found.symbolType})`);
     else missing.push(id);
