@@ -62,11 +62,13 @@ with the symbol files each release uploads, before anything is published:
   UUIDs are exactly those of the shipped universal binary.
 - Windows: each architecture's exe and PDB.
 
-The upload names every debug id it must find (`--id … --require-all`), so
-a missing symbol file fails the job instead of only warning. It also waits
-for Sentry to process the files (`--wait-for 600`): `--require-all` counts
-only processed files, and a file Sentry rejects or doesn't finish in time
-fails the job too.
+The upload waits for Sentry to process the files (`--wait-for 600`), so a
+file Sentry rejects or doesn't finish in time fails the job. Then
+`scripts/sentry-symbols.mjs` asks Sentry, for every debug id of the shipped
+binaries, for a file with line tables, and fails the job when one is missing.
+It doesn't use sentry-cli's `--require-all`: that counts only files the same
+upload sent, so a file Sentry already had (a job re-run) would read as
+missing.
 
 Both are built with line tables only (`CARGO_PROFILE_RELEASE_DEBUG`).
 Reports name the release `murmurvault-desktop@<version>`.
