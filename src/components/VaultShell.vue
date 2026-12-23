@@ -16,6 +16,7 @@ import AppSidebar from "./AppSidebar.vue";
 import DeleteEntryDialog from "./DeleteEntryDialog.vue";
 import EntryDetail from "./EntryDetail.vue";
 import EntryEditor from "./EntryEditor.vue";
+import RecallNudge from "./RecallNudge.vue";
 import SettingsView from "./SettingsView.vue";
 import UpdateActions from "./UpdateActions.vue";
 import type { Item } from "../lib/unlock";
@@ -377,6 +378,11 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
 
       <!-- Unlocked: search + list -->
       <template v-else-if="isOpen">
+        <RecallNudge
+          v-if="selected"
+          :key="`${selected.kind}:${selected.id}:${shell.unlockCount(selected)}`"
+          :vault="selected"
+        />
         <div ref="search" class="relative px-3 pb-2">
           <Icon name="search" class="pointer-events-none absolute top-2.5 left-6 text-muted-foreground" />
           <TextInput

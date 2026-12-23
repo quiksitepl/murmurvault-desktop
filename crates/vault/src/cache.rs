@@ -19,6 +19,7 @@ use murmurvault_client::types::{
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::keyring::Keyring;
+use crate::quick::vault_label;
 use serde::{de::DeserializeOwned, Serialize};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -393,6 +394,15 @@ pub struct ListWrite {
     pub conflicted: Vec<VaultRef>,
 }
 
+/// A vault's 30-day passphrase check on this computer (plan Q14).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recall {
+    /// When the passphrase was last proved or the question put off (Unix
+    /// seconds).
+    pub at: Option<i64>,
+    pub off: bool,
+}
+
 impl Cache {
     /// Open (or create) the cache file. On Unix the file is created
     /// owner-only before SQLite touches it (SQLite gives `-wal` / `-shm`
@@ -483,6 +493,11 @@ impl Cache {
                row TEXT NOT NULL,
                created_at TEXT,
                PRIMARY KEY (vault_id, id)
+             );
+             CREATE TABLE IF NOT EXISTS recall (
+               vault TEXT PRIMARY KEY,
+               at INTEGER,
+               off INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS device (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
@@ -1472,6 +1487,7 @@ impl Cache {
             tx.execute(&format!("DELETE FROM {t}"), [])?;
         }
         tx.execute("DELETE FROM meta WHERE key = 'team_available'", [])?;
+        tx.execute("DELETE FROM recall", [])?;
         tx.commit()?;
         self.lift(|d| *d = Denied::default());
         // Fold the WAL back so deleted pages don't linger in the -wal file.
@@ -1482,6 +1498,40 @@ impl Cache {
         if busy? != 0 {
             return Err(CacheError::Query);
         }
+        Ok(())
+    }
+
+    /// The passphrase check of `r` ([`Recall`]); the default when nothing is
+    /// stored.
+    pub fn recall(&self, r: VaultRef) -> Result<Recall> {
+        Ok(self
+            .lock()?
+            .query_row("SELECT at, off FROM recall WHERE vault = ?1", [vault_label(r)], |row| {
+                Ok(Recall {
+                    at: row.get(0)?,
+                    off: row.get(1)?,
+                })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Not vault data: snapshots and their revision stay as they are.
+    pub fn set_recall_at(&self, r: VaultRef, at: i64) -> Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO recall (vault, at) VALUES (?1, ?2)
+             ON CONFLICT(vault) DO UPDATE SET at = excluded.at",
+            params![vault_label(r), at],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_recall_off(&self, r: VaultRef, off: bool) -> Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO recall (vault, off) VALUES (?1, ?2)
+             ON CONFLICT(vault) DO UPDATE SET off = excluded.off",
+            params![vault_label(r), off],
+        )?;
         Ok(())
     }
 
@@ -2187,6 +2237,29 @@ pub(crate) mod tests {
         );
         assert!(c.remove_vault(r).unwrap());
         assert!(c.snapshot(r).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_passphrase_check_is_per_vault_and_goes_with_the_account() {
+        let c = Cache::open_in_memory().unwrap();
+        c.write_vaults(&[vault(1, 0)], &HashSet::new()).unwrap();
+        let (private, team) = (VaultRef::private(1), VaultRef::team(1));
+        let revision = c.snapshot(private).unwrap().unwrap().revision;
+        assert_eq!(c.recall(private).unwrap(), Recall::default());
+        c.set_recall_at(private, 100).unwrap();
+        c.set_recall_off(private, true).unwrap();
+        c.set_recall_at(private, 200).unwrap();
+        let set = Recall {
+            at: Some(200),
+            off: true,
+        };
+        assert_eq!(c.recall(private).unwrap(), set, "the time leaves the switch alone");
+        assert_eq!(c.recall(team).unwrap(), Recall::default(), "same id, another vault");
+        c.set_recall_off(team, true).unwrap();
+        assert_eq!(c.recall(team).unwrap(), Recall { at: None, off: true });
+        assert_eq!(c.snapshot(private).unwrap().unwrap().revision, revision);
+        c.clear().unwrap();
+        assert_eq!(c.recall(private).unwrap(), Recall::default());
     }
 
     #[test]

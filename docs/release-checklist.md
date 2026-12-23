@@ -100,6 +100,10 @@ Tags after each item say where it applies.
       unlock with it, then turn it off. *(mac, w11, w10)*
 - [ ] Each vault locks after its idle time, and all of them lock on screen
       lock, sleep and Quit. *(all)*
+- [ ] Settings → Passphrase reminder lists every vault, on by default. (The
+      question itself comes 30 days after the passphrase was last typed; to
+      see it, move the computer's clock ahead and unlock with Touch ID or
+      Windows Hello.) *(all)*
 - [ ] Two vaults unlocked at once; locking one leaves the other open.
       *(all)*
 

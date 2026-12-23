@@ -240,6 +240,15 @@ pub(crate) fn admit(vaults: &Vaults, vault: VaultRef) -> Result<Admitted, Comman
 /// Derives the vault key from the vault's state, on a blocking worker.
 pub(crate) type Deriver = Arc<dyn Fn(&VaultState) -> Result<LockedKey, UnlockError> + Send + Sync>;
 
+/// What opened the vault: a passphrase also restarts its 30-day check
+/// ([`crate::recall`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum How {
+    Passphrase,
+    /// A passkey, Touch ID or Windows Hello.
+    Device,
+}
+
 enum Install {
     /// Installed; these keyring changes are announced once every lock is let go.
     Done(Changes),
@@ -269,6 +278,7 @@ pub(crate) async fn install(
     mut snap: Snapshot,
     derive: Deriver,
     same_terms: impl Fn(&VaultState, &VaultState) -> bool,
+    how: How,
 ) -> Result<(), CommandError> {
     let keyring: Arc<Keyring> = vaults.keyring.clone();
     let Admitted {
@@ -321,6 +331,11 @@ pub(crate) async fn install(
         match installed {
             Install::Again(fresh) => snap = *fresh,
             Install::Done(changes) => {
+                // Before the unlock is announced: the window then asks
+                // whether the passphrase check is due.
+                if how == How::Passphrase {
+                    crate::recall::proved(vaults, generation, vault);
+                }
                 keyring.emit(changes);
                 let syncer = vaults.syncer.clone();
                 tauri::async_runtime::spawn(async move {
@@ -357,7 +372,16 @@ pub async fn vault_unlock_passphrase(
     let passphrase = Arc::new(passphrase);
     let derive: Deriver =
         Arc::new(move |state: &VaultState| keyring::derive_with_passphrase(state, passphrase.expose().as_bytes()));
-    install(&vaults, vault, &admitted, snap, derive, same_passphrase_terms).await
+    install(
+        &vaults,
+        vault,
+        &admitted,
+        snap,
+        derive,
+        same_passphrase_terms,
+        How::Passphrase,
+    )
+    .await
 }
 
 /// Confirm the person with the vault's passphrase before a delete (plan
@@ -447,9 +471,15 @@ pub async fn vault_unlock_passkey<R: Runtime>(
             None => Err(UnlockError::PasskeyNotLinked),
         }
     });
-    install(&vaults, vault, &admitted, snap, derive, move |a, b| {
-        passkey_terms(a, &credential) == passkey_terms(b, &credential)
-    })
+    install(
+        &vaults,
+        vault,
+        &admitted,
+        snap,
+        derive,
+        move |a, b| passkey_terms(a, &credential) == passkey_terms(b, &credential),
+        How::Device,
+    )
     .await
 }
 

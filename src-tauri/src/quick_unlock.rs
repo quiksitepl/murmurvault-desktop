@@ -395,8 +395,16 @@ pub async fn vault_unlock_quick<R: Runtime>(
         let owner = owner.clone();
         Arc::new(move |_: &VaultState| quick::derive_with_quick(&secret, &enrolment, &owner))
     };
-    let unlocked =
-        crate::unlock::install(&vaults, vault, &admitted, snap, derive, |a, b| a.verifier == b.verifier).await;
+    let unlocked = crate::unlock::install(
+        &vaults,
+        vault,
+        &admitted,
+        snap,
+        derive,
+        |a, b| a.verifier == b.verifier,
+        crate::unlock::How::Device,
+    )
+    .await;
     match unlocked {
         Err(e) if e.code == UnlockError::QuickStale.code() || e.code == UnlockError::VerifierMismatch.code() => {
             drop_enrolment();

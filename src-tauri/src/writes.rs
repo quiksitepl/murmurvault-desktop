@@ -490,7 +490,7 @@ pub async fn vault_entry_delete<R: Runtime>(
         write::may_delete(&snap.state)?;
         Ok(true)
     };
-    let (_, state) = with_vault(&vaults, vault, Some(unlock), |snap, _| {
+    let (generation, state) = with_vault(&vaults, vault, Some(unlock), |snap, _| {
         Ok(check(snap)?.then(|| snap.state.clone()))
     })?;
     let Some(state) = state else {
@@ -512,6 +512,7 @@ pub async fn vault_entry_delete<R: Runtime>(
             if !same(derived.key())? {
                 return Err(UnlockError::VerifierMismatch.into());
             }
+            crate::recall::proved(&vaults, generation, vault);
         }
     }
     // Still the entry the person confirmed for, and still allowed.
