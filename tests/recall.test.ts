@@ -33,6 +33,7 @@ const nudge = async () => {
 };
 
 beforeEach(() => {
+  vi.useRealTimers();
   invoke.mockReset();
 });
 
@@ -55,15 +56,18 @@ describe("passphrase check", () => {
     await flushPromises();
     expect(w.get("[data-test=recall-error]").text()).toContain("That is not this vault’s passphrase.");
 
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await input().setValue("right");
     await w.get("[data-test=recall-form]").trigger("submit");
-    await flushPromises();
+    await vi.advanceTimersByTimeAsync(0);
     expect(calls("vault_recall_check")).toEqual([
       { vault, passphrase: "wrong" },
       { vault, passphrase: "right" },
     ]);
     expect(w.find("[data-test=recall-nudge]").exists()).toBe(false);
     expect(w.get("[data-test=recall-ok]").text()).toContain("30 days");
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(w.find("[data-test=recall-ok]").exists()).toBe(false);
   });
 
   it("“Not now” puts it off", async () => {

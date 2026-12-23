@@ -22,6 +22,9 @@ const checking = ref(false);
 const error = ref<string | null>(null);
 const form = ref<HTMLElement | null>(null);
 let alive = true;
+/** How long the confirmation stays. */
+const OK_MS = 8_000;
+let okTimer: ReturnType<typeof setTimeout> | undefined;
 
 onMounted(async () => {
   const status = await recallStatus(vault).catch(() => null);
@@ -29,6 +32,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   alive = false;
+  clearTimeout(okTimer);
   passphrase.value = "";
 });
 
@@ -50,7 +54,9 @@ const check = async () => {
   error.value = null;
   try {
     await recallCheck(vault, secret);
-    if (alive) state.value = "ok";
+    if (!alive) return;
+    state.value = "ok";
+    okTimer = setTimeout(() => (state.value = "hidden"), OK_MS);
   } catch (e) {
     if (!alive) return;
     error.value =

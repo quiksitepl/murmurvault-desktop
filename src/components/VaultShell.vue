@@ -183,8 +183,11 @@ const onSaved = (id: number, synced: boolean) => {
   // Synced: the list re-reads on the sync's event and shows it.
   if (!synced && !shownItem.value) notice.value = t("Saved. It shows here once the vault has synced.");
 };
+/** Grows when a delete may have proved the passphrase: the 30-day question then asks Rust again. */
+const recallAsked = ref(0);
 const onDeleted = () => {
   deleting.value = null;
+  recallAsked.value++;
   shell.clearItem();
 };
 // A vault that locks takes its editor and delete question with it: the
@@ -380,7 +383,7 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
       <template v-else-if="isOpen">
         <RecallNudge
           v-if="selected"
-          :key="`${selected.kind}:${selected.id}:${shell.unlockCount(selected)}`"
+          :key="`${selected.kind}:${selected.id}:${shell.unlockCount(selected)}:${recallAsked}`"
           :vault="selected"
         />
         <div ref="search" class="relative px-3 pb-2">
