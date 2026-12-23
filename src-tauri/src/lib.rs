@@ -20,6 +20,7 @@ mod platform;
 mod probe_log;
 mod quick_unlock;
 mod quit;
+mod recall;
 mod selftest;
 mod settings;
 mod shell;
@@ -133,6 +134,10 @@ pub fn run() {
         quick_unlock::quick_unlock_status,
         quick_unlock::vault_quick_unlock_enable,
         quick_unlock::vault_quick_unlock_disable,
+        recall::vault_recall_status,
+        recall::vault_recall_check,
+        recall::vault_recall_snooze,
+        recall::vault_recall_set_enabled,
         unlock::vault_lock,
         unlock::vault_lock_all,
         unlock::vault_touch,
@@ -204,6 +209,10 @@ pub fn run() {
         quick_unlock::quick_unlock_status,
         quick_unlock::vault_quick_unlock_enable,
         quick_unlock::vault_quick_unlock_disable,
+        recall::vault_recall_status,
+        recall::vault_recall_check,
+        recall::vault_recall_snooze,
+        recall::vault_recall_set_enabled,
         unlock::vault_lock,
         unlock::vault_lock_all,
         unlock::vault_touch,

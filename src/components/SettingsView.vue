@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { errorMessage } from "../lib/errors";
 import { LOCALES, type Locale, locale, setLocale, t } from "../lib/i18n";
 import { type Me, openWeb, signOut } from "../lib/session";
@@ -15,6 +15,7 @@ import {
   settingsSetLaunchAtLogin,
 } from "../lib/settings";
 import type { useVaultShell } from "../lib/vaultShell";
+import { recallSetEnabled, recallStatus } from "../lib/unlock";
 import { updates } from "../lib/updates";
 import type { VaultRef, VaultSummary } from "../lib/vaults";
 import Button from "../ui/Button.vue";
@@ -222,6 +223,29 @@ const activityQuick = computed(() => {
 });
 const vaultKey = (v: VaultRef) => `${v.kind}:${v.id}`;
 
+// The 30-day passphrase check (plan Q14), per vault on this computer. A vault shows once Rust said
+// whether it is on.
+const recall = ref<Record<string, boolean>>({});
+const loadRecall = (v: VaultRef) =>
+  recallStatus({ kind: v.kind, id: v.id })
+    .then((s) => {
+      recall.value = { ...recall.value, [vaultKey(v)]: s.enabled };
+    })
+    .catch(() => {});
+watch(
+  () => openable.value.map(vaultKey).join(),
+  () => openable.value.filter((v) => !(vaultKey(v) in recall.value)).forEach((v) => void loadRecall(v)),
+  { immediate: true },
+);
+const recallVaults = computed(() => openable.value.filter((v) => vaultKey(v) in recall.value));
+const toggleRecall = async (v: VaultSummary, ev: Event) => {
+  const on = (ev.target as HTMLInputElement).checked;
+  await guard(() => recallSetEnabled({ kind: v.kind, id: v.id }, on));
+  // Whatever happened, the box shows what Rust has.
+  await loadRecall(v);
+  (ev.target as HTMLInputElement).checked = recall.value[vaultKey(v)] ?? on;
+};
+
 const signingOut = ref(false);
 const doSignOut = async () => {
   if (signingOut.value) return;
@@ -345,6 +369,25 @@ const doSignOut = async () => {
         </li>
       </ul>
       <p v-if="shell.error.value" class="text-sm text-destructive" role="alert">{{ shell.error.value }}</p>
+    </section>
+
+    <!-- Passphrase check -->
+    <section v-if="recallVaults.length > 0" class="space-y-2" data-test="settings-recall">
+      <h2 class="text-xs font-medium tracking-label text-muted-foreground uppercase">{{ t("Passphrase reminder") }}</h2>
+      <ul class="divide-y divide-border rounded-lg border border-border">
+        <li v-for="v in recallVaults" :key="vaultKey(v)">
+          <label class="flex items-center gap-3 px-4 py-2 text-sm">
+            <input
+              type="checkbox"
+              :data-test="`recall-${vaultKey(v)}`"
+              :checked="recall[vaultKey(v)]"
+              @change="toggleRecall(v, $event)"
+            />
+            <span class="min-w-0 flex-1 truncate">{{ v.name }}</span>
+          </label>
+        </li>
+      </ul>
+      <p class="text-xs text-muted-foreground">{{ t("Every 30 days, ask me to type the passphrase once.") }}</p>
     </section>
 
     <!-- Launch at login -->

@@ -75,6 +75,21 @@ export const quickUnlockEnable = (vault: VaultRef, prompt: string) =>
 /** Turn quick unlock off for a vault on this computer (no prompt). */
 export const quickUnlockDisable = (vault: VaultRef) => invoke<void>("vault_quick_unlock_disable", { vault });
 
+export type RecallStatus = {
+  enabled: boolean;
+  /** Ask now: on, unlocked, and 30 days since the passphrase was last typed. */
+  due: boolean;
+};
+/** The optional 30-day passphrase check of a vault (src-tauri recall.rs). */
+export const recallStatus = (vault: VaultRef) => invoke<RecallStatus>("vault_recall_status", { vault });
+/** Rejects with `E_PASSPHRASE_INCORRECT` when it doesn't open the (unlocked) vault. */
+export const recallCheck = (vault: VaultRef, passphrase: string) =>
+  invoke<void>("vault_recall_check", { vault, passphrase });
+/** Ask again in 30 days. */
+export const recallSnooze = (vault: VaultRef) => invoke<void>("vault_recall_snooze", { vault });
+export const recallSetEnabled = (vault: VaultRef, enabled: boolean) =>
+  invoke<void>("vault_recall_set_enabled", { vault, enabled });
+
 export const vaultLock = (vault: VaultRef) => invoke<void>("vault_lock", { vault });
 export const vaultLockAll = () => invoke<void>("vault_lock_all");
 /** Activity in an open vault; call throttled. */

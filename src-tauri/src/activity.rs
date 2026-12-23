@@ -182,6 +182,7 @@ pub async fn security_activity_confirm<R: Runtime>(
         GateConfirm::Passphrase { vault, passphrase } => {
             let state = snapshot_for(&vaults, generation, &owner, vault)?.state;
             crate::unlock::confirm_with_passphrase(state, passphrase).await?;
+            crate::recall::proved(&vaults, generation, vault);
         }
     }
     // Still the session it was confirmed in, not frozen or outdated since,

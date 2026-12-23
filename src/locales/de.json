@@ -345,5 +345,13 @@
   "This update is no longer offered. Check for updates again.": "Dieses Update wird nicht mehr angeboten. Suche erneut nach Updates.",
   "Could not change the screen capture setting on every window. Nothing was changed.": "Die Einstellung zur Bildschirmaufnahme konnte nicht für alle Fenster geändert werden. Es wurde nichts geändert.",
   "Could not change the crash report setting. Nothing was changed. Try again.": "Die Einstellung für Absturzberichte konnte nicht geändert werden. Es wurde nichts geändert. Versuch es erneut.",
-  "view the account’s security activity": "die Sicherheitsaktivität des Kontos anzuzeigen"
+  "view the account’s security activity": "die Sicherheitsaktivität des Kontos anzuzeigen",
+  "Passphrase reminder": "Passphrase-Erinnerung",
+  "Check": "Prüfen",
+  "Check now": "Jetzt prüfen",
+  "Do you still remember your passphrase?": "Erinnerst du dich noch an deine Passphrase?",
+  "Every 30 days, ask me to type the passphrase once.": "Bitte mich alle 30 Tage, die Passphrase einmal einzugeben.",
+  "Passphrase confirmed. We will ask again in 30 days.": "Passphrase bestätigt. Wir fragen in 30 Tagen wieder.",
+  "That is not this vault’s passphrase. If you have forgotten it, change it on the web while the vault is unlocked.": "Das ist nicht die Passphrase dieses Tresors. Wenn du sie vergessen hast, ändere sie im Web, solange der Tresor entsperrt ist.",
+  "There is no way to recover a vault without its passphrase or a linked passkey. Check it now, it takes a second.": "Ohne Passphrase oder verknüpften Passkey lässt sich ein Tresor nicht wiederherstellen. Prüfe sie jetzt, es dauert nur einen Moment."
 }

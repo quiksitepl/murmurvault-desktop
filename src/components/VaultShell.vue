@@ -16,6 +16,7 @@ import AppSidebar from "./AppSidebar.vue";
 import DeleteEntryDialog from "./DeleteEntryDialog.vue";
 import EntryDetail from "./EntryDetail.vue";
 import EntryEditor from "./EntryEditor.vue";
+import RecallNudge from "./RecallNudge.vue";
 import SettingsView from "./SettingsView.vue";
 import UpdateActions from "./UpdateActions.vue";
 import type { Item } from "../lib/unlock";
@@ -182,8 +183,11 @@ const onSaved = (id: number, synced: boolean) => {
   // Synced: the list re-reads on the sync's event and shows it.
   if (!synced && !shownItem.value) notice.value = t("Saved. It shows here once the vault has synced.");
 };
+/** Grows when a delete may have proved the passphrase: the 30-day question then asks Rust again. */
+const recallAsked = ref(0);
 const onDeleted = () => {
   deleting.value = null;
+  recallAsked.value++;
   shell.clearItem();
 };
 // A vault that locks takes its editor and delete question with it: the
@@ -377,6 +381,11 @@ const onActivity = () => touch(isOpen.value ? selected.value : null);
 
       <!-- Unlocked: search + list -->
       <template v-else-if="isOpen">
+        <RecallNudge
+          v-if="selected"
+          :key="`${selected.kind}:${selected.id}:${shell.unlockCount(selected)}:${recallAsked}`"
+          :vault="selected"
+        />
         <div ref="search" class="relative px-3 pb-2">
           <Icon name="search" class="pointer-events-none absolute top-2.5 left-6 text-muted-foreground" />
           <TextInput
