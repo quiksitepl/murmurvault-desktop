@@ -34,6 +34,7 @@ const props = defineProps<{ me: Me | null; shell: ReturnType<typeof useVaultShel
 const page = ref<"settings" | "activity">("settings");
 const error = ref<string | null>(null);
 const showShortcuts = ref(false);
+const isMac = navigator.userAgent.includes("Mac");
 
 const guard = async (fn: () => Promise<unknown>) => {
   error.value = null;
@@ -428,7 +429,7 @@ const doSignOut = async () => {
           />
           {{ t("Hide MurmurVault from screenshots and screen sharing") }}
         </label>
-        <p class="pl-7 text-xs text-muted-foreground">
+        <p v-if="isMac" class="pl-7 text-xs text-muted-foreground" data-test="capture-mac-note">
           {{ t("Some screen recorders on macOS can still see it.") }}
         </p>
         <p v-if="captureFailed" class="pl-7 text-xs text-destructive" role="alert" data-test="capture-exclusion-failed">

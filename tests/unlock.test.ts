@@ -191,6 +191,44 @@ describe("VaultShell", () => {
     expect(w.find("[data-test=detail] h2").exists()).toBe(false);
   });
 
+  it("lists search hits by name, as the palette does", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("right");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    const before = invoke.getMockImplementation()!;
+    const vault = { kind: "private", id: 1 };
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vault_search"
+        ? Promise.resolve([
+            { vault, item: { ...item, id: 91, name: "Webmail recovery codes" } },
+            { vault, item: { ...item, id: 92, name: "Webmail" } },
+          ])
+        : before(cmd, args),
+    );
+    await w.get("[data-test=search]").setValue("web");
+    await flushPromises();
+    const names = w.findAll("[data-test=item-row]").map((r) => r.text());
+    expect(names).toHaveLength(2);
+    expect(names[0]).not.toContain("recovery codes");
+    expect(names[1]).toContain("Webmail recovery codes");
+  });
+
+  it("doesn't carry a wrong passphrase's error into Settings", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    await w.get("[data-test=unlock-passphrase]").setValue("wrong");
+    await w.get("[data-test=unlock-form]").trigger("submit");
+    await flushPromises();
+    expect(w.find("[data-test=error]").exists()).toBe(true);
+    await w.get("[data-test=open-settings]").trigger("click");
+    await flushPromises();
+    expect(w.get("[data-test=settings-page]").text()).not.toContain("Incorrect passphrase");
+  });
+
   it("hides decrypted rows as soon as a lock lands", async () => {
     backend();
     const w = mount(VaultShell, { props: { status, probe: false } });

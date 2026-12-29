@@ -153,6 +153,11 @@ const leaveEditor = (next: () => void) => {
 };
 /** The vaults (list and entry) or Settings, in the two columns right of the sidebar. */
 const page = ref<"vaults" | "settings">("vaults");
+// Both pages show the shell's error: one from the other page (a wrong
+// passphrase) doesn't belong here.
+watch(page, () => {
+  shell.error.value = null;
+});
 const selectVault = (r: VaultRef) =>
   leaveEditor(() => {
     page.value = "vaults";

@@ -122,7 +122,15 @@ export function useVaultShell() {
     const found = await vaultSearch(q, 200).catch(() => [] as SearchHit[]);
     // Only vaults still unlocked as far as this view knows (a lock event may
     // have overtaken the answer).
-    if (alive && fresh()) hits.value = found.filter((h) => isUnlocked(h.vault));
+    if (alive && fresh()) {
+      // By name, as in the palette.
+      hits.value = found
+        .filter((h) => isUnlocked(h.vault))
+        .sort(
+          (a, b) =>
+            a.item.name.localeCompare(b.item.name) || vaultName(a.vault).localeCompare(vaultName(b.vault)),
+        );
+    }
   };
 
   /**
