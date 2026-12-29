@@ -22,8 +22,15 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
+    /// Packaged and unpackaged copies have separate data and instance
+    /// locks, so they can run side by side: each has its own event.
     fn event_name(identifier: &str) -> HSTRING {
-        HSTRING::from(format!("Local\\{identifier}.show"))
+        let kind = if crate::native::runs_unpackaged() {
+            "unpackaged"
+        } else {
+            "packaged"
+        };
+        HSTRING::from(format!("Local\\{identifier}.{kind}.show"))
     }
 
     /// Show the main window whenever another launch signals. Best effort:

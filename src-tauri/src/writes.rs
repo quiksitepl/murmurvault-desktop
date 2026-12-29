@@ -232,16 +232,7 @@ fn unreachable(e: &SyncError) -> Option<CommandError> {
 /// The vault's own sync after a write. False when it didn't land (offline
 /// since, signed out): the next sync brings the change.
 pub(crate) async fn resync(vaults: &Vaults, vault: VaultRef) -> bool {
-    let synced = matches!(vaults.syncer.sync_fresh(vault).await, Ok(true));
-    // The entry count in the sidebar comes from the vault lists, not from
-    // the vault's own sync. The answer doesn't wait for it.
-    if synced {
-        let syncer = vaults.syncer.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = syncer.refresh_lists().await;
-        });
-    }
-    synced
+    matches!(vaults.syncer.sync_fresh(vault).await, Ok(true))
 }
 
 #[derive(Debug, Serialize)]

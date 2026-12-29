@@ -468,6 +468,7 @@ mod tests {
         // An overlay config with its own window list would replace this one.
         for overlay in [
             include_str!("../tauri.dev.conf.json"),
+            include_str!("../tauri.dev-signed.conf.json"),
             include_str!("../tauri.windows.conf.json"),
             include_str!("../tauri.release.conf.json"),
         ] {

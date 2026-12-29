@@ -297,6 +297,22 @@ describe("settings", () => {
     expect(other.find('[data-test="settings-launch"]').exists()).toBe(false);
   });
 
+  it("mentions macOS screen recorders on macOS only", async () => {
+    invoke.mockImplementation(async (cmd: string) => (cmd === "settings_get" ? settings() : undefined));
+    const agent = vi.spyOn(navigator, "userAgent", "get");
+    for (const [ua, shown] of [
+      ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", true],
+      ["Mozilla/5.0 (Windows NT 10.0; Win64; x64)", false],
+    ] as const) {
+      agent.mockReturnValue(ua);
+      const w = mount(SettingsView, { props: { me, shell: shell() } });
+      await flushPromises();
+      expect(w.find("[data-test=capture-mac-note]").exists()).toBe(shown);
+      w.unmount();
+    }
+    agent.mockRestore();
+  });
+
   it("hides the windows from capture by default and sends crash reports only when asked", async () => {
     let failCrash = false;
     let stored = true;

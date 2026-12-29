@@ -216,6 +216,22 @@ describe("VaultShell", () => {
     expect(names[1]).toContain("Webmail recovery codes");
   });
 
+  it("shows a synced vault's new entry count", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    expect(w.get("[data-test=sidebar-vault-private-1]").text()).toMatch(/1$/);
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "vaults_list"
+        ? Promise.resolve({ ...lists, vaults: [{ ...lists.vaults[0]!, secretsTotal: 2 }] })
+        : before(cmd, args),
+    );
+    listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
+    await flushPromises();
+    expect(w.get("[data-test=sidebar-vault-private-1]").text()).toMatch(/2$/);
+  });
+
   it("doesn't carry a wrong passphrase's error into Settings", async () => {
     backend();
     const w = mount(VaultShell, { props: { status, probe: false } });
