@@ -14,6 +14,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "contentProtected": true,
         "title": "MurmurVault",
         "width": 980,
@@ -23,6 +24,7 @@
       },
       {
         "label": "palette",
+        "create": false,
         "contentProtected": true,
         "url": "palette.html",
         "title": "MurmurVault",

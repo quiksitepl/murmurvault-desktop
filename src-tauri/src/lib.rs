@@ -21,6 +21,7 @@ mod probe_log;
 mod quick_unlock;
 mod quit;
 mod recall;
+mod second_launch;
 mod selftest;
 mod settings;
 mod shell;
@@ -88,6 +89,18 @@ fn disable_core_dumps() {
         // SAFETY: a valid rlimit struct; no other preconditions.
         let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
     }
+}
+
+/// Build the windows of tauri.conf.json. They are declared there with
+/// `create: false`, because Tauri would otherwise build them before the
+/// `setup` hook runs. On Windows, building a webview pumps messages, so the
+/// page could call commands before their state was registered, which panics
+/// (and aborts a release build).
+fn create_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
+    for config in &app.config().app.windows {
+        tauri::WebviewWindowBuilder::from_config(app, config)?.build()?;
+    }
+    Ok(())
 }
 
 pub fn run() {
@@ -287,6 +300,7 @@ pub fn run() {
                 }
                 None => {
                     probe_log::append("startup", &serde_json::json!({ "error": "E_ALREADY_RUNNING" }));
+                    second_launch::signal(&app.config().identifier);
                     std::process::exit(0);
                 }
             }
@@ -295,12 +309,6 @@ pub fn run() {
             settings::init(app.handle());
             let settings = app.state::<settings::Settings>();
             crash::init(settings.crash_reports(), &app.package_info().version.to_string());
-            // The windows start hidden; shown only if the person turned it
-            // off. If a window didn't take it, Settings says so.
-            settings.capture_applied(settings::apply_capture_exclusion(
-                app.handle(),
-                settings.capture_exclusion(),
-            ));
             app.manage(activity::ActivityGate::default());
             // Session first, then every store that registers a wiper, and
             // only then boot: a wipe left pending by the last run must reach
@@ -317,6 +325,17 @@ pub fn run() {
             activity::start_sweeper(app.handle());
             updates::init(app.handle());
             shortcuts::register_all(app.handle());
+            // Last: the pages call commands as soon as they load, and every
+            // state those commands use is registered above.
+            create_windows(app.handle())?;
+            // The windows start hidden from capture; shown only if the
+            // person turned it off. If a window didn't take it, Settings
+            // says so.
+            settings.capture_applied(settings::apply_capture_exclusion(
+                app.handle(),
+                settings.capture_exclusion(),
+            ));
+            second_launch::listen(app.handle());
             let status = commands::status(app.handle(), &app.state::<AppState>());
             probe_log::append("startup", &serde_json::to_value(status).unwrap_or_default());
             probe_log::append("crypto_selftest", &commands::crypto_selftest());
@@ -432,4 +451,29 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Tauri builds a `create: true` window before `setup` registers the
+    /// state its page asks for (see `create_windows`).
+    #[test]
+    fn no_window_is_created_before_setup() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = config["app"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        for window in windows {
+            assert_eq!(window["create"], false, "{}", window["label"]);
+        }
+        // An overlay config with its own window list would replace this one.
+        for overlay in [
+            include_str!("../tauri.dev.conf.json"),
+            include_str!("../tauri.dev-signed.conf.json"),
+            include_str!("../tauri.windows.conf.json"),
+            include_str!("../tauri.release.conf.json"),
+        ] {
+            let overlay: serde_json::Value = serde_json::from_str(overlay).unwrap();
+            assert!(overlay["app"]["windows"].is_null());
+        }
+    }
 }

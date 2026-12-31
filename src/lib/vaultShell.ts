@@ -122,7 +122,15 @@ export function useVaultShell() {
     const found = await vaultSearch(q, 200).catch(() => [] as SearchHit[]);
     // Only vaults still unlocked as far as this view knows (a lock event may
     // have overtaken the answer).
-    if (alive && fresh()) hits.value = found.filter((h) => isUnlocked(h.vault));
+    if (alive && fresh()) {
+      // By name, as in the palette.
+      hits.value = found
+        .filter((h) => isUnlocked(h.vault))
+        .sort(
+          (a, b) =>
+            a.item.name.localeCompare(b.item.name) || vaultName(a.vault).localeCompare(vaultName(b.vault)),
+        );
+    }
   };
 
   /**
@@ -166,11 +174,12 @@ export function useVaultShell() {
     return selected.value !== null;
   };
 
-  const reload = async () => {
+  /** The lists and what is unlocked, from the cache. False when a newer read took over. */
+  const reloadLists = async () => {
     const fresh = nextLists();
     try {
       const [l, u] = await Promise.all([vaultsList(), vaultsUnlocked()]);
-      if (!alive || !fresh()) return;
+      if (!alive || !fresh()) return false;
       // An invitation accepted on the web turns active with nothing synced
       // yet: it gets its first sync, as a newly picked vault does.
       const wasPending = current.value?.team?.status === "pending";
@@ -180,10 +189,14 @@ export function useVaultShell() {
       if (reselect() || accepted) void sync();
     } catch (e) {
       // A newer reload answered meanwhile: its outcome stands.
-      if (!alive || !fresh()) return;
+      if (!alive || !fresh()) return false;
       show(e);
     }
-    await Promise.all([loadItems(), runSearch()]);
+    return true;
+  };
+
+  const reload = async () => {
+    if (await reloadLists()) await Promise.all([loadItems(), runSearch()]);
   };
 
   /** Pull the selected vault's latest rows into the cache (the keyring re-indexes). */
@@ -347,6 +360,8 @@ export function useVaultShell() {
           clearItems();
         }
         if (selected.value && sameVault(r, selected.value)) void loadItems();
+        // The sync also brought the vault's entry count and name.
+        void reloadLists();
       }),
     );
     // The first list selects a vault, which syncs it.

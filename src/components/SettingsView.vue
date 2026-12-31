@@ -15,6 +15,7 @@ import {
   settingsSetLaunchAtLogin,
 } from "../lib/settings";
 import type { useVaultShell } from "../lib/vaultShell";
+import { isMac } from "../lib/palette";
 import { recallSetEnabled, recallStatus } from "../lib/unlock";
 import { updates } from "../lib/updates";
 import type { VaultRef, VaultSummary } from "../lib/vaults";
@@ -428,7 +429,7 @@ const doSignOut = async () => {
           />
           {{ t("Hide MurmurVault from screenshots and screen sharing") }}
         </label>
-        <p class="pl-7 text-xs text-muted-foreground">
+        <p v-if="isMac()" class="pl-7 text-xs text-muted-foreground" data-test="capture-mac-note">
           {{ t("Some screen recorders on macOS can still see it.") }}
         </p>
         <p v-if="captureFailed" class="pl-7 text-xs text-destructive" role="alert" data-test="capture-exclusion-failed">
