@@ -495,10 +495,29 @@ pub fn vault_lock_all<R: Runtime>(app: AppHandle<R>) {
     lock_all(&app, LockReason::Manual);
 }
 
-/// Activity in a vault (the UI calls it, throttled, while one is open).
+/// Input in the main window or the palette (the UI calls it, throttled):
+/// activity for every unlocked vault. One already past its limit locks.
 #[tauri::command]
-pub fn vault_touch(vaults: State<'_, Vaults>, vault: VaultRef) {
-    vaults.keyring.touch(vault);
+pub fn vaults_touch(vaults: State<'_, Vaults>) {
+    vaults.keyring.touch_all();
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleLeftView {
+    pub left_ms: u64,
+    pub limit_ms: u64,
+}
+
+/// How long until `vault` idles out, for the editor's warning; `null` when
+/// locked. Asking doesn't restart the timer.
+#[tauri::command]
+pub fn vault_idle_left(vaults: State<'_, Vaults>, vault: VaultRef) -> Option<IdleLeftView> {
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    vaults.keyring.idle_left(vault).map(|i| IdleLeftView {
+        left_ms: ms(i.left),
+        limit_ms: ms(i.limit),
+    })
 }
 
 #[tauri::command]

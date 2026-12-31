@@ -1,5 +1,5 @@
-import { flushPromises, mount } from "@vue/test-utils";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { enableAutoUnmount, flushPromises, mount } from "@vue/test-utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 const listeners = new Map<string, (e: { payload: unknown }) => void>();
@@ -49,6 +49,8 @@ const fail = (code: string, status = 0, message: string | null = null) => ({ cod
 
 const calls = (cmd: string) => invoke.mock.calls.filter(([c]) => c === cmd).map(([, a]) => a);
 
+// Mounted views listen on the window: none may outlive its test.
+enableAutoUnmount(afterEach);
 beforeEach(() => {
   invoke.mockReset();
   listeners.clear();
@@ -185,6 +187,109 @@ describe("EntryEditor", () => {
     );
     expect(w.find("[data-test=editor-name]").exists()).toBe(false);
     expect(w.get("[data-test=editor-save]").attributes("disabled")).toBeDefined();
+  });
+});
+
+describe("EntryEditor lock warning", () => {
+  /** Rust's idle timer, on the fake clock. */
+  let touchedAt: number;
+  let limitMs: number;
+  let locked: boolean;
+  const warning = "[data-test=lock-warning]";
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    touchedAt = Date.now();
+    limitMs = 10 * 60_000;
+    locked = false;
+    invoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "vault_entry_edit_form":
+          return form;
+        case "vaults_touch":
+          touchedAt = Date.now();
+          return null;
+        case "vault_idle_left":
+          return locked ? null : { leftMs: Math.max(0, limitMs - (Date.now() - touchedAt)), limitMs };
+        default:
+          return null;
+      }
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const editor = async () => {
+    const w = mount(EntryEditor, { props: { vault, item } });
+    await vi.advanceTimersByTimeAsync(0);
+    return w;
+  };
+
+  it("warns about a minute before the lock when something was typed; Stay unlocked is activity", async () => {
+    const w = await editor();
+    await w.get("[data-test=editor-name]").setValue("Renamed");
+    await vi.advanceTimersByTimeAsync(9 * 60_000 - 2_000);
+    expect(w.find(warning).exists()).toBe(false);
+    // Watching the time is not activity.
+    expect(calls("vaults_touch")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(w.get(warning).text()).toContain("Locking soon");
+    expect(w.get(warning).attributes("role")).toBe("alert");
+
+    await w.get("[data-test=stay-unlocked]").trigger("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls("vaults_touch")).toHaveLength(1);
+    expect(w.find(warning).exists()).toBe(false);
+    expect((w.get("[data-test=editor-name]").element as HTMLInputElement).value).toBe("Renamed");
+    // Not saved by it, and warned again next time.
+    expect(calls("vault_entry_update")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(9 * 60_000 + 1_000);
+    expect(w.find(warning).exists()).toBe(true);
+    w.unmount();
+  });
+
+  it("warns at half of a one-minute limit", async () => {
+    limitMs = 60_000;
+    const w = await editor();
+    await w.get("[data-test=editor-name]").setValue("Renamed");
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(w.find(warning).exists()).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(w.find(warning).exists()).toBe(true);
+    w.unmount();
+  });
+
+  it("stays away with nothing typed, and leaves when input elsewhere restarted the timer", async () => {
+    const w = await editor();
+    await vi.advanceTimersByTimeAsync(9.5 * 60_000);
+    expect(w.find(warning).exists()).toBe(false);
+    await w.get("[data-test=editor-name]").setValue("Renamed");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(w.find(warning).exists()).toBe(true);
+    // The palette was used.
+    touchedAt = Date.now();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(w.find(warning).exists()).toBe(false);
+    w.unmount();
+  });
+
+  it("asks at once when the window is back, and stops with the lock or the editor", async () => {
+    const w = await editor();
+    await w.get("[data-test=editor-name]").setValue("Renamed");
+    // A hidden window's timers stood still.
+    touchedAt = Date.now() - 9.5 * 60_000;
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(w.find(warning).exists()).toBe(true);
+    locked = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(w.find(warning).exists()).toBe(false);
+    const asked = calls("vault_idle_left").length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls("vault_idle_left")).toHaveLength(asked);
+    w.unmount();
+    window.dispatchEvent(new Event("focus"));
+    expect(calls("vault_idle_left")).toHaveLength(asked);
   });
 });
 

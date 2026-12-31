@@ -17,6 +17,11 @@
 //! sweep: a vault past its timeout locks before any activity, key use or
 //! list read can see it.
 //!
+//! Activity is the person's input in the main window or the palette, and it
+//! counts for every unlocked vault ([`Keyring::touch_all`]): each keeps its
+//! own limit, but none locks while the app is in use. Reads and syncs are
+//! not activity: they also run with nobody there.
+//!
 //! Each resident index remembers the cache revision it was built from
 //! ([`Snapshot`]); a refresh only replaces it with a newer one, so racing
 //! cache changes can't leave an older list in place.
@@ -231,6 +236,18 @@ impl Resident {
         let wall = now_wall.duration_since(self.last_wall).unwrap_or_default();
         mono >= self.idle || wall >= self.idle
     }
+
+    /// Time until [`Self::expired`], by whichever clock is further along.
+    fn left(&self, now_mono: Instant, now_wall: SystemTime) -> Duration {
+        let mono = now_mono.saturating_duration_since(self.last_mono);
+        let wall = now_wall.duration_since(self.last_wall).unwrap_or_default();
+        self.idle.saturating_sub(mono.max(wall))
+    }
+
+    fn touch(&mut self, now_mono: Instant, now_wall: SystemTime) {
+        self.last_mono = now_mono;
+        self.last_wall = now_wall;
+    }
 }
 
 #[derive(Default)]
@@ -343,6 +360,14 @@ impl Inner {
 }
 
 type Hook = std::sync::Arc<dyn Fn(KeyringChange) + Send + Sync>;
+
+/// How long an unlocked vault still has ([`Keyring::idle_left`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleLeft {
+    pub left: Duration,
+    /// The vault's whole idle limit.
+    pub limit: Duration,
+}
 
 /// Changes to announce once every lock is released ([`Keyring::emit`]).
 pub type Changes = Vec<KeyringChange>;
@@ -853,16 +878,54 @@ impl Keyring {
         self.lock_inner().vaults.get(&r).is_some_and(|res| res.unlock == unlock)
     }
 
-    /// Activity in this vault (selection, copy, auto-type) restarts its
-    /// idle timer. A vault already past its timeout locks instead: activity
-    /// never revives an expired key.
+    /// This vault was used from outside the app's windows (auto-type):
+    /// its idle timer restarts. A vault already past its timeout locks
+    /// instead: activity never revives an expired key.
     pub fn touch(&self, r: VaultRef) {
         self.live(|inner| {
             if let Some(res) = inner.vaults.get_mut(&r) {
-                res.last_mono = Instant::now();
-                res.last_wall = SystemTime::now();
+                res.touch(Instant::now(), SystemTime::now());
             }
         });
+    }
+
+    /// Input in the app: the idle timer of every unlocked vault restarts,
+    /// each with its own limit. Vaults already past theirs lock instead, in
+    /// the same step, as in [`Self::touch`].
+    pub fn touch_all(&self) {
+        self.touch_all_at(Instant::now(), SystemTime::now());
+    }
+
+    fn touch_all_at(&self, mono: Instant, wall: SystemTime) {
+        let expired = {
+            let mut inner = self.lock_inner();
+            let expired = inner.sweep(mono, wall);
+            for res in inner.vaults.values_mut() {
+                res.touch(mono, wall);
+            }
+            expired
+        };
+        self.emit(idle_locks(expired));
+    }
+
+    /// How long until the vault idles out. Asking is not activity: the
+    /// timer runs on, and a vault past its limit locks. `None` when locked.
+    pub fn idle_left(&self, r: VaultRef) -> Option<IdleLeft> {
+        self.idle_left_at(r, Instant::now(), SystemTime::now())
+    }
+
+    fn idle_left_at(&self, r: VaultRef, mono: Instant, wall: SystemTime) -> Option<IdleLeft> {
+        let (left, expired) = {
+            let mut inner = self.lock_inner();
+            let expired = inner.sweep(mono, wall);
+            let left = inner.vaults.get(&r).map(|res| IdleLeft {
+                left: res.left(mono, wall),
+                limit: res.idle,
+            });
+            (left, expired)
+        };
+        self.emit(idle_locks(expired));
+        left
     }
 
     /// Lock one vault: its key is dropped (zeroed). Also invalidates any
@@ -1469,6 +1532,82 @@ pub(crate) mod tests {
         k.lock_inner().vaults.get_mut(&r).unwrap().last_wall -= Duration::from_secs(360);
         assert!(k.with_index(r, |_| ()).is_none());
         assert!(k.search("", 10).is_empty());
+    }
+
+    #[test]
+    fn activity_counts_for_every_vault_but_revives_none() {
+        let k = Keyring::new();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let (a, b) = (VaultRef::private(1), VaultRef::private(2));
+        let (sa, ka, _) = fixture(a);
+        let (mut sb, kb, _) = fixture(b);
+        sb.auto_lock_minutes = 30;
+        k.adopt(k.begin(a), &sa, LockedKey::new(ka), &[], 1).unwrap();
+        k.adopt(k.begin(b), &sb, LockedKey::new(kb), &[], 1).unwrap();
+        let log = changes.clone();
+        k.set_on_change(move |c| log.lock().unwrap().push(c));
+        let (mono, wall) = (Instant::now(), SystemTime::now());
+        let at = |secs| (mono + Duration::from_secs(secs), wall + Duration::from_secs(secs));
+
+        // Four minutes in, input: both timers restart, each with its limit.
+        let (m, w) = at(240);
+        k.touch_all_at(m, w);
+        let (m, w) = at(480);
+        assert!(k.lock_idle_at(m, w).is_empty(), "A's 5 minutes run from the input");
+
+        // Input after A's limit (5 minutes from the last one) locks A, and
+        // only restarts B.
+        let (m, w) = at(541);
+        k.touch_all_at(m, w);
+        assert_eq!(k.lock_inner().vaults.keys().copied().collect::<Vec<_>>(), vec![b]);
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![KeyringChange::Locked {
+                vault: a,
+                reason: LockReason::Idle
+            }]
+        );
+        let (m, w) = at(541 + 1799);
+        assert!(k.lock_idle_at(m, w).is_empty());
+        let (m, w) = at(541 + 1800);
+        assert_eq!(k.lock_idle_at(m, w), vec![b]);
+    }
+
+    #[test]
+    fn activity_after_sleep_revives_nothing() {
+        // Asleep the monotonic clock may stand still: the wall clock decides.
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        let (state, mk, _) = fixture(r);
+        k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
+        k.touch_all_at(Instant::now(), SystemTime::now() + Duration::from_secs(301));
+        assert!(!k.is_unlocked(r));
+    }
+
+    #[test]
+    fn asking_for_the_time_left_is_not_activity() {
+        let k = Keyring::new();
+        let r = VaultRef::private(1);
+        assert_eq!(k.idle_left(r), None, "locked");
+        let (state, mk, _) = fixture(r);
+        k.adopt(k.begin(r), &state, LockedKey::new(mk), &[], 1).unwrap();
+        let (mono, wall) = (Instant::now(), SystemTime::now());
+        k.touch_all_at(mono, wall);
+        let secs = Duration::from_secs;
+        let left = |m, w| k.idle_left_at(r, mono + secs(m), wall + secs(w));
+        let answer = |l| {
+            Some(IdleLeft {
+                left: secs(l),
+                limit: secs(300),
+            })
+        };
+        assert_eq!(left(100, 100), answer(200));
+        // Whichever clock is further along.
+        assert_eq!(left(100, 250), answer(50));
+        assert_eq!(left(299, 100), answer(1));
+        // Asked all along, it still locks at its limit.
+        assert_eq!(left(300, 300), None);
+        assert!(!k.is_unlocked(r));
     }
 
     #[test]

@@ -4,7 +4,7 @@ import { errorMessage } from "../lib/errors";
 import { locale, t } from "../lib/i18n";
 import { typeOf } from "../lib/secretTypes";
 import { openWeb, type SessionStatus, signOut } from "../lib/session";
-import { createToucher } from "../lib/shell";
+import { useActivity } from "../lib/shell";
 import { useInAppShortcuts } from "../lib/shortcuts";
 import { sameVault } from "../lib/unlock";
 import { useVaultShell } from "../lib/vaultShell";
@@ -45,7 +45,7 @@ const {
 } = shell;
 const passphrase = ref("");
 const pageError = ref<string | null>(null);
-const touch = createToucher();
+useActivity();
 
 const isOpen = computed(() => selected.value !== null && shell.isUnlocked(selected.value));
 const pending = computed(() => current.value?.team?.status === "pending");
@@ -207,17 +207,10 @@ watch(
 watch(shownItem, (s) => {
   if (s) notice.value = null;
 });
-
-// Any input in the window while a vault is open keeps it unlocked.
-const onActivity = () => touch(isOpen.value ? selected.value : null);
 </script>
 
 <template>
-  <div
-    class="grid h-full grid-cols-[15rem_20rem_1fr] overflow-hidden"
-    @pointerdown.capture="onActivity"
-    @keydown.capture="onActivity"
-  >
+  <div class="grid h-full grid-cols-[15rem_20rem_1fr] overflow-hidden">
     <AppSidebar
       :lists="lists"
       :selected="selected"

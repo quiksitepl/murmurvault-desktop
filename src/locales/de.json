@@ -353,5 +353,8 @@
   "Every 30 days, ask me to type the passphrase once.": "Bitte mich alle 30 Tage, die Passphrase einmal einzugeben.",
   "Passphrase confirmed. We will ask again in 30 days.": "Passphrase bestätigt. Wir fragen in 30 Tagen wieder.",
   "That is not this vault’s passphrase. If you have forgotten it, change it on the web while the vault is unlocked.": "Das ist nicht die Passphrase dieses Tresors. Wenn du sie vergessen hast, ändere sie im Web, solange der Tresor entsperrt ist.",
-  "There is no way to recover a vault without its passphrase or a linked passkey. Check it now, it takes a second.": "Ohne Passphrase oder verknüpften Passkey lässt sich ein Tresor nicht wiederherstellen. Prüfe sie jetzt, es dauert nur einen Moment."
+  "There is no way to recover a vault without its passphrase or a linked passkey. Check it now, it takes a second.": "Ohne Passphrase oder verknüpften Passkey lässt sich ein Tresor nicht wiederherstellen. Prüfe sie jetzt, es dauert nur einen Moment.",
+  "Locking soon": "Tresor wird gleich gesperrt",
+  "Stay unlocked": "Entsperrt lassen",
+  "What you typed here is not saved, and is lost when the vault locks.": "Deine Eingaben sind nicht gespeichert und gehen verloren, wenn der Tresor gesperrt wird."
 }

@@ -23,7 +23,8 @@ export type Notice = { code: string; reason: string | null; eventsPosted: number
  * What an opening shows. `generation` orders openings and closes: anything older than what the
  * page has already seen is stale. `picker`: auto-type offers only the logins matching the window
  * (Enter types the chosen one into the captured field). `waiting`: auto-type holds the field it
- * was pressed in until a vault is unlocked here. `notice`: why auto-type stopped.
+ * was pressed in until a vault is unlocked here. `notice`: why auto-type stopped. `autoPrompt`: a
+ * shortcut just opened it: with nothing unlocked, quick unlock may start by itself, once.
  */
 export type PaletteView = {
   generation: number;
@@ -31,6 +32,7 @@ export type PaletteView = {
   picker: boolean;
   waiting: boolean;
   notice: Notice | null;
+  autoPrompt: boolean;
 };
 /** Whether the palette is open, and what it shows (for a page that loaded after `palette-opened`). */
 export const paletteState = () => invoke<PaletteView & { open: boolean }>("palette_state");

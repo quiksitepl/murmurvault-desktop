@@ -52,7 +52,7 @@ impl From<WriteError> for CommandError {
 /// (the key of `unlock` when given), under the signed-in session, the cache
 /// lock and the keyring lock: no lock, sign-out or sync commit lands while
 /// a body is built from them. Returns the session generation `f` ran under,
-/// for the request that follows.
+/// for the request that follows. Not activity, like a read of an entry.
 pub(crate) fn with_vault<T>(
     vaults: &Vaults,
     vault: VaultRef,
@@ -84,7 +84,6 @@ pub(crate) fn with_vault<T>(
                             None => vaults.keyring.with_key(vault, run),
                         }
                         .ok_or_else(locked)??;
-                        vaults.keyring.touch(vault);
                         Ok(out)
                     })
                     .map_err(|_| code("E_CACHE"))?

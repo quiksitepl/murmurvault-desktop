@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref } from "vue";
 import { t } from "../lib/i18n";
 import { SECRET_TYPES, typeOf } from "../lib/secretTypes";
+import { useLockWarning } from "../lib/shell";
 import { passkeyMessage, vaultTopStatus } from "../lib/top";
 import type { Item } from "../lib/unlock";
 import type { VaultRef } from "../lib/vaults";
@@ -24,7 +25,8 @@ import TextInput from "../ui/TextInput.vue";
  * Create an entry (a top one where the vault offers it: a passkey seals its value), or edit one
  * (a top entry: rename only). Rust seals and sends; the values
  * typed here (and, for an edit, the entry's current values) are the only plaintext this window
- * holds (plan Q10). They are dropped when the editor goes, which a lock of its vault forces.
+ * holds (plan Q10). They are dropped when the editor goes, which a lock of its vault forces: an
+ * idle lock is warned about first when something was typed; every other lock comes at once.
  */
 const props = defineProps<{ vault: VaultRef; item?: Item | null }>();
 const emit = defineEmits<{ saved: [id: number, synced: boolean]; close: [] }>();
@@ -56,6 +58,9 @@ let alive = true;
 const snapshot = () =>
   JSON.stringify([type.value, protection.value, name.value, fields.value.map((f) => f.value)]);
 const dirty = () => ready.value && snapshot() !== initial;
+
+// The parent re-creates the editor for another vault.
+const { warned, stay } = useLockWarning(props.vault, dirty);
 
 const load = async () => {
   try {
@@ -158,6 +163,16 @@ onBeforeUnmount(() => {
 
 <template>
   <form class="space-y-5" data-test="editor" @submit.prevent="save" @keydown="onKeydown">
+    <div v-if="warned" class="sticky top-0 z-10 rounded-md bg-background" role="alert" data-test="lock-warning">
+      <div class="flex items-center gap-3 rounded-md bg-warning-surface p-3 text-warning">
+        <Icon name="lock" />
+        <div class="min-w-0 flex-1">
+          <p class="font-medium">{{ t("Locking soon") }}</p>
+          <p class="text-xs">{{ t("What you typed here is not saved, and is lost when the vault locks.") }}</p>
+        </div>
+        <Button size="sm" variant="outline" data-test="stay-unlocked" @click="stay">{{ t("Stay unlocked") }}</Button>
+      </div>
+    </div>
     <div class="flex items-center gap-3">
       <Icon :name="typeOf(type).icon" :size="20" class="text-muted-foreground" />
       <h2 class="min-w-0 flex-1 truncate text-lg font-semibold">

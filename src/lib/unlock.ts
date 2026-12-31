@@ -65,10 +65,11 @@ export const quickUnlockStatus = () => invoke<QuickStatus>("quick_unlock_status"
 /**
  * Unlock with Touch ID / Windows Hello. `prompt` is the OS prompt's text
  * (macOS). Rejects with `E_QUICK_CANCELLED`, `E_QUICK_INVALIDATED` and
- * `E_QUICK_STALE` (both turn it off for the vault)…
+ * `E_QUICK_STALE` (both turn it off for the vault)… `opening`: the palette starts it by itself at
+ * that opening; refused (`E_SUPERSEDED`) without its focus or a second time.
  */
-export const vaultUnlockQuick = (vault: VaultRef, prompt: string) =>
-  invoke<void>("vault_unlock_quick", { vault, prompt });
+export const vaultUnlockQuick = (vault: VaultRef, prompt: string, opening: number | null = null) =>
+  invoke<void>("vault_unlock_quick", { vault, prompt, opening });
 /** Turn quick unlock on for an unlocked vault (the OS prompts). */
 export const quickUnlockEnable = (vault: VaultRef, prompt: string) =>
   invoke<void>("vault_quick_unlock_enable", { vault, prompt });
@@ -92,8 +93,11 @@ export const recallSetEnabled = (vault: VaultRef, enabled: boolean) =>
 
 export const vaultLock = (vault: VaultRef) => invoke<void>("vault_lock", { vault });
 export const vaultLockAll = () => invoke<void>("vault_lock_all");
-/** Activity in an open vault; call throttled. */
-export const vaultTouch = (vault: VaultRef) => invoke<void>("vault_touch", { vault });
+/** Input in the app: activity for every unlocked vault (one past its limit locks). Call throttled. */
+export const vaultsTouch = () => invoke<void>("vaults_touch");
+export type IdleLeft = { leftMs: number; limitMs: number };
+/** How long until an unlocked vault idles out; null when locked. Asking is not activity. */
+export const vaultIdleLeft = (vault: VaultRef) => invoke<IdleLeft | null>("vault_idle_left", { vault });
 export const vaultsUnlocked = () => invoke<VaultRef[]>("vaults_unlocked");
 /** Decrypted list of an unlocked vault; `E_LOCKED` when locked. */
 export const vaultItems = (vault: VaultRef) => invoke<VaultItems>("vault_items", { vault });
