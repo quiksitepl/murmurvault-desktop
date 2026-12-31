@@ -42,6 +42,10 @@ fn error(code: &'static str) -> CommandError {
 /// `E_CHANGED` when the row is no longer at `revision`. A top row gives
 /// what its reveal opened ([`crate::top`]) while the vault's reveal window
 /// is open under this unlock, else `E_TOP_SECRET`.
+///
+/// Not activity: an open entry is read again after every background sync,
+/// which would keep its vault unlocked with nobody there. The input that
+/// asks for a read already counts (`crate::unlock::vaults_touch`).
 fn with_record<T>(
     vaults: &Vaults,
     vault: VaultRef,
@@ -92,7 +96,6 @@ fn read_record<T>(
                 .keyring
                 .with_key_at(vault, unlock, |_| f(record, unlock, Some(read)))
                 .ok_or_else(locked)??;
-            vaults.keyring.touch(vault);
             return Ok(out);
         }
         let out = vaults
@@ -100,7 +103,6 @@ fn read_record<T>(
             .open_soft_with(vault, &snap.state, row, |record, unlock| f(record, unlock, None))
             .ok_or_else(locked)?
             .map_err(|_| UnlockError::Crypto)??;
-        vaults.keyring.touch(vault);
         Ok(out)
     };
     // Keyring events (an idle lock found on the way) go out once the

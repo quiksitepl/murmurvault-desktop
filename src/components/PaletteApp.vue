@@ -23,6 +23,7 @@ import {
 } from "../lib/palette";
 import { typeOf } from "../lib/secretTypes";
 import { isCommandError, onSessionChanged, sessionStatus } from "../lib/session";
+import { useActivity } from "../lib/shell";
 import { onKeyringChanged } from "../lib/unlock";
 import { onVaultsChanged } from "../lib/vaults";
 import Icon from "../ui/Icon.vue";
@@ -61,6 +62,12 @@ const resuming = ref(false);
  * keyring event's search lands first: its answer is what resumes auto-type.
  */
 const unlockBusy = ref(false);
+/**
+ * This opening may start quick unlock by itself. Settled by its first search answer: the unlock
+ * gets it when nothing was unlocked then, never when a vault locks later under an open palette.
+ */
+let mayPrompt = false;
+const promptAt = ref<number | null>(null);
 const root = ref<HTMLElement | null>(null);
 const notice = ref<Notice | null>(null);
 const input = ref<HTMLInputElement | null>(null);
@@ -87,6 +94,8 @@ const search = async () => {
     const found = await paletteSearch(query.value.trim());
     if (!alive || !open.value || mine !== asked) return;
     standing.value = found.standing;
+    promptAt.value = mayPrompt && found.standing === "locked" ? seen : null;
+    mayPrompt = false;
     // Same order as the main list.
     hits.value = [...found.hits].sort(
       (a, b) => a.item.name.localeCompare(b.item.name) || a.vaultName.localeCompare(b.vaultName),
@@ -123,6 +132,8 @@ const reset = () => {
   resuming.value = false;
   unlockBusy.value = false;
   notice.value = null;
+  mayPrompt = false;
+  promptAt.value = null;
 };
 
 // The keys live on the root: focus must stay inside the palette when the unlock leaves.
@@ -143,6 +154,8 @@ const opened = (view: PaletteView) => {
   waiting.value = view.waiting === true;
   resuming.value = false;
   notice.value = view.notice;
+  mayPrompt = view.autoPrompt === true;
+  promptAt.value = null;
   void useAccountLanguage();
   setQuery(q ?? "");
   void nextTick(() => {
@@ -150,6 +163,9 @@ const opened = (view: PaletteView) => {
     input.value?.select();
   });
 };
+
+// Input here is activity for every unlocked vault, as in the main window.
+useActivity();
 
 const useAccountLanguage = async () => {
   const status = await sessionStatus().catch(() => null);
@@ -360,6 +376,7 @@ onBeforeUnmount(() => {
     <PaletteUnlock
       v-else-if="unlocking"
       :waiting="waiting"
+      :prompt-at="promptAt"
       @unlocked="unlocked"
       @busy="(b: boolean) => (unlockBusy = b)"
     />

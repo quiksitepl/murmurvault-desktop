@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { errorMessage } from "../lib/errors";
 import { t } from "../lib/i18n";
 import { paletteOpenMain } from "../lib/palette";
+import { isCommandError } from "../lib/session";
 import {
   type QuickStatus,
   quickUnlockStatus,
@@ -20,10 +21,12 @@ import TextInput from "../ui/TextInput.vue";
  * The palette's unlock (nothing is unlocked): the main window's unlock screen in small, with the
  * same commands. Touch ID / Windows Hello where it is on for the vault, a passkey where one is
  * linked, the passphrase always. `waiting`: auto-type holds the field it was pressed in and goes
- * on once this unlocks. Mounted only while needed: nothing typed outlives it.
+ * on once this unlocks. `promptAt`: a shortcut just opened the palette (that opening): Touch ID /
+ * Windows Hello starts by itself, once, when it is on for exactly one vault here (with several,
+ * the person picks). Mounted only while needed: nothing typed outlives it.
  */
 
-const props = defineProps<{ waiting: boolean }>();
+const props = defineProps<{ waiting: boolean; promptAt?: number | null }>();
 /** `busy`: an unlock is running (the palette keeps this mounted until it answers). */
 const emit = defineEmits<{ unlocked: []; busy: [boolean] }>();
 
@@ -87,7 +90,10 @@ watch(chosenKey, () => {
   focusFirst();
 });
 
-const run = async (how: (r: VaultRef) => Promise<void>) => {
+/** An unlock nobody pressed for that didn't happen: the buttons are there, nothing to explain. */
+const QUIET = ["E_QUICK_CANCELLED", "E_SUPERSEDED", "E_BUSY"];
+
+const run = async (how: (r: VaultRef) => Promise<void>, unasked = false) => {
   const v = chosen.value;
   if (!v || busy.value) return;
   busy.value = true;
@@ -97,7 +103,7 @@ const run = async (how: (r: VaultRef) => Promise<void>) => {
     if (alive) emit("unlocked");
   } catch (e) {
     if (alive) {
-      error.value = errorMessage(e);
+      if (!(unasked && isCommandError(e) && QUIET.includes(e.code))) error.value = errorMessage(e);
       focusFirst();
     }
   } finally {
@@ -113,9 +119,9 @@ const submit = () => {
 };
 const unlockPasskey = () => void run(vaultUnlockPasskey);
 // The OS prompt's text (macOS shows "MurmurVault is trying to …").
-const unlockQuick = async () => {
+const unlockQuick = async (opening: number | null = null) => {
   const name = chosen.value?.name ?? "";
-  await run((r) => vaultUnlockQuick(r, t("unlock the vault “:name”", { name })));
+  await run((r) => vaultUnlockQuick(r, t("unlock the vault “:name”", { name }), opening), opening !== null);
   // A stale or invalidated enrolment was dropped in Rust.
   await loadQuick();
 };
@@ -127,7 +133,13 @@ onMounted(async () => {
   if (alive) off = unlisten;
   else unlisten();
   await load();
-  if (alive) focusFirst();
+  if (!alive) return;
+  focusFirst();
+  const opening = props.promptAt ?? null;
+  // Not over a passphrase already being typed. Rust starts it only with the focus here.
+  if (opening !== null && quickHere.value && !passphrase.value && vaults.value.filter(quickOn).length === 1) {
+    void unlockQuick(opening);
+  }
 });
 onBeforeUnmount(() => {
   // Whatever still runs answers to no one now.
@@ -162,7 +174,7 @@ onBeforeUnmount(() => {
         class="w-full"
         data-test="palette-unlock-quick"
         :disabled="busy"
-        @click="unlockQuick"
+        @click="unlockQuick()"
       >
         <Icon name="fingerprint" />
         {{ t("Unlock with :method", { method: quickMethod }) }}

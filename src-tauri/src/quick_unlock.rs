@@ -346,6 +346,10 @@ pub(crate) async fn confirm_with_quick<R: Runtime>(
 /// that can't open the vault any more is dropped (`E_QUICK_INVALIDATED`,
 /// `E_QUICK_STALE`): the person unlocks another way and turns it on again.
 /// Asked from the palette (`window`), the prompt's focus doesn't close it.
+///
+/// `opening`: the palette, at that opening, starts it by itself rather than
+/// on a press ([`crate::palette::auto_prompt`]). Its focus is waited for
+/// first; without it, or a second time, no prompt shows (`E_SUPERSEDED`).
 #[tauri::command]
 pub async fn vault_unlock_quick<R: Runtime>(
     app: AppHandle<R>,
@@ -354,7 +358,13 @@ pub async fn vault_unlock_quick<R: Runtime>(
     quick: State<'_, QuickUnlock>,
     vault: VaultRef,
     prompt: String,
+    opening: Option<u64>,
 ) -> Result<(), CommandError> {
+    if let Some(generation) = opening {
+        // Before the one-prompt slot is taken: a press meanwhile goes first.
+        let app = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || crate::palette::wait_for_focus(&app, generation)).await;
+    }
     let admitted = admit(&vaults, vault)?;
     let _one = ceremony()?;
     let owner = admitted.owner.clone();
@@ -373,7 +383,12 @@ pub async fn vault_unlock_quick<R: Runtime>(
     };
     let snap = snapshot_for(&vaults, admitted.generation, &owner, vault)?;
     let (a, n, why) = (app.clone(), enrolment.key_name.clone(), reason(&prompt));
-    let prompting = crate::palette::prompt(&window);
+    let prompting = match opening {
+        None => crate::palette::prompt(&window),
+        Some(generation) => {
+            Some(crate::palette::auto_prompt(&window, generation).ok_or_else(|| code(crate::clipboard::E_SUPERSEDED))?)
+        }
+    };
     let secret: Zeroizing<Vec<u8>> =
         match tauri::async_runtime::spawn_blocking(move || native_auth::quick_secret(&a, &n, &material, &why))
             .await

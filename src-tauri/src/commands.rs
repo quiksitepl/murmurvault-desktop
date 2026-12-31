@@ -249,8 +249,8 @@ mod tests {
     }
 
     /// The palette window gets its own commands, the session status (for its
-    /// language), the vault list and the unlock commands (to unlock in
-    /// place) and an error code for an opted-in crash report, nothing else:
+    /// language), the vault list, the unlock commands (to unlock in place),
+    /// input as activity and an error code for an opted-in crash report, nothing else:
     /// no reveal, no entry reads, no quick-unlock setup, no probes.
     #[test]
     fn palette_capability_is_minimal() {
@@ -277,6 +277,7 @@ mod tests {
                 "allow-palette-open-main",
                 "allow-palette-resume",
                 "allow-vaults-list",
+                "allow-vaults-touch",
                 "allow-vault-unlock-passphrase",
                 "allow-vault-unlock-passkey",
                 "allow-vault-unlock-quick",

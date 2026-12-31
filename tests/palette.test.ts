@@ -369,6 +369,14 @@ describe("PaletteApp", () => {
     w.unmount();
   });
 
+  it("counts input here as activity for the unlocked vaults", async () => {
+    const w = await mountOpen();
+    expect(calls("vaults_touch")).toHaveLength(0);
+    await w.get("[data-test=palette-query]").trigger("keydown", { key: "g" });
+    expect(calls("vaults_touch")).toHaveLength(1);
+    w.unmount();
+  });
+
   it("closes on Escape", async () => {
     const w = await mountOpen();
     await w.get("[data-test=palette]").trigger("keydown", { key: "Escape" });
@@ -429,7 +437,7 @@ describe("PaletteApp unlock", () => {
     });
   });
 
-  const open = async (view: { waiting?: boolean } = {}) => {
+  const open = async (view: { waiting?: boolean; autoPrompt?: boolean } = {}) => {
     const w = mount(PaletteApp, { attachTo: document.body });
     await flushPromises();
     emit("palette-opened", { generation: 1, query: null, picker: false, waiting: false, notice: null, ...view });
@@ -490,7 +498,7 @@ describe("PaletteApp unlock", () => {
     const w = await open();
     await w.get("[data-test=palette-unlock-quick]").trigger("click");
     await flushPromises();
-    expect(calls("vault_unlock_quick")).toEqual([{ vault: { kind: "private", id: 2 }, prompt: "unlock the vault “Work”" }]);
+    expect(calls("vault_unlock_quick")).toEqual([{ vault: { kind: "private", id: 2 }, prompt: "unlock the vault “Work”", opening: null }]);
     // Asked again: a stale enrolment is dropped in Rust.
     expect(calls("quick_unlock_status")).toHaveLength(2);
     expect(w.get("[data-test=palette-unlock-error]").text()).toBe("Quick unlock was cancelled.");
@@ -597,6 +605,83 @@ describe("PaletteApp unlock", () => {
     await flushPromises();
     // The palette closed meanwhile: no other opening's auto-type goes on.
     expect(calls("palette_resume")).toEqual([]);
+    w.unmount();
+  });
+
+  const quickCalls = () => calls("vault_unlock_quick");
+  const auto = { vault: { kind: "private", id: 2 }, prompt: "unlock the vault “Work”", opening: 1 };
+
+  it("starts Touch ID by itself when a shortcut opened it, and goes on as after a press", async () => {
+    const w = await open({ waiting: true, autoPrompt: true });
+    expect(quickCalls()).toEqual([auto]);
+    expect(calls("palette_resume")).toEqual([{ generation: 1 }]);
+    w.unmount();
+  });
+
+  it.each(["E_QUICK_CANCELLED", "E_SUPERSEDED", "E_BUSY"])("stays quiet and doesn't ask again after %s", async (code) => {
+    unlock = async () => {
+      throw { code, status: 0, message: null };
+    };
+    const w = await open({ autoPrompt: true });
+    expect(quickCalls()).toHaveLength(1);
+    expect(w.find("[data-test=palette-unlock-error]").exists()).toBe(false);
+    expect(document.activeElement).toBe(w.get("[data-test=palette-unlock-quick]").element);
+    emit("vaults-changed", { what: "lists" });
+    emit("keyring-changed", { what: "locked", vault: { kind: "private", id: 1 } });
+    await flushPromises();
+    expect(quickCalls()).toHaveLength(1);
+    // A press still works, and says why it failed.
+    await w.get("[data-test=palette-unlock-quick]").trigger("click");
+    await flushPromises();
+    expect(quickCalls()[1]).toEqual({ ...auto, opening: null });
+    expect(w.find("[data-test=palette-unlock-error]").exists()).toBe(true);
+    w.unmount();
+  });
+
+  it("shows any other failure of a prompt it started", async () => {
+    unlock = async () => {
+      throw { code: "E_QUICK_STALE", status: 0, message: null };
+    };
+    const w = await open({ autoPrompt: true });
+    expect(w.find("[data-test=palette-unlock-error]").exists()).toBe(true);
+    w.unmount();
+  });
+
+  it("asks once per opening", async () => {
+    unlock = async () => {
+      throw { code: "E_QUICK_CANCELLED", status: 0, message: null };
+    };
+    const w = await open({ autoPrompt: true });
+    emit("palette-closed", { generation: 2 });
+    await flushPromises();
+    emit("palette-opened", { generation: 3, query: null, picker: false, waiting: false, notice: null, autoPrompt: true });
+    await flushPromises();
+    expect(quickCalls().map((c) => (c as { opening: number }).opening)).toEqual([1, 3]);
+    w.unmount();
+  });
+
+  it("waits for a press when not opened for it, or when the vault to unlock is a guess", async () => {
+    const notice = await open();
+    expect(quickCalls()).toEqual([]);
+    notice.unmount();
+    quick = { method: "touchId", available: true, enrolled: [{ kind: "private", id: 1 }, { kind: "private", id: 2 }] };
+    const several = await open({ autoPrompt: true });
+    expect(quickCalls()).toEqual([]);
+    several.unmount();
+    quick = { method: "touchId", available: false, enrolled: [{ kind: "private", id: 2 }] };
+    const unavailable = await open({ autoPrompt: true });
+    expect(quickCalls()).toEqual([]);
+    unavailable.unmount();
+  });
+
+  it("never starts it for a vault that locks later under an open palette", async () => {
+    results = { standing: "ready", hits: [hit(1, "GitHub")] };
+    const w = await open({ autoPrompt: true });
+    results = { standing: "locked", hits: [] };
+    emit("keyring-changed", { what: "locked", vault: { kind: "private", id: 2 } });
+    await flushPromises();
+    expect(w.find("[data-test=palette-unlock-quick]").exists()).toBe(true);
+    expect(quickCalls()).toEqual([]);
     w.unmount();
   });
 

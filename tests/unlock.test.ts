@@ -1,5 +1,5 @@
-import { flushPromises, mount } from "@vue/test-utils";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { enableAutoUnmount, flushPromises, mount } from "@vue/test-utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 const listeners = new Map<string, (e: { payload: unknown }) => void>();
@@ -111,6 +111,8 @@ const backend = () => {
   });
 };
 
+// Mounted views listen on the window: none may outlive its test.
+enableAutoUnmount(afterEach);
 beforeEach(() => {
   invoke.mockReset();
   listeners.clear();
@@ -467,21 +469,48 @@ describe("VaultShell", () => {
 });
 
 describe("activity", () => {
-  it("restarts a vault's idle timer at most every 10 s per vault", () => {
+  it("touches every unlocked vault at most every 5 s, also after the clock was set back", () => {
     invoke.mockResolvedValue(null);
-    let now = 0;
+    let now = 10_000;
     const touch = createToucher(() => now);
-    const a = { kind: "private" as const, id: 1 };
-    const b = { kind: "team" as const, id: 1 };
-    touch(a);
-    touch(a);
-    touch(b);
-    now = 9_999;
-    touch(a);
-    now = 10_000;
-    touch(a);
-    touch(null);
-    expect(calls("vault_touch")).toEqual([{ vault: a }, { vault: b }, { vault: a }]);
+    touch();
+    touch();
+    now = 14_999;
+    touch();
+    expect(calls("vaults_touch")).toHaveLength(1);
+    now = 15_000;
+    touch();
+    expect(calls("vaults_touch")).toHaveLength(2);
+    now = 1_000;
+    touch();
+    expect(calls("vaults_touch")).toHaveLength(3);
+  });
+
+  it.each(["pointerdown", "keydown", "wheel"])("counts %s anywhere in the main window", async (name) => {
+    // Even with the vault on screen locked: others may be open.
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    expect(calls("vaults_touch")).toHaveLength(0);
+    document.body.dispatchEvent(new Event(name, { bubbles: true }));
+    expect(calls("vaults_touch")).toHaveLength(1);
+    w.unmount();
+    document.body.dispatchEvent(new Event(name, { bubbles: true }));
+    expect(calls("vaults_touch")).toHaveLength(1);
+  });
+
+  it("does not count a moving pointer, focus, or changes from Rust", async () => {
+    backend();
+    const w = mount(VaultShell, { props: { status, probe: false } });
+    await flushPromises();
+    for (const name of ["pointermove", "mousemove", "mouseover"]) {
+      document.body.dispatchEvent(new Event(name, { bubbles: true }));
+    }
+    window.dispatchEvent(new Event("focus"));
+    listeners.get("vaults-changed")?.({ payload: { what: "vault", vault: { kind: "private", id: 1 } } });
+    await flushPromises();
+    expect(calls("vaults_touch")).toHaveLength(0);
+    w.unmount();
   });
 });
 
@@ -586,7 +615,7 @@ describe("passkey and quick unlock", () => {
     await w.get("[data-test=unlock-quick]").trigger("click");
     await flushPromises();
     expect(calls("vault_unlock_quick")).toEqual([
-      { vault: { kind: "private", id: 1 }, prompt: "unlock the vault “Personal”" },
+      { vault: { kind: "private", id: 1 }, prompt: "unlock the vault “Personal”", opening: null },
     ]);
     expect(w.get("[data-test=error]").text()).toBe(
       "This vault changed since quick unlock was set up. Unlock another way and turn it on again.",

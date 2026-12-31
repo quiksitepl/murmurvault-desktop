@@ -353,5 +353,8 @@
   "Every 30 days, ask me to type the passphrase once.": "Co 30 dni poproś mnie o jednorazowe wpisanie frazy dostępu.",
   "Passphrase confirmed. We will ask again in 30 days.": "Fraza dostępu potwierdzona. Zapytamy ponownie za 30 dni.",
   "That is not this vault’s passphrase. If you have forgotten it, change it on the web while the vault is unlocked.": "To nie jest fraza dostępu tego sejfu. Jeśli jej nie pamiętasz, zmień ją w przeglądarce, gdy sejf jest odblokowany.",
-  "There is no way to recover a vault without its passphrase or a linked passkey. Check it now, it takes a second.": "Sejfu nie da się odzyskać bez jego frazy dostępu lub połączonego klucza dostępu. Sprawdź ją teraz, to zajmie chwilę."
+  "There is no way to recover a vault without its passphrase or a linked passkey. Check it now, it takes a second.": "Sejfu nie da się odzyskać bez jego frazy dostępu lub połączonego klucza dostępu. Sprawdź ją teraz, to zajmie chwilę.",
+  "Locking soon": "Sejf zaraz się zablokuje",
+  "Stay unlocked": "Nie blokuj",
+  "What you typed here is not saved, and is lost when the vault locks.": "Wpisane tu dane nie są zapisane i przepadną, gdy sejf się zablokuje."
 }

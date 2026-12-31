@@ -106,6 +106,13 @@ Tags after each item say where it applies.
       Windows Hello.) *(all)*
 - [ ] Two vaults unlocked at once; locking one leaves the other open.
       *(all)*
+- [ ] Two vaults unlocked, working in one past the other's idle time: both
+      stay open. Using only other apps, each locks at its own time, also
+      with an entry left open for longer than 5 minutes. *(all)*
+- [ ] Edit an entry, type, and wait: "Locking soon" shows about a minute
+      before the idle lock. "Stay unlocked" keeps the text. Without it, and
+      on screen lock, sleep and Lock, the editor closes and nothing of it
+      comes back. *(all)*
 
 ## 6. Browse, copy, write
 
@@ -131,6 +138,11 @@ Tags after each item say where it applies.
       copies it. *(all)*
 - [ ] With all vaults locked, the chord asks to unlock first, then types.
       *(all)*
+- [ ] With all vaults locked and quick unlock on for exactly one, either
+      chord starts Touch ID / Windows Hello by itself, in front of the
+      palette. Cancelling leaves the palette usable and doesn't ask again;
+      after unlocking from the auto-type chord, the login goes into the
+      field the chord was pressed in. *(mac, w11, w10)*
 - [ ] An elevated window (Windows) or Secure Input (mac): auto-type
       refuses and says why; nothing is partly typed. *(all)*
 - [ ] First run on mac: the Accessibility prompt appears, and auto-type

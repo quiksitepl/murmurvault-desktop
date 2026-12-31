@@ -91,6 +91,10 @@ struct Inner {
     /// `auto_type::resume` took the capture out to decide what to do with
     /// it: the chords treat the palette as still holding one.
     deciding: bool,
+    /// This opening may start quick unlock (Touch ID, Windows Hello) by
+    /// itself, once: a chord just opened it, with nothing to read first.
+    /// Taken by [`Inner::claim_auto_prompt`]; any other prompt ends it.
+    auto_prompt: bool,
 }
 
 /// What auto-type left with the palette: its capture and single-flight
@@ -144,6 +148,7 @@ impl Inner {
         // A prompt still up belongs to an opening that is over.
         self.prompting = None;
         self.deciding = false;
+        self.auto_prompt = false;
         // A hidden window is not in front, even if its blur event never comes.
         let in_front = std::mem::take(&mut self.focused);
         Some(Closed {
@@ -160,7 +165,25 @@ impl Inner {
             picker: matches!(self.held, Some(Held::Pick(_))),
             waiting: matches!(self.held, Some(Held::Unlock(_))),
             notice: self.notice.clone(),
+            auto_prompt: self.auto_prompt,
         }
+    }
+
+    /// An OS prompt starts from here; its token.
+    fn start_prompt(&mut self) -> u64 {
+        self.auto_prompt = false;
+        self.prompts += 1;
+        self.prompting = Some(self.prompts);
+        self.prompts
+    }
+
+    /// The one prompt opening `generation` may start by itself; its token.
+    /// Only with the focus here: the prompt then takes it from the palette,
+    /// as after a press of the button, and never from another app (Windows
+    /// Hello started from behind another window stays behind it).
+    fn claim_auto_prompt(&mut self, generation: u64) -> Option<u64> {
+        let may = self.is_open_as(generation) && self.focused && self.auto_prompt && self.prompting.is_none();
+        may.then(|| self.start_prompt())
     }
 
     /// Still the opening `generation`.
@@ -227,7 +250,7 @@ pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     if !open {
-        show(app, None, None, None);
+        show_as(app, None, None, None, None, true);
     } else if focused {
         close(app, true);
     } else {
@@ -290,6 +313,9 @@ pub struct View {
     /// Auto-type holds a capture until a vault is unlocked here.
     pub waiting: bool,
     pub notice: Option<Notice>,
+    /// Quick unlock may start by itself if nothing is unlocked
+    /// ([`auto_prompt`]).
+    pub auto_prompt: bool,
 }
 
 /// Open the palette with `query` (or empty).
@@ -317,20 +343,20 @@ pub fn open_picker<R: Runtime>(app: &AppHandle<R>, picker: Picker, notice: Optio
 /// Open the palette near the cursor to unlock a vault, holding auto-type's
 /// capture (nothing was unlocked when the chord was pressed).
 pub fn open_unlock<R: Runtime>(app: &AppHandle<R>, waiting: Waiting) {
-    show(app, None, None, Some(Held::Unlock(waiting)));
+    show_as(app, None, None, None, Some(Held::Unlock(waiting)), true);
 }
 
 /// While the palette is still at opening `generation`: the picker in place
 /// of an unlock it held (`auto_type::resume`), with an optional notice as
 /// for [`open_picker`].
 pub fn picker_as<R: Runtime>(app: &AppHandle<R>, generation: u64, picker: Picker, notice: Option<Notice>) {
-    show_as(app, Some(generation), None, notice, Some(Held::Pick(picker)));
+    show_as(app, Some(generation), None, notice, Some(Held::Pick(picker)), false);
 }
 
 /// While the palette is still at opening `generation`: a search with
 /// `query` and a notice (`auto_type::resume` found no match).
 pub fn search_as<R: Runtime>(app: &AppHandle<R>, generation: u64, query: Option<String>, notice: Notice) {
-    show_as(app, Some(generation), query, Some(notice), None);
+    show_as(app, Some(generation), query, Some(notice), None, false);
 }
 
 /// Give back a capture taken with [`take_waiting`] (still nothing to type
@@ -367,7 +393,7 @@ pub fn take_waiting<R: Runtime>(app: &AppHandle<R>, generation: u64) -> Option<W
 }
 
 /// Wait (up to [`PICKER_FOCUS`]) for the palette, still at opening
-/// `generation`, to have the focus back after an OS prompt. A palette that
+/// `generation`, to have the focus (just opened, or back after an OS prompt). A palette that
 /// never gets it is closed meanwhile ([`close_unless_focused`]).
 pub fn wait_for_focus<R: Runtime>(app: &AppHandle<R>, generation: u64) {
     let Some(state) = app.try_state::<Palette>() else {
@@ -390,17 +416,19 @@ pub fn wait_for_focus<R: Runtime>(app: &AppHandle<R>, generation: u64) {
 /// the app it was opened over stays the one focus goes back to, and the
 /// window stays where it is.
 fn show<R: Runtime>(app: &AppHandle<R>, query: Option<String>, notice: Option<Notice>, held: Option<Held>) {
-    show_as(app, None, query, notice, held);
+    show_as(app, None, query, notice, held, false);
 }
 
 /// [`show`]; with `only`, nothing happens unless the palette is still at
-/// that opening (whatever `held` carries is then dropped).
+/// that opening (whatever `held` carries is then dropped). `auto_prompt`:
+/// quick unlock may start by itself ([`auto_prompt`]).
 fn show_as<R: Runtime>(
     app: &AppHandle<R>,
     only: Option<u64>,
     query: Option<String>,
     notice: Option<Notice>,
     held: Option<Held>,
+    auto_prompt: bool,
 ) {
     let (Some(state), Some(window)) = (app.try_state::<Palette>(), app.get_webview_window(LABEL)) else {
         return;
@@ -421,6 +449,8 @@ fn show_as<R: Runtime>(
         let generation = inner.opened(previous, query);
         inner.notice = notice;
         inner.deciding = false;
+        // Not over a palette that was already open: the person is in it.
+        inner.auto_prompt = auto_prompt && !was_open;
         // A held capture stays through a notice (a palette run that found
         // the slot busy): only closing the palette, or another capture,
         // drops it.
@@ -469,9 +499,23 @@ pub fn prompt<R: Runtime>(window: &WebviewWindow<R>) -> Option<Prompting<R>> {
     if !inner.open {
         return None;
     }
-    inner.prompts += 1;
-    let token = inner.prompts;
-    inner.prompting = Some(token);
+    let token = inner.start_prompt();
+    Some(Prompting {
+        app: app.clone(),
+        token,
+    })
+}
+
+/// [`prompt`] for quick unlock starting by itself at opening `generation`
+/// ([`Inner::claim_auto_prompt`]): once per opening, and only while the
+/// palette has the focus. `None`: no prompt may be shown.
+pub fn auto_prompt<R: Runtime>(window: &WebviewWindow<R>, generation: u64) -> Option<Prompting<R>> {
+    if window.label() != LABEL {
+        return None;
+    }
+    let app = window.app_handle();
+    let state = app.try_state::<Palette>()?;
+    let token = state.slot().claim_auto_prompt(generation)?;
     Some(Prompting {
         app: app.clone(),
         token,
@@ -971,6 +1015,43 @@ mod tests {
             !inner.stranded_as(g),
             "an older opening is never closed by its watchdog"
         );
+    }
+
+    #[test]
+    fn quick_unlock_starts_by_itself_once_per_opening_and_only_in_front() {
+        let mut inner = Inner::default();
+        let g = inner.opened(None, None);
+        inner.focused = true;
+        assert_eq!(inner.claim_auto_prompt(g), None, "not every opening offers it");
+
+        inner.auto_prompt = true;
+        assert!(inner.view().auto_prompt);
+        inner.focused = false;
+        assert_eq!(inner.claim_auto_prompt(g), None, "another app has the focus");
+        inner.focused = true;
+        assert_eq!(inner.claim_auto_prompt(g + 1), None, "another opening");
+        let token = inner.claim_auto_prompt(g);
+        assert!(token.is_some());
+        assert_eq!(inner.prompting, token);
+        assert!(!inner.focus(false), "its prompt doesn't close the palette");
+        // Over (cancelled): not again in this opening.
+        inner.prompting = None;
+        inner.focused = true;
+        assert_eq!(inner.claim_auto_prompt(g), None);
+
+        // A prompt the person asked for ends the offer.
+        inner.auto_prompt = true;
+        inner.start_prompt();
+        inner.prompting = None;
+        assert_eq!(inner.claim_auto_prompt(g), None);
+
+        // Closed: nothing is carried into the next opening.
+        inner.auto_prompt = true;
+        inner.closed().unwrap();
+        assert_eq!(inner.claim_auto_prompt(g), None);
+        let next = inner.opened(None, None);
+        inner.focused = true;
+        assert_eq!(inner.claim_auto_prompt(next), None);
     }
 
     #[test]
